@@ -1,49 +1,291 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Phonon calculation on sampling mesh."""
 
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+from __future__ import annotations
 
+import os
 import warnings
+from collections.abc import Sequence
+from typing import Literal, TypedDict
 
 import numpy as np
+from numpy.typing import NDArray
 
+from phonopy._lang import c_use_openmp
 from phonopy.harmonic.dynamical_matrix import (
     DynamicalMatrix,
-    run_dynamical_matrix_solver_c,
+    diagonalize_dynamical_matrices,
+    get_dynamical_matrices_at_qpoints,
 )
-from phonopy.structure.grid_points import GridPoints
-from phonopy.units import VaspToTHz
+from phonopy.phonon.grid import BZGrid, get_ir_grid_points, length2mesh
+from phonopy.phonon.group_velocity import GroupVelocity
+from phonopy.physical_units import get_physical_units
+from phonopy.structure.cells import Primitive
+from phonopy.structure.symmetry import Symmetry
+
+
+class MeshSymmetryFallbackWarning(RuntimeWarning):
+    """Issued when ``Mesh`` drops point-group symmetry from the ir-grid.
+
+    Raised by ``_MeshGrid`` when BZGrid cannot honour the requested
+    mesh / shift under the primitive-cell point group and the symmetry
+    must be reduced to time-reversal only.  Emitted as a separate
+    subclass so CLI scripts can format the message nicely instead of
+    the default ``warnings`` output.
+
+    """
+
+
+class MeshGRGridFallbackWarning(RuntimeWarning):
+    """Issued when ``Mesh`` substitutes a generalized regular grid.
+
+    Raised by ``_MeshGrid`` when the requested regular grid breaks the
+    primitive-cell point-group symmetry but a length-based input was
+    provided, so a GR-grid (anchored to the conventional cell) can be
+    used instead to preserve full symmetry.  The actual mesh numbers
+    (``D_diag``) may differ from what ``length2mesh`` would have
+    produced on the primitive cell.
+
+    """
+
+
+def _resolve_is_shift(
+    mesh: NDArray[np.int64],
+    q_mesh_shift: Sequence[float] | NDArray[np.double] | None,
+    is_gamma_center: bool,
+) -> list[int]:
+    """Reproduce ``GridPoints._shift2boolean`` for the BZGrid path.
+
+    Returns a 0/1 list of half-grid shift flags per axis.
+
+    """
+    if q_mesh_shift is None:
+        diff = np.zeros(3, dtype="double")
+    else:
+        shift = np.array(q_mesh_shift, dtype="double")
+        diff = np.abs(shift - np.rint(shift - 0.5))
+    if is_gamma_center:
+        return [int(d > 0.1) for d in diff]
+    return [int(np.logical_xor(d > 0.1, mesh[i] % 2 == 0)) for i, d in enumerate(diff)]
+
+
+class _MeshGrid:
+    """Internal Mesh bookkeeper backed by BZGrid + get_ir_grid_points.
+
+    Replaces ``phonopy.structure.grid_points.GridPoints`` inside ``Mesh``.
+    Exposes the property surface that ``Mesh`` consumes
+    (``mesh_numbers``, ``qpoints``, ``weights``, ``grid_address``,
+    ``ir_grid_points``, ``grid_mapping_table``, ``is_shift``,
+    ``reciprocal_lattice``).
+
+    When the requested ``is_shift`` breaks point-group symmetry, BZGrid
+    raises ``RuntimeError("Grid symmetry is broken by grid shift.")``.  We
+    catch that, emit a warning, and fall back to a BZGrid built without
+    point-group symmetry (time-reversal stays on).  The legacy spglib path
+    silently dropped incompatible rotations and produced an ir-grid whose
+    symmetry was not actually preserved; the fallback here is the explicit,
+    correct behaviour.
+
+    """
+
+    def __init__(
+        self,
+        mesh: NDArray[np.int64],
+        lattice: NDArray[np.double],
+        primitive_symmetry: Symmetry | None,
+        q_mesh_shift: Sequence[float] | NDArray[np.double] | None,
+        is_gamma_center: bool,
+        is_time_reversal: bool,
+        is_mesh_symmetry: bool,
+        lang: Literal["C", "Rust"] = "Rust",
+        mesh_length: float | None = None,
+    ) -> None:
+        self._mesh = np.array(mesh, dtype="int64")
+        self._reciprocal_lattice = np.linalg.inv(lattice)
+        self._is_shift = _resolve_is_shift(self._mesh, q_mesh_shift, is_gamma_center)
+
+        symmetry_dataset = (
+            primitive_symmetry.dataset
+            if (is_mesh_symmetry and primitive_symmetry is not None)
+            else None
+        )
+        try:
+            self._bzgrid = BZGrid(
+                self._mesh,
+                lattice=lattice,
+                symmetry_dataset=symmetry_dataset,
+                is_shift=self._is_shift,
+                is_time_reversal=is_time_reversal,
+                lang=lang,
+            )
+        except RuntimeError as exc:
+            if "Grid symmetry is broken" not in str(exc):
+                raise
+            self._fallback_bzgrid(
+                exc=exc,
+                lattice=lattice,
+                primitive_symmetry=primitive_symmetry,
+                is_time_reversal=is_time_reversal,
+                lang=lang,
+                mesh_length=mesh_length,
+            )
+
+        ir_gp, ir_w, ir_map = get_ir_grid_points(self._bzgrid)
+        self._ir_grid_points = ir_gp
+        self._ir_weights = ir_w
+        self._grid_mapping_table = ir_map
+        # GR-grid addresses indexed by GR index.
+        self._grid_address = np.ascontiguousarray(
+            self._bzgrid.addresses[self._bzgrid.grg2bzg], dtype="int64"
+        )
+        # ir-qpoints in primitive frac coords:
+        # q = (address + 0.5 * PS) @ QDinv.T.  For a regular grid this
+        # reduces to (address + 0.5 * is_shift) / mesh; for a GR-grid
+        # fallback the QDinv form is required to map GR-coord addresses
+        # back to primitive coords.
+        half_PS = 0.5 * np.asarray(self._bzgrid.PS, dtype="double")
+        self._ir_qpoints = np.ascontiguousarray(
+            (self._grid_address[self._ir_grid_points] + half_PS) @ self._bzgrid.QDinv.T,
+            dtype="double",
+        )
+
+    def _fallback_bzgrid(
+        self,
+        exc: RuntimeError,
+        lattice: NDArray[np.double],
+        primitive_symmetry: Symmetry | None,
+        is_time_reversal: bool,
+        lang: Literal["C", "Rust"],
+        mesh_length: float | None,
+    ) -> None:
+        """Two-stage fallback when BZGrid rejects the requested mesh/shift.
+
+        Stage 1 (only when ``mesh_length`` is given): rebuild BZGrid as a
+        generalized regular grid anchored to the conventional cell.  The
+        actual ``D_diag`` may differ from the input mesh and ``self._mesh``
+        is updated accordingly.
+
+        Stage 2 (default): rebuild BZGrid without point-group symmetry so
+        only time-reversal symmetry contributes to the ir-grid reduction.
+
+        """
+        if mesh_length is not None and primitive_symmetry is not None:
+            try:
+                self._bzgrid = BZGrid(
+                    float(mesh_length),
+                    lattice=lattice,
+                    symmetry_dataset=primitive_symmetry.dataset,
+                    is_shift=self._is_shift,
+                    is_time_reversal=is_time_reversal,
+                    use_grg=True,
+                    lang=lang,
+                )
+                old_mesh = self._mesh.tolist()
+                self._mesh = np.array(self._bzgrid.D_diag, dtype="int64")
+                warnings.warn(
+                    f"Mesh {old_mesh} from length input {float(mesh_length)} "
+                    f"is incompatible with the primitive-cell point group; "
+                    f"rebuilt as a generalized regular grid "
+                    f"(D_diag={self._mesh.tolist()}) anchored to the "
+                    f"conventional cell to keep full point-group symmetry. "
+                    f"mesh_numbers may differ from the regular-grid value.",
+                    MeshGRGridFallbackWarning,
+                    stacklevel=5,
+                )
+                return
+            except RuntimeError:
+                pass  # Fall through to TR-only.
+
+        if "by grid shift" in str(exc):
+            msg = (
+                f"Half-grid shift {self._is_shift} is not preserved by the "
+                f"primitive-cell point group for mesh "
+                f"{self._mesh.tolist()}. Point-group symmetry reduction is "
+                f"disabled; only time-reversal symmetry is applied. Use a "
+                f"gamma-centered mesh (no shift) to keep full symmetry."
+            )
+        else:
+            msg = (
+                f"Mesh {self._mesh.tolist()} is incompatible with the "
+                f"primitive-cell point group. Point-group symmetry "
+                f"reduction is disabled; only time-reversal symmetry is "
+                f"applied. For body- or face-centered Bravais lattices the "
+                f"primitive cell requires equal mesh numbers along all "
+                f"three axes (e.g. [N, N, N]); alternatively pass a "
+                f"length-based mesh to enable a generalized regular grid "
+                f"fallback."
+            )
+        warnings.warn(msg, MeshSymmetryFallbackWarning, stacklevel=5)
+        self._bzgrid = BZGrid(
+            self._mesh,
+            lattice=lattice,
+            is_shift=self._is_shift,
+            is_time_reversal=is_time_reversal,
+            lang=lang,
+        )
+
+    @property
+    def mesh_numbers(self) -> NDArray[np.int64]:
+        return self._mesh
+
+    @property
+    def reciprocal_lattice(self) -> NDArray[np.double]:
+        return self._reciprocal_lattice
+
+    @property
+    def grid_address(self) -> NDArray[np.int64]:
+        return self._grid_address
+
+    @property
+    def ir_grid_points(self) -> NDArray[np.int64]:
+        return self._ir_grid_points
+
+    @property
+    def qpoints(self) -> NDArray[np.double]:
+        return self._ir_qpoints
+
+    @property
+    def weights(self) -> NDArray[np.int64]:
+        return self._ir_weights
+
+    @property
+    def grid_mapping_table(self) -> NDArray[np.int64]:
+        return self._grid_mapping_table
+
+    @property
+    def is_shift(self) -> list[int]:
+        return self._is_shift
+
+    @property
+    def bz_grid(self) -> BZGrid:
+        return self._bzgrid
+
+    @property
+    def gamma_index(self) -> int | None:
+        gp_Gamma = self._bzgrid.gp_Gamma
+        if gp_Gamma is None:
+            return None
+        # ir_grid_points are GR-grid indices and gp_Gamma is a BZ-grid index.
+        # Gamma is mapped to itself by every operation, so it is irreducible.
+        gr_gp_Gamma = self._bzgrid.bzg2grg[gp_Gamma]
+        return int(np.flatnonzero(self._ir_grid_points == gr_gp_Gamma)[0])
+
+
+class MeshDict(TypedDict):
+    """Return type of Phonopy.get_mesh_dict for Mesh."""
+
+    qpoints: NDArray[np.double]
+    weights: NDArray[np.int64]
+    frequencies: NDArray[np.double]
+    eigenvectors: NDArray[np.cdouble] | None
+    group_velocities: NDArray[np.double] | None
+
+
+class IterMeshDict(TypedDict):
+    """Return type of Phonopy.get_mesh_dict for IterMesh."""
+
+    qpoints: NDArray[np.double]
+    weights: NDArray[np.int64]
 
 
 class MeshBase:
@@ -53,7 +295,7 @@ class MeshBase:
     ----------
     mesh_numbers: ndarray
         Mesh numbers along a, b, c axes.
-        dtype='intc'
+        dtype='int64'
         shape=(3,)
     qpoints: ndarray
         q-points in reduced coordinates of reciprocal lattice
@@ -61,19 +303,19 @@ class MeshBase:
         shape=(ir-grid points, 3)
     weights: ndarray
         Geometric q-point weights. Its sum is the number of grid points.
-        dtype='intc'
+        dtype='int64'
         shape=(ir-grid points,)
     grid_address: ndarray
         Addresses of all grid points represented by integers.
-        dtype='intc'
+        dtype='int64'
         shape=(prod(mesh_numbers), 3)
     ir_grid_points: ndarray
         Indices of irreducibple grid points in grid_address.
-        dtype='intc'
+        dtype='int64'
         shape=(ir-grid points,)
     grid_mapping_table: ndarray
         Index mapping table from all grid points to ir-grid points.
-        dtype='intc'
+        dtype='int64'
         shape=(prod(mesh_numbers),)
     dynamical_matrix: DynamicalMatrix
         Dynamical matrix instance to compute dynamical matrix at q-points.
@@ -83,32 +325,91 @@ class MeshBase:
     def __init__(
         self,
         dynamical_matrix: DynamicalMatrix,
-        mesh,
-        shift=None,
-        is_time_reversal=True,
-        is_mesh_symmetry=True,
-        with_eigenvectors=False,
-        is_gamma_center=False,
-        rotations=None,  # Point group operations in real space
-        factor=VaspToTHz,
-    ):
-        """Init method."""
-        self._mesh = np.array(mesh, dtype="intc")
+        mesh: float | Sequence[int] | NDArray[np.int64],
+        shift: Sequence[float] | NDArray[np.double] | None = None,
+        is_time_reversal: bool = True,
+        is_mesh_symmetry: bool = True,
+        with_eigenvectors: bool = False,
+        is_gamma_center: bool = False,
+        rotations: Sequence[Sequence[Sequence[int]]]
+        | Sequence[NDArray[np.int64]]
+        | NDArray[np.int64]
+        | None = None,  # Point group operations in real space
+        primitive_symmetry: Symmetry | None = None,
+        factor: float | None = None,
+        lang: Literal["C", "Rust"] | None = None,
+    ) -> None:
+        """Init method.
+
+        ``mesh`` accepts either a float (length, in direct-space units)
+        or a 3-element integer sequence.  A float input is converted to
+        per-axis mesh numbers via ``length2mesh`` using the primitive
+        cell; ``is_gamma_center`` is forced to True in this case.  When
+        the resulting regular grid breaks the primitive-cell point-group
+        symmetry, ``_MeshGrid`` falls back to a generalized regular grid
+        anchored to the conventional cell (the resulting ``mesh_numbers``
+        may differ from the regular-grid value).  3-tuple input keeps the
+        time-reversal-only ir-grid fallback.
+
+        ``primitive_symmetry`` is the ``Symmetry`` instance of the primitive
+        cell.  When supplied (typically from ``Phonopy.primitive_symmetry``)
+        downstream consumers such as the BZGrid-based DOS path can avoid
+        recomputing it; ``rotations`` is still used for ir-grid reduction at
+        construction time.  Default ``None`` keeps backward compatibility.
+
+        ``lang`` selects the backend for the batched dynamical-matrix
+        build.  When None (default) the value is inherited from
+        ``dynamical_matrix.lang``; pass an explicit string to override.
+
+        """
         self._with_eigenvectors = with_eigenvectors
-        self._factor = factor
+        if factor is None:
+            self._factor = get_physical_units().DefaultToTHz
+        else:
+            self._factor = factor
         self._cell = dynamical_matrix.primitive
         self._dynamical_matrix = dynamical_matrix
+        self._primitive_symmetry = primitive_symmetry
+        self._lang: Literal["C", "Rust"] = (
+            lang if lang is not None else dynamical_matrix.lang
+        )
 
-        self._gp = GridPoints(
+        # Resolve a length input to per-axis mesh numbers.  Keep the
+        # original length so _MeshGrid can fall back to a GR-grid if the
+        # regular grid breaks the primitive-cell point-group symmetry.
+        mesh_arr = np.asarray(mesh)
+        mesh_length: float | None
+        if mesh_arr.shape == ():
+            mesh_length = float(mesh_arr)
+            pg_rots = (
+                primitive_symmetry.pointgroup_operations
+                if primitive_symmetry is not None
+                else None
+            )
+            self._mesh = length2mesh(mesh_length, self._cell.cell, rotations=pg_rots)
+            is_gamma_center = True  # forced for length input
+        else:
+            mesh_length = None
+            self._mesh = np.asarray(mesh, dtype="int64")
+
+        # ``rotations`` argument is now superseded by ``primitive_symmetry``
+        # and ignored; kept on the signature for backward compatibility.
+        _ = rotations
+        self._gp = _MeshGrid(
             self._mesh,
-            np.linalg.inv(self._cell.cell),
+            self._cell.cell,
+            primitive_symmetry,
             q_mesh_shift=shift,
             is_gamma_center=is_gamma_center,
             is_time_reversal=(is_time_reversal and is_mesh_symmetry),
-            rotations=rotations,
             is_mesh_symmetry=is_mesh_symmetry,
+            lang=self._lang,
+            mesh_length=mesh_length,
         )
 
+        # _MeshGrid may have replaced the regular grid with a GR-grid
+        # (different D_diag); resync our cached mesh accordingly.
+        self._mesh = self._gp.mesh_numbers
         self._qpoints = self._gp.qpoints
         self._weights = self._gp.weights
 
@@ -118,108 +419,72 @@ class MeshBase:
         self._q_count = 0
 
     @property
-    def mesh_numbers(self):
+    def mesh_numbers(self) -> NDArray[np.int64]:
         """Return mesh numbers."""
         return self._mesh
 
-    def get_mesh_numbers(self):
-        """Return mesh numbers."""
-        warnings.warn(
-            "MeshBase.get_mesh_numbers() is deprecated. Use mesh_numbers attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.mesh_numbers
-
     @property
-    def qpoints(self):
+    def qpoints(self) -> NDArray[np.double]:
         """Return (irreducible) q-points."""
         return self._qpoints
 
-    def get_qpoints(self):
-        """Return (irreducible) q-points."""
-        warnings.warn(
-            "MeshBase.get_qpoints() is deprecated. Use qpoints attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.qpoints
-
     @property
-    def weights(self):
+    def weights(self) -> NDArray[np.int64]:
         """Return (irreducible) weights of q-points."""
         return self._weights
 
-    def get_weights(self):
-        """Return (irreducible) weights of q-points."""
-        warnings.warn(
-            "MeshBase.get_weights()) is deprecated. Use weights attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.weights
-
     @property
-    def grid_address(self):
+    def grid_address(self) -> NDArray[np.int64]:
         """Return mesh grid addresses."""
         return self._gp.grid_address
 
-    def get_grid_address(self):
-        """Return mesh grid addresses."""
-        warnings.warn(
-            "MeshBase.get_grid_address()) is deprecated. Use grid_address attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.grid_address
-
     @property
-    def ir_grid_points(self):
+    def ir_grid_points(self) -> NDArray[np.int64]:
         """Return irreducible grid indices."""
         return self._gp.ir_grid_points
 
-    def get_ir_grid_points(self):
-        """Return irreducible grid indices."""
-        warnings.warn(
-            "MeshBase.get_ir_grid_points() is deprecated. "
-            "Use ir_grid_points attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.ir_grid_points
-
     @property
-    def grid_mapping_table(self):
+    def grid_mapping_table(self) -> NDArray[np.int64]:
         """Return grid index mapping table."""
         return self._gp.grid_mapping_table
 
-    def get_grid_mapping_table(self):
-        """Return grid index mapping table."""
-        warnings.warn(
-            "MeshBase.get_grid_mapping_table() is deprecated. "
-            "Use grid_mapping_table attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.grid_mapping_table
+    @property
+    def is_shift(self) -> list[int] | None:
+        """Return half-grid shift flags per axis (0 or 1)."""
+        return self._gp.is_shift
 
     @property
-    def dynamical_matrix(self):
+    def bz_grid(self) -> BZGrid:
+        """Return the grid, a GR-grid when the regular mesh broke symmetry."""
+        return self._gp.bz_grid
+
+    @property
+    def gamma_index(self) -> int | None:
+        """Return the index of Gamma in the irreducible q-points.
+
+        None when the mesh does not contain Gamma, which is the case for a
+        mesh shifted by half a grid spacing.
+
+        """
+        return self._gp.gamma_index
+
+    @property
+    def primitive(self) -> Primitive:
+        """Return the primitive cell."""
+        return self._cell
+
+    @property
+    def primitive_symmetry(self) -> Symmetry | None:
+        """Return the primitive-cell Symmetry passed at construction, if any."""
+        return self._primitive_symmetry
+
+    @property
+    def dynamical_matrix(self) -> DynamicalMatrix:
         """Return dynamical matrix class instance."""
         return self._dynamical_matrix
 
-    def get_dynamical_matrix(self):
-        """Return dynamical matrix class instance."""
-        warnings.warn(
-            "MeshBase.get_dynamical_matrix() is deprecated. "
-            "Use dynamical_matrix attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.dynamical_matrix
-
     @property
-    def with_eigenvectors(self):
+    def with_eigenvectors(self) -> bool:
         """Whether eigenvectors are calculated or not."""
         return self._with_eigenvectors
 
@@ -233,7 +498,7 @@ class Mesh(MeshBase):
     Attributes
     ----------
     frequencies: ndarray
-        Phonon frequencies at ir-grid points. Imaginary frequenies are
+        Phonon frequencies at ir-grid points. Imaginary frequencies are
         represented by negative real numbers.
         dtype='double'
         shape=(ir-grid points, bands)
@@ -253,17 +518,22 @@ class Mesh(MeshBase):
 
     def __init__(
         self,
-        dynamical_matrix,
-        mesh,
-        shift=None,
-        is_time_reversal=True,
-        is_mesh_symmetry=True,
-        with_eigenvectors=False,
-        is_gamma_center=False,
-        group_velocity=None,
-        rotations=None,  # Point group operations in real space
-        factor=VaspToTHz,
-    ):
+        dynamical_matrix: DynamicalMatrix,
+        mesh: float | Sequence[int] | NDArray[np.int64],
+        shift: Sequence[float] | NDArray[np.double] | None = None,
+        is_time_reversal: bool = True,
+        is_mesh_symmetry: bool = True,
+        with_eigenvectors: bool = False,
+        is_gamma_center: bool = False,
+        group_velocity: GroupVelocity | None = None,
+        rotations: Sequence[Sequence[Sequence[int]]]
+        | Sequence[NDArray[np.int64]]
+        | NDArray[np.int64]
+        | None = None,  # Point group operations in real space
+        primitive_symmetry: Symmetry | None = None,
+        factor: float | None = None,
+        lang: Literal["C", "Rust"] | None = None,
+    ) -> None:
         """Init method."""
         super().__init__(
             dynamical_matrix,
@@ -274,17 +544,19 @@ class Mesh(MeshBase):
             with_eigenvectors=with_eigenvectors,
             is_gamma_center=is_gamma_center,
             rotations=rotations,
+            primitive_symmetry=primitive_symmetry,
             factor=factor,
+            lang=lang,
         )
 
         self._group_velocity = group_velocity
-        self._group_velocities = None
+        self._group_velocities: NDArray[np.double] | None = None
 
-    def __iter__(self):
+    def __iter__(self) -> Mesh:
         """Define iterator over q-points.
 
         Initially, all phonons are computed and stored in arrays.
-        Then this is just used as an iterator to return exisiting results.
+        Then this is just used as an iterator to return existing results.
         The purpose of this iterator is compatible use of IterMesh.
 
         """
@@ -292,7 +564,9 @@ class Mesh(MeshBase):
             self.run()
         return self
 
-    def __next__(self):
+    def __next__(
+        self,
+    ) -> tuple[NDArray[np.double], NDArray[np.cdouble] | None]:
         """Return phonon frequencies and eigenvectors at each q-point."""
         if self._q_count == len(self._qpoints):
             self._q_count = 0
@@ -305,30 +579,21 @@ class Mesh(MeshBase):
             else:
                 return self._frequencies[i], self._eigenvectors[i]
 
-    def run(self):
+    def run(self) -> None:
         """Calculate phonons at all required q-points."""
         self._set_phonon()
         if self._group_velocity is not None:
             self._set_group_velocities(self._group_velocity)
 
     @property
-    def frequencies(self):
+    def frequencies(self) -> NDArray[np.double]:
         """Return phonon frequencies."""
         if self._frequencies is None:
             self.run()
-        return self._frequencies
-
-    def get_frequencies(self):
-        """Return phonon frequencies."""
-        warnings.warn(
-            "Mesh.get_frequencies() is deprecated. " "Use frequencies attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.frequencies
+        return self._frequencies  # type: ignore[return-value]
 
     @property
-    def eigenvectors(self):
+    def eigenvectors(self) -> NDArray[np.cdouble] | None:
         """Return eigenvectors.
 
         Eigenvectors is a numpy array of three dimension.
@@ -344,47 +609,40 @@ class Mesh(MeshBase):
             self.run()
         return self._eigenvectors
 
-    def get_eigenvectors(self):
-        """Return eigenvectors."""
-        warnings.warn(
-            "Mesh.get_eigenvectors() is deprecated. " "Use eigenvectors attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.eigenvectors
-
     @property
-    def group_velocities(self):
+    def group_velocities(self) -> NDArray[np.double] | None:
         """Return group velocities."""
         if self._frequencies is None:
             self.run()
         return self._group_velocities
 
-    def get_group_velocities(self):
-        """Return group velocities."""
-        warnings.warn(
-            "Mesh.get_group_velocities() is deprecated. "
-            "Use group_velocities attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.group_velocities
-
-    def write_hdf5(self, filename="mesh.hdf5"):
+    def write_hdf5(
+        self,
+        filename: str | os.PathLike = "mesh.hdf5",
+        compression: Literal["gzip", "lzf"] | int | None = None,
+    ) -> None:
         """Write results to hdf5 file."""
         import h5py
 
         with h5py.File(filename, "w") as w:
             w.create_dataset("mesh", data=self._mesh)
-            w.create_dataset("qpoint", data=self._qpoints)
-            w.create_dataset("weight", data=self._weights)
-            w.create_dataset("frequency", data=self._frequencies)
+            w.create_dataset("qpoint", data=self._qpoints, compression=compression)
+            w.create_dataset("weight", data=self._weights, compression=compression)
+            w.create_dataset(
+                "frequency", data=self._frequencies, compression=compression
+            )
             if self._eigenvectors is not None:
-                w.create_dataset("eigenvector", data=self._eigenvectors)
+                w.create_dataset(
+                    "eigenvector", data=self._eigenvectors, compression=compression
+                )
             if self._group_velocities is not None:
-                w.create_dataset("group_velocity", data=self._group_velocities)
+                w.create_dataset(
+                    "group_velocity",
+                    data=self._group_velocities,
+                    compression=compression,
+                )
 
-    def write_yaml(self, filename="mesh.yaml"):
+    def write_yaml(self, filename: str | os.PathLike = "mesh.yaml") -> None:
         """Write results to yaml file."""
         natom = len(self._cell)
         rec_lattice = np.linalg.inv(self._cell.cell)  # column vectors
@@ -395,14 +653,14 @@ class Mesh(MeshBase):
         lines.append("mesh: [ %5d, %5d, %5d ]" % tuple(self._mesh))
         lines.append("nqpoint: %-7d" % self._qpoints.shape[0])
         lines.append("reciprocal_lattice:")
-        for vec, axis in zip(rec_lattice.T, ("a*", "b*", "c*")):
+        for vec, axis in zip(rec_lattice.T, ("a*", "b*", "c*"), strict=True):
             lines.append("- [ %12.8f, %12.8f, %12.8f ] # %2s" % (tuple(vec) + (axis,)))
         lines.append("natom:   %-7d" % natom)
         lines.append(str(self._cell))
         lines.append("")
         lines.append("phonon:")
 
-        for i, (q, d) in enumerate(zip(self._qpoints, distances)):
+        for i, (q, d) in enumerate(zip(self._qpoints, distances, strict=True)):
             lines.append("- q-position: [ %12.7f, %12.7f, %12.7f ]" % tuple(q))
             lines.append("  distance_from_gamma: %12.9f" % d)
             lines.append("  weight: %-5d" % self._weights[i])
@@ -436,19 +694,36 @@ class Mesh(MeshBase):
         with open(filename, "w") as w:
             w.write("\n".join(lines))
 
-    def _set_phonon(self):
-        import phonopy._phonopy as phonoc
-
+    def _set_phonon(self) -> None:
         num_band = len(self._cell) * 3
         num_qpoints = len(self._qpoints)
 
-        self._frequencies = np.zeros((num_qpoints, num_band), dtype="double")
-        if phonoc.use_openmp():
-            dynmat = run_dynamical_matrix_solver_c(
-                self._dynamical_matrix, self._qpoints
+        # The batched DM build is used whenever a parallel kernel is
+        # available: the C path requires OpenMP (compile-time), but the
+        # Rust path is rayon-parallel without an extra runtime check.
+        use_batched_build = self._lang == "Rust" or c_use_openmp()
+
+        if use_batched_build:
+            dynmat = get_dynamical_matrices_at_qpoints(
+                self._dynamical_matrix,
+                self._qpoints,
+                lang=self._lang,
             )
-            eigenvectors = dynmat
-        elif self._with_eigenvectors:
+            eigenvalues, eigenvectors = diagonalize_dynamical_matrices(
+                dynmat,
+                with_eigenvectors=self._with_eigenvectors,
+                lang=self._lang,
+            )
+            self._frequencies = np.ascontiguousarray(
+                np.sqrt(np.abs(eigenvalues)) * np.sign(eigenvalues) * self._factor,
+                dtype="double",
+            )
+            if self._with_eigenvectors:
+                self._eigenvectors = eigenvectors
+            return
+
+        self._frequencies = np.zeros((num_qpoints, num_band), dtype="double")
+        if self._with_eigenvectors:
             dtype = "c%d" % (np.dtype("double").itemsize * 2)
             eigenvectors = np.zeros(
                 (
@@ -461,16 +736,13 @@ class Mesh(MeshBase):
             )
 
         for i, q in enumerate(self._qpoints):
-            if phonoc.use_openmp():
-                dm = dynmat[i]
-            else:
-                self._dynamical_matrix.run(q)
-                dm = self._dynamical_matrix.dynamical_matrix
+            self._dynamical_matrix.run(q)
+            dm = self._dynamical_matrix.dynamical_matrix
             if self._with_eigenvectors:
-                eigvals, eigenvectors[i] = np.linalg.eigh(dm)
+                eigvals, eigenvectors[i] = np.linalg.eigh(dm)  # type: ignore
                 eigenvalues = eigvals.real
             else:
-                eigenvalues = np.linalg.eigvalsh(dm).real
+                eigenvalues = np.linalg.eigvalsh(dm).real  # type: ignore
             self._frequencies[i] = (
                 np.array(
                     np.sqrt(abs(eigenvalues)) * np.sign(eigenvalues),
@@ -483,7 +755,7 @@ class Mesh(MeshBase):
         if self._with_eigenvectors:
             self._eigenvectors = eigenvectors
 
-    def _set_group_velocities(self, group_velocity):
+    def _set_group_velocities(self, group_velocity: GroupVelocity) -> None:
         group_velocity.run(self._qpoints)
         self._group_velocities = group_velocity.group_velocities
 
@@ -503,16 +775,21 @@ class IterMesh(MeshBase):
 
     def __init__(
         self,
-        dynamical_matrix,
-        mesh,
-        shift=None,
-        is_time_reversal=True,
-        is_mesh_symmetry=True,
-        with_eigenvectors=False,
-        is_gamma_center=False,
-        rotations=None,  # Point group operations in real space
-        factor=VaspToTHz,
-    ):
+        dynamical_matrix: DynamicalMatrix,
+        mesh: float | Sequence[int] | NDArray[np.int64],
+        shift: Sequence[float] | NDArray[np.double] | None = None,
+        is_time_reversal: bool = True,
+        is_mesh_symmetry: bool = True,
+        with_eigenvectors: bool = False,
+        is_gamma_center: bool = False,
+        rotations: Sequence[Sequence[Sequence[int]]]
+        | Sequence[NDArray[np.int64]]
+        | NDArray[np.int64]
+        | None = None,  # Point group operations in real space
+        primitive_symmetry: Symmetry | None = None,
+        factor: float | None = None,
+        lang: Literal["C", "Rust"] | None = None,
+    ) -> None:
         """Init method."""
         super().__init__(
             dynamical_matrix,
@@ -523,14 +800,18 @@ class IterMesh(MeshBase):
             with_eigenvectors=with_eigenvectors,
             is_gamma_center=is_gamma_center,
             rotations=rotations,
+            primitive_symmetry=primitive_symmetry,
             factor=factor,
+            lang=lang,
         )
 
-    def __iter__(self):
+    def __iter__(self) -> IterMesh:
         """Define iterator over q-points."""
         return self
 
-    def __next__(self):
+    def __next__(
+        self,
+    ) -> tuple[NDArray[np.double], NDArray[np.cdouble] | None]:
         """Calculate phonons at a q-point."""
         if self._q_count == len(self._qpoints):
             self._q_count = 0
@@ -539,11 +820,12 @@ class IterMesh(MeshBase):
             q = self._qpoints[self._q_count]
             self._dynamical_matrix.run(q)
             dm = self._dynamical_matrix.dynamical_matrix
-            if self._with_eigenvectors:
-                eigvals, eigenvectors = np.linalg.eigh(dm)
-                eigenvalues = eigvals.real
-            else:
-                eigenvalues = np.linalg.eigvalsh(dm).real
+            assert dm is not None
+            eigvals, eigvecs = diagonalize_dynamical_matrices(
+                dm[None], with_eigenvectors=self._with_eigenvectors, lang=self._lang
+            )
+            eigenvalues = eigvals[0]
+            eigenvectors = None if eigvecs is None else eigvecs[0]
             frequencies = (
                 np.array(
                     np.sqrt(abs(eigenvalues)) * np.sign(eigenvalues),

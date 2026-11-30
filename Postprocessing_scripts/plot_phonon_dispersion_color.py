@@ -5,13 +5,6 @@ import importlib.util
 import logging
 import os
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, 
-                    format='%(asctime)s - %(levelname)s - %(message)s',
-                    datefmt='%Y-%m-%d %H:%M:%S')
-
-logging.info("Starting script execution")
-
 def check_and_install_packages():
     """Check if required packages are installed and install them if needed."""
     logging.info("Checking required packages")
@@ -38,16 +31,118 @@ def check_and_install_packages():
     else:
         logging.info("All required packages are already installed")
 
-# Check and install required packages
-check_and_install_packages()
 
-import numpy as np
-import matplotlib.pyplot as plt
-import yaml
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    )
+    logging.info("Starting script execution")
+    check_and_install_packages()
+
 import argparse
-import re
-from matplotlib.collections import LineCollection
 from collections import defaultdict
+import numpy as np
+import yaml
+
+# Physical unit conversion constants (matching phonopy.physical_units)
+_THZ_TO_CM = 33.3564095198152
+_THZ_TO_EV = 0.004135667696923859
+_THZ_TO_MEV = _THZ_TO_EV * 1000.0
+_VASP_TO_THZ = 15.633302300230191
+
+_TARGET_UNITS = {
+    "thz": ("THz", "Frequency (THz)", 1.0),
+    "cm-1": ("cm⁻¹", r"Frequency (cm$^{-1}$)", _THZ_TO_CM),
+    "cm^-1": ("cm⁻¹", r"Frequency (cm$^{-1}$)", _THZ_TO_CM),
+    "cm⁻¹": ("cm⁻¹", r"Frequency (cm$^{-1}$)", _THZ_TO_CM),
+    "mev": ("meV", "Frequency (meV)", _THZ_TO_MEV),
+    "ev": ("eV", "Frequency (eV)", _THZ_TO_EV),
+}
+
+
+def resolve_frequency_conversion(
+    band_data,
+    factor=None,
+    frequency_unit=None,
+    ylabel=None,
+):
+    """Determine frequency scale factor and y-axis label from band.yaml metadata.
+
+    Parameters
+    ----------
+    band_data : dict
+        Parsed contents of ``band.yaml``.
+    factor : float, optional
+        Explicit multiplicative factor applied to frequencies stored in
+        ``band.yaml`` (similar to ``phonopy-bandplot --factor``).
+    frequency_unit : str, optional
+        Target frequency unit (``"THz"``, ``"cm-1"``, ``"meV"``, or ``"eV"``).
+        Mutually exclusive with ``factor``.
+    ylabel : str, optional
+        Explicit y-axis label override.
+
+    Returns
+    -------
+    tuple[float, str, str]
+        ``(scale_factor, unit_str, axis_label)`` where ``scale_factor``
+        multiplies the raw frequencies in ``band.yaml``.
+
+    """
+    if factor is not None and frequency_unit is not None:
+        raise ValueError("Cannot specify both --factor and --frequency-unit.")
+
+    base_factor = None
+    calculator = None
+    if isinstance(band_data, dict):
+        raw_base = band_data.get("frequency_unit_conversion_factor")
+        if raw_base is not None:
+            base_factor = float(raw_base)
+        calculator = band_data.get("calculator")
+
+    # Resolve using phonopy if available, otherwise fall back to local constants.
+    def _resolve_from_scale(scale):
+        try:
+            from phonopy.phonon.pam import resolve_frequency_unit_from_scale
+
+            return resolve_frequency_unit_from_scale(
+                scale_factor=scale,
+                base_unit_conversion_factor=base_factor,
+                calculator=calculator,
+            )
+        except ImportError:
+            eff_base = base_factor if base_factor is not None else _VASP_TO_THZ
+            ratio = (eff_base * float(scale)) / _VASP_TO_THZ
+            to_thz = _VASP_TO_THZ / (eff_base * float(scale))
+            if np.isclose(ratio, 1.0, rtol=1e-3):
+                return "THz", "Frequency (THz)", 1.0
+            if np.isclose(ratio, _THZ_TO_CM, rtol=1e-3):
+                return "cm⁻¹", r"Frequency (cm$^{-1}$)", 1.0 / _THZ_TO_CM
+            if np.isclose(ratio, _THZ_TO_EV, rtol=1e-3):
+                return "eV", "Frequency (eV)", 1.0 / _THZ_TO_EV
+            if np.isclose(ratio, _THZ_TO_MEV, rtol=1e-3):
+                return "meV", "Frequency (meV)", 1.0 / _THZ_TO_MEV
+            return "", "Frequency", to_thz
+
+    if frequency_unit is not None:
+        key = frequency_unit.strip().lower()
+        if key not in _TARGET_UNITS:
+            valid = ", ".join(["THz", "cm-1", "meV", "eV"])
+            raise ValueError(
+                f"Unsupported frequency unit '{frequency_unit}'. Choose from: {valid}."
+            )
+        target_unit_str, target_label, thz_to_target = _TARGET_UNITS[key]
+        _, _, base_to_thz = _resolve_from_scale(1.0)
+        scale_factor = float(base_to_thz) * float(thz_to_target)
+        unit_str = target_unit_str
+        axis_label = ylabel if ylabel is not None else target_label
+        return scale_factor, unit_str, axis_label
+
+    scale_factor = 1.0 if factor is None else float(factor)
+    unit_str, inferred_label, _ = _resolve_from_scale(scale_factor)
+    axis_label = ylabel if ylabel is not None else inferred_label
+    return scale_factor, unit_str, axis_label
 
 
 def read_band_yaml(filename):
@@ -95,7 +190,7 @@ def read_vesta_colors(filename):
                     continue
                 
                 parts = line.split()
-                if len(parts) >= 7:  # Format: Z Element ... R G B
+                if len(parts) >= 8:  # Format: Z Element ... R G B
                     element = parts[1]
                     r, g, b = float(parts[5]), float(parts[6]), float(parts[7])
                     element_colors[element] = (r, g, b)
@@ -166,7 +261,7 @@ def calculate_distances(band_data):
     return [phonon['distance'] for phonon in band_data['phonon']]
 
 
-def get_band_structure(band_data):
+def get_band_structure(band_data, frequency_scale_factor=1.0):
     """Extract band structure data from the YAML file."""
     logging.info("Extracting band structure data")
     q_distances = calculate_distances(band_data)
@@ -189,7 +284,7 @@ def get_band_structure(band_data):
             logging.info(f"Processed {i}/{n_qpoints} q-points")
             
         for j, band in enumerate(phonon['band']):
-            frequencies[i, j] = band['frequency']
+            frequencies[i, j] = band['frequency'] * float(frequency_scale_factor)
             
             # Calculate weights for each element based on eigenvectors
             element_weights = calculate_weights(band['eigenvector'], band_data['points'])
@@ -199,17 +294,34 @@ def get_band_structure(band_data):
     return q_distances, frequencies, element_weights_data
 
 
-def plot_phonon_bands(q_distances, frequencies, element_weights_data, element_colors, method='mixed', band_data=None, figure_size=(10, 7)):
+def plot_phonon_bands(
+    q_distances,
+    frequencies,
+    element_weights_data,
+    element_colors,
+    method='mixed',
+    band_data=None,
+    figure_size=(10, 7),
+    ylabel=None,
+    frequency_scale_factor=1.0,
+    fmin=None,
+    fmax=None,
+):
     """Plot phonon bands with element-projected colors."""
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+    from matplotlib.patches import Patch
+
     logging.info(f"Plotting phonon bands using {method} method")
-    n_qpoints = len(q_distances)
     n_bands = frequencies.shape[1]
     
-    plt.figure(figsize=figure_size)
+    fig, ax = plt.subplots(figsize=figure_size)
     
-    # Get unique elements for legend
+    # Build O(1) lookup table and collect unique elements for legend
+    weights_lookup = {}
     unique_elements = set()
-    for _, _, element_weights in element_weights_data:
+    for q_idx, b_idx, element_weights in element_weights_data:
+        weights_lookup[(q_idx, b_idx)] = element_weights
         unique_elements.update(element_weights.keys())
     
     logging.info(f"Found elements in the structure: {', '.join(sorted(unique_elements))}")
@@ -225,22 +337,19 @@ def plot_phonon_bands(q_distances, frequencies, element_weights_data, element_co
             points = np.array([q_distances, frequencies[:, band_idx]]).T.reshape(-1, 1, 2)
             segments = np.concatenate([points[:-1], points[1:]], axis=1)
             
-            colors = []
-            for i in range(len(segments)):
-                # Get the element weights for this q-point and band
-                for q_idx, b_idx, element_weights in element_weights_data:
-                    if q_idx == i and b_idx == band_idx:
-                        mixed_color = mix_colors(element_weights, element_colors)
-                        colors.append(mixed_color)
-                        break
+            colors = [
+                mix_colors(weights_lookup[(i, band_idx)], element_colors)
+                for i in range(len(segments))
+                if (i, band_idx) in weights_lookup
+            ]
             
             lc = LineCollection(segments, colors=colors, linewidths=2.5)
-            plt.gca().add_collection(lc)
+            ax.add_collection(lc)
             
     elif method == 'scatter':
         # Scatter plot approach with color intensity based on element weight
         logging.info("Using scatter point coloring method")
-        for element in unique_elements:
+        for element in sorted(unique_elements):
             # Skip if element color not found
             if element not in element_colors:
                 logging.warning(f"No color found for element {element}, skipping")
@@ -253,8 +362,14 @@ def plot_phonon_bands(q_distances, frequencies, element_weights_data, element_co
             for q_idx, band_idx, element_weights in element_weights_data:
                 weight = element_weights.get(element, 0)
                 if weight > 0.01:  # Only plot points with significant contribution
-                    plt.scatter(q_distances[q_idx], frequencies[q_idx, band_idx], 
-                                color=element_color, s=weight*20, alpha=weight, zorder=3)
+                    ax.scatter(
+                        q_distances[q_idx],
+                        frequencies[q_idx, band_idx],
+                        color=element_color,
+                        s=weight * 20,
+                        alpha=weight,
+                        zorder=3,
+                    )
                     points_plotted += 1
             
             logging.info(f"Plotted {points_plotted} points for element {element}")
@@ -264,20 +379,25 @@ def plot_phonon_bands(q_distances, frequencies, element_weights_data, element_co
     special_points = []
     labels = []
     
-    if band_data is not None:
-        # Extract special points from segment_nqpoint
+    if band_data is not None and 'segment_nqpoint' in band_data:
+        segment_nqpoints = band_data['segment_nqpoint']
+        band_labels = band_data.get('labels')
         idx = 0
-        for i, nqpoint in enumerate(band_data['segment_nqpoint']):
-            special_points.append(q_distances[idx])
-            # Extract label from the segment info
-            start_label = band_data['labels'][i][0]
-            labels.append(start_label)
-            
-            idx += nqpoint - 1
+        for i, nqpoint in enumerate(segment_nqpoints):
+            point_idx = min(idx, len(q_distances) - 1)
+            special_points.append(q_distances[point_idx])
+            if band_labels and i < len(band_labels):
+                labels.append(band_labels[i][0])
+            else:
+                labels.append('')
+            idx += nqpoint
             
         # Add the final point
         special_points.append(q_distances[-1])
-        labels.append(band_data['labels'][-1][1])
+        if band_labels:
+            labels.append(band_labels[-1][1])
+        else:
+            labels.append('')
     else:
         # If band_data not provided, just use min and max q_distances
         special_points = [q_distances[0], q_distances[-1]]
@@ -285,41 +405,43 @@ def plot_phonon_bands(q_distances, frequencies, element_weights_data, element_co
     
     # Plot vertical lines at high-symmetry points
     for x in special_points:
-        plt.axvline(x=x, color='k', linestyle='-', linewidth=0.5)
+        ax.axvline(x=x, color='k', linestyle='-', linewidth=0.5)
     
     # Set the x-axis ticks and labels
-    plt.xticks(special_points, labels)
+    ax.set_xticks(special_points)
+    ax.set_xticklabels(labels)
     
-    # Set plot limits and labels
-    plt.xlim(q_distances[0], q_distances[-1])
-    frequency_max = np.max(frequencies)
-    plt.ylim(min(0, np.min(frequencies)), max(frequency_max, 18))
-    plt.ylabel('Frequency (THz)')
+    # Set plot limits and labels dynamically
+    ax.set_xlim(q_distances[0], q_distances[-1])
+    y_min = fmin if fmin is not None else min(0.0, float(np.min(frequencies)))
+    if fmax is not None:
+        y_max = fmax
+    else:
+        freq_max = float(np.max(frequencies))
+        margin = 0.05 * (freq_max - y_min) if freq_max > y_min else 1.0
+        y_max = freq_max + margin
+    ax.set_ylim(y_min, y_max)
+
+    if ylabel is None:
+        _, _, resolved_ylabel = resolve_frequency_conversion(
+            band_data=band_data,
+            factor=frequency_scale_factor,
+        )
+        ylabel = resolved_ylabel
+    ax.set_ylabel(ylabel)
 
     # Create legend for elements
-    legend_elements = []
-    for element in sorted(unique_elements):
-        if element in element_colors:
-            from matplotlib.patches import Patch
-            legend_elements.append(Patch(facecolor=element_colors[element], label=element))
-    
-    plt.legend(handles=legend_elements, loc='upper right')
-    
+    legend_elements = [
+        Patch(facecolor=element_colors[element], label=element)
+        for element in sorted(unique_elements)
+        if element in element_colors
+    ]
+    if legend_elements:
+        ax.legend(handles=legend_elements, loc='upper right')
 
-    
-    # Create legend for elements (only for mixed method, scatter method handles its own legend)
-    if method == 'mixed':
-        legend_elements = []
-        for element in sorted(unique_elements):
-            if element in element_colors:
-                from matplotlib.patches import Patch
-                legend_elements.append(Patch(facecolor=element_colors[element], label=element))
-        
-        plt.legend(handles=legend_elements, loc='upper right')
-
-    plt.tight_layout()
+    fig.tight_layout()
     logging.info("Finished creating plot")
-    return plt.gcf()
+    return fig
 
 
 if __name__ == "__main__":
@@ -330,6 +452,18 @@ if __name__ == "__main__":
     parser.add_argument('--method', choices=['mixed', 'scatter'], default='mixed', 
                         help='Coloring method: mix RGB values or use scatter points')
     parser.add_argument('--output', default='phonon_dispersion_colored.png', help='Output filename')
+    parser.add_argument('--factor', type=float, default=None,
+                        help='Frequency scaling factor applied to band.yaml frequencies '
+                             '(e.g., 33.35641 to convert THz to cm^-1)')
+    parser.add_argument('--frequency-unit', type=str, default=None,
+                        choices=['THz', 'cm-1', 'meV', 'eV'],
+                        help='Target frequency unit for automatic conversion and y-axis label')
+    parser.add_argument('--ylabel', type=str, default=None,
+                        help='Custom y-axis label (overrides automatic frequency unit label)')
+    parser.add_argument('--fmin', type=float, default=None,
+                        help='Minimum frequency for y-axis')
+    parser.add_argument('--fmax', type=float, default=None,
+                        help='Maximum frequency for y-axis')
     parser.add_argument('--max-qpoints', type=int, default=None, 
                         help='Maximum number of q-points to process (for testing/debugging)')
     parser.add_argument('--downsample', type=int, default=1,
@@ -343,25 +477,40 @@ if __name__ == "__main__":
     args = parser.parse_args()
     
     logging.info(f"Arguments: band={args.band}, colors={args.colors}, method={args.method}, output={args.output}, "
-                f"max_qpoints={args.max_qpoints}, downsample={args.downsample}, no_display={args.no_display}, "
+                f"factor={args.factor}, frequency_unit={args.frequency_unit}, ylabel={args.ylabel}, "
+                f"fmin={args.fmin}, fmax={args.fmax}, max_qpoints={args.max_qpoints}, "
+                f"downsample={args.downsample}, no_display={args.no_display}, "
                 f"dpi={args.dpi}, figure_size={args.figure_size}")
     
     # Parse figure size
     try:
         figure_width, figure_height = map(float, args.figure_size.split(','))
-    except:
+    except ValueError:
         logging.warning(f"Invalid figure size format: {args.figure_size}. Using default 10,7.")
         figure_width, figure_height = 10, 7
     
-    # Set the backend to non-interactive if requested
+    # Set the backend to non-interactive BEFORE importing pyplot
     if args.no_display:
         logging.info("Using non-interactive Agg backend")
         import matplotlib
         matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
     
     try:
         # Read the data
         band_data = read_band_yaml(args.band)
+
+        # Resolve frequency conversion factor and dynamic y-axis label
+        scale_factor, unit_str, axis_label = resolve_frequency_conversion(
+            band_data=band_data,
+            factor=args.factor,
+            frequency_unit=args.frequency_unit,
+            ylabel=args.ylabel,
+        )
+        logging.info(
+            f"Frequency settings: scale_factor={scale_factor}, "
+            f"unit={unit_str or 'custom'}, ylabel={axis_label}"
+        )
         
         # Process data based on max_qpoints and downsample options
         if args.max_qpoints is not None and args.max_qpoints > 0:
@@ -376,17 +525,17 @@ if __name__ == "__main__":
             
             # Store original segment info for later use
             original_segment_nqpoint = band_data['segment_nqpoint'].copy()
-            original_labels = band_data['labels'].copy()
+            original_n_qpoints = len(band_data['phonon'])
             
             # Keep every nth q-point, but ensure we keep special points
             downsampled_phonons = []
-            special_indices = []
+            special_indices = set()
             
             # Get all special point indices
             current_index = 0
             for nqpoint in original_segment_nqpoint:
-                special_indices.append(current_index)  # Start of segment
-                special_indices.append(current_index + nqpoint - 1)  # End of segment
+                special_indices.add(current_index)  # Start of segment
+                special_indices.add(current_index + nqpoint - 1)  # End of segment
                 current_index += nqpoint
             
             # Downsample while preserving special points
@@ -398,45 +547,58 @@ if __name__ == "__main__":
             
             # Calculate new segment_nqpoint values based on downsampling
             new_segment_nqpoint = []
-            current_index = 0
-            
             for i, nqpoint in enumerate(original_segment_nqpoint):
-                # Calculate how many points will be in this segment after downsampling
-                if i == 0:
-                    # For first segment, count explicitly
-                    points_before = 0
-                    points_after = nqpoint - 1
-                else:
-                    points_before = sum(original_segment_nqpoint[:i])
-                    points_after = points_before + nqpoint - 1
-                
-                # Count how many points we'll have after downsampling (including both endpoints)
-                new_nqpoint = sum(1 for j in range(points_before, points_after + 1) 
-                                if j % args.downsample == 0 or j in special_indices)
-                
-                # Ensure we have at least 2 points per segment (start and end)
+                points_before = sum(original_segment_nqpoint[:i])
+                points_after = points_before + nqpoint - 1
+                new_nqpoint = sum(
+                    1
+                    for j in range(points_before, points_after + 1)
+                    if j % args.downsample == 0 or j in special_indices
+                )
                 new_nqpoint = max(2, new_nqpoint)
                 new_segment_nqpoint.append(new_nqpoint)
-                current_index += new_nqpoint
             
             # Update segment info in band_data
             band_data['segment_nqpoint'] = new_segment_nqpoint
             
             # Since we preserved special points, we can use the band_data for plotting
             band_data_for_plot = band_data
-            logging.info(f"Downsampled from {len(band_data['phonon'])} to {len(downsampled_phonons)} points while preserving special points")
+            logging.info(
+                f"Downsampled from {original_n_qpoints} to {len(downsampled_phonons)} "
+                "points while preserving special points"
+            )
         else:
             band_data_for_plot = band_data
-        
-        element_colors = read_vesta_colors(args.colors)
+
+        colors_path = args.colors
+        if not os.path.exists(colors_path) and colors_path == 'elements-VESTA.ini.txt':
+            script_dir_colors = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'elements-VESTA.ini.txt'
+            )
+            if os.path.exists(script_dir_colors):
+                colors_path = script_dir_colors
+        element_colors = read_vesta_colors(colors_path)
         
         # Get band structure data
-        q_distances, frequencies, element_weights_data = get_band_structure(band_data)
+        q_distances, frequencies, element_weights_data = get_band_structure(
+            band_data,
+            frequency_scale_factor=scale_factor,
+        )
         
         # Plot the phonon dispersion
-        fig = plot_phonon_bands(q_distances, frequencies, element_weights_data, element_colors, 
-                             method=args.method, band_data=band_data_for_plot,
-                             figure_size=(figure_width, figure_height))
+        fig = plot_phonon_bands(
+            q_distances,
+            frequencies,
+            element_weights_data,
+            element_colors,
+            method=args.method,
+            band_data=band_data_for_plot,
+            figure_size=(figure_width, figure_height),
+            ylabel=axis_label,
+            frequency_scale_factor=scale_factor,
+            fmin=args.fmin,
+            fmax=args.fmax,
+        )
         
         # Save the figure with specified DPI
         logging.info(f"Saving figure to {args.output} with DPI={args.dpi}")
@@ -451,4 +613,4 @@ if __name__ == "__main__":
         logging.info("Script completed successfully")
     except Exception as e:
         logging.error(f"Error during script execution: {str(e)}", exc_info=True)
-        sys.exit(1) 
+        sys.exit(1)

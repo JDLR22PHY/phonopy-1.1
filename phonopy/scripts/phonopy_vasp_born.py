@@ -1,37 +1,4 @@
-# Copyright (C) 2012 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
-
+# SPDX-License-Identifier: BSD-3-Clause
 import sys
 import warnings
 
@@ -53,7 +20,12 @@ def get_options():
     """Parse command-line options."""
     import argparse
 
-    parser = argparse.ArgumentParser(description="Phonopy vasp-born command-line-tool")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Phonopy vasp-born command-line-tool. Reads NAC parameters from "
+            "vaspout.h5, vasprun.xml, or OUTCAR."
+        )
+    )
     parser.set_defaults(
         num_atoms=None,
         primitive_axes=None,
@@ -86,12 +58,15 @@ def get_options():
         "--outcar",
         dest="read_outcar",
         action="store_true",
-        help=(
-            "Read OUTCAR instead of vasprun.xml. " "POSCAR is necessary in this case."
-        ),
+        help=("Read OUTCAR instead of vasprun.xml. POSCAR is necessary in this case."),
     )
     parser.add_argument(
-        "filenames", nargs="*", help="Filenames: vasprun.xml or OUTCAR and POSCAR"
+        "filenames",
+        nargs="*",
+        help=(
+            "Filenames: vaspout.h5, vasprun.xml, or OUTCAR and POSCAR. A "
+            "vaspout.h5 file (.h5 suffix) is read directly."
+        ),
     )
     args = parser.parse_args()
     return args
@@ -127,14 +102,14 @@ def run():
     if args.supercell_matrix:
         vals = [int(x) for x in args.supercell_matrix.split()]
         if len(vals) == 9:
-            supercell_matrix = np.reshape(np.array(vals, dtype="intc"), (3, 3))
+            supercell_matrix = np.reshape(np.array(vals, dtype="int64"), (3, 3))
         elif len(vals) == 3:
-            supercell_matrix = np.diag(np.array(vals, dtype="intc"))
+            supercell_matrix = np.diag(np.array(vals, dtype="int64"))
         else:
             print("Supercell matrix is incorrectly set.")
             sys.exit(1)
     else:
-        supercell_matrix = np.eye(3, dtype="intc")
+        supercell_matrix = np.eye(3, dtype="int64")
 
     with warnings.catch_warnings():
         # To catch warnings as error, set warnings.simplefilter("error")

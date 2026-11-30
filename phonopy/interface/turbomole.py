@@ -1,49 +1,27 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """CRYSTAL calculator interface."""
 
 # Copyright (C) 2019 Antti J. Karttunen (antti.j.karttunen@iki.fi)
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+
+from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 from phonopy.interface.vasp import check_forces, get_drift_forces
 from phonopy.structure.atoms import PhonopyAtoms
 
 
-def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
+def parse_set_of_forces(
+    num_atoms: int,
+    forces_filenames: Sequence[str | os.PathLike],
+    verbose: bool = True,
+) -> list[NDArray[np.double]]:
     """Parse forces from output files."""
     # Filenames = subdirectories supercell-001, supercell-002, ...
     force_sets = []
@@ -60,7 +38,7 @@ def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
         # coordinates (num_atoms lines)
         # gradients (num_atoms lines)
         # $end
-        turbomole_forces = []
+        turbomole_forces: Any = []
         for line in lines[2 + num_atoms : 2 + 2 * num_atoms]:
             # Replace D with E in double precision floats
             turbomole_forces.append([float(x.replace("D", "E")) for x in line.split()])
@@ -84,7 +62,7 @@ def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
         return []
 
 
-def read_turbomole(filename):
+def read_turbomole(filename: str | os.PathLike) -> PhonopyAtoms:
     """Read crystal structure."""
     # filename is typically "control"
     f_turbomole = open(filename)
@@ -100,7 +78,7 @@ def read_turbomole(filename):
     return cell
 
 
-def write_turbomole(filename, cell):
+def write_turbomole(filename: str, cell: PhonopyAtoms) -> None:
     """Write cell to file."""
     # Write geometry in a new directory
     # Check if directory exists (directory supercell will already exist for phono3py)
@@ -116,7 +94,7 @@ def write_turbomole(filename, cell):
     lines += "  nkpoints KPOINTS_HERE\n"
     lines += "$scfconv 10\n"
     lines += "$lattice\n"
-    lattice = cell.get_cell()
+    lattice = cell.cell
     for lattvec in lattice:
         lines += ("%12.8f" * 3 + "\n") % tuple(lattvec)
     lines += "$end\n"
@@ -125,10 +103,10 @@ def write_turbomole(filename, cell):
     f_control.close()
 
     # Create coord file
-    symbols = cell.get_chemical_symbols()
-    positions = cell.get_positions()
+    symbols = cell.symbols
+    positions = cell.positions
     lines = "$coord\n"
-    for atom, pos in zip(symbols, positions):
+    for atom, pos in zip(symbols, positions, strict=True):
         lines += ("%16.12f" * 3 + "   %s\n") % (pos[0], pos[1], pos[2], atom.lower())
     lines += "$end\n"
     f_coord = open(os.path.join(filename, "coord"), "w")
@@ -137,11 +115,15 @@ def write_turbomole(filename, cell):
 
 
 def write_supercells_with_displacements(
-    supercell, cells_with_displacements, ids, pre_filename="supercell", width=3
-):
+    supercell: PhonopyAtoms,
+    cells_with_displacements: Sequence[PhonopyAtoms],
+    ids: NDArray[np.int64] | Sequence[int],
+    pre_filename: str = "supercell",
+    width: int = 3,
+) -> None:
     """Write supercells with displacements to files."""
     write_turbomole(pre_filename, supercell)
-    for i, cell in zip(ids, cells_with_displacements):
+    for i, cell in zip(ids, cells_with_displacements, strict=True):
         filename = "{pre_filename}-{0:0{width}}".format(
             i, pre_filename=pre_filename, width=width
         )
@@ -151,22 +133,21 @@ def write_supercells_with_displacements(
 class TurbomoleIn:
     """Class to create TURBOMOLE input file."""
 
-    def __init__(self, lines):
+    def __init__(self, lines: list[str]) -> None:
         """Init method."""
-        self._tags = {
+        self._tags: dict[str, Any] = {
             "lattice_vectors": None,
             "atomic_species": None,
             "coordinates": None,
         }
 
-        self._values = None
         self._collect(lines)
 
-    def get_tags(self):
+    def get_tags(self) -> dict[str, Any]:
         """Return tags."""
         return self._tags
 
-    def _collect(self, lines):
+    def _collect(self, lines: list[str]) -> None:
         # Reads TURBOMOLE control and coord files
         #  (lattice vectors, cartesian atomic positions).
         ll = 0
@@ -189,7 +170,7 @@ class TurbomoleIn:
             #      2.58949092075      2.58949092075      2.58949092075      si
             elif "$coord" in line:
                 if line.strip() == "$coord":
-                    # Embdedded coordinates.
+                    # Embedded coordinates.
                     ll += 1
                     while ll < len(lines):
                         atom = lines[ll].split()

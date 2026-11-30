@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Pytest configuration."""
 
 from __future__ import annotations
@@ -5,14 +6,42 @@ from __future__ import annotations
 import pathlib
 from collections.abc import Callable
 
+import matplotlib
 import numpy as np
 import pytest
 
 import phonopy
 from phonopy import Phonopy
+from phonopy.interface.phonopy_yaml import read_cell_yaml
 from phonopy.structure.atoms import PhonopyAtoms
 
+# Use the non-interactive Agg backend for the whole test session,
+# consistent with MPLBACKEND=Agg on CI.
+matplotlib.use("Agg")
+
 cwd = pathlib.Path(__file__).parent
+
+
+@pytest.fixture(scope="session")
+def agno2_cell() -> PhonopyAtoms:
+    """Return AgNO2 cell (Imm2)."""
+    return read_cell_yaml(cwd / "AgNO2_cell.yaml")
+
+
+@pytest.fixture(scope="session")
+def aln_cell() -> PhonopyAtoms:
+    """Return AlN cell (P6_3mc)."""
+    a = 3.111
+    c = 4.978
+    lattice = [[a, 0, 0], [-a / 2, a * np.sqrt(3) / 2, 0], [0, 0, c]]
+    symbols = ["Al", "Al", "N", "N"]
+    positions = [
+        [1.0 / 3, 2.0 / 3, 0.0009488200000000],
+        [2.0 / 3, 1.0 / 3, 0.5009488200000001],
+        [1.0 / 3, 2.0 / 3, 0.6190511800000000],
+        [2.0 / 3, 1.0 / 3, 0.1190511800000000],
+    ]
+    return PhonopyAtoms(cell=lattice, symbols=symbols, scaled_positions=positions)
 
 
 @pytest.fixture(scope="session")
@@ -135,7 +164,6 @@ def ph_nacl_nonac_dense_svecs() -> Phonopy:
         force_sets_filename=force_sets_filename,
         is_nac=False,
         is_compact_fc=True,
-        store_dense_svecs=True,
         log_level=1,
         produce_fc=True,
     )
@@ -160,9 +188,6 @@ def ph_nacl_rd_symfc() -> Phonopy:
     compute force constants.
 
     """
-    pytest.importorskip("symfc")
-    pytest.importorskip("spglib", minversion="2.5")
-
     yaml_filename = cwd / "phonopy_params_NaCl-rd.yaml.xz"
     return phonopy.load(
         yaml_filename, log_level=1, fc_calculator="symfc", is_compact_fc=True
@@ -213,11 +238,69 @@ def ph_tio2() -> Phonopy:
 
 
 @pytest.fixture(scope="session")
+def ph_tio2_nofcsym() -> Phonopy:
+    """Return Phonopy class instance of anataze TiO2 3x3x1.
+
+    Without symmetrizing force constants.
+    Full FC.
+
+    """
+    yaml_filename = cwd / "phonopy_disp_TiO2.yaml"
+    force_sets_filename = cwd / "FORCE_SETS_TiO2"
+    born_filename = cwd / "BORN_TiO2"
+    return phonopy.load(
+        yaml_filename,
+        force_sets_filename=force_sets_filename,
+        born_filename=born_filename,
+        is_compact_fc=False,
+        symmetrize_fc=False,
+        log_level=1,
+        produce_fc=True,
+    )
+
+
+@pytest.fixture(scope="session")
 def ph_zr3n4() -> Phonopy:
     """Return Phonopy class instance of anataze Zr3N4 1x1x1."""
     yaml_filename = cwd / "phonopy_params_Zr3N4.yaml"
     return phonopy.load(
         yaml_filename, is_compact_fc=False, log_level=1, produce_fc=True
+    )
+
+
+@pytest.fixture(scope="session")
+def ph_zr3n4_nofcsym() -> Phonopy:
+    """Return Phonopy class instance of anataze Zr3N4 1x1x1.
+
+    Without symmetrizing force constants.
+    Full FC.
+
+    """
+    yaml_filename = cwd / "phonopy_params_Zr3N4.yaml"
+    return phonopy.load(
+        yaml_filename,
+        is_compact_fc=False,
+        symmetrize_fc=False,
+        log_level=1,
+        produce_fc=True,
+    )
+
+
+@pytest.fixture(scope="session")
+def ph_zr3n4_nofcsym_compact_fc() -> Phonopy:
+    """Return Phonopy class instance of anataze Zr3N4 1x1x1.
+
+    Without symmetrizing force constants.
+    Compact FC.
+
+    """
+    yaml_filename = cwd / "phonopy_params_Zr3N4.yaml"
+    return phonopy.load(
+        yaml_filename,
+        is_compact_fc=True,
+        symmetrize_fc=False,
+        log_level=1,
+        produce_fc=True,
     )
 
 
@@ -237,6 +320,13 @@ def ph_srtio3() -> Phonopy:
     return phonopy.load(
         yaml_filename, is_compact_fc=False, log_level=1, produce_fc=True
     )
+
+
+@pytest.fixture(scope="session")
+def ph_kcl() -> Phonopy:
+    """Return Phonopy class instance of KCl for mlpsscha_KCl-120.pmlp."""
+    yaml_filename = cwd / "phonopy_KCl.yaml"
+    return phonopy.load(yaml_filename, produce_fc=False, log_level=1)
 
 
 @pytest.fixture(scope="session")
@@ -272,6 +362,50 @@ def convcell_sio2() -> PhonopyAtoms:
         [0.7, 0.7, 0.0],
         [0.2, 0.8, 0.5],
         [0.8, 0.2, 0.5],
+    ]
+    return PhonopyAtoms(cell=lattice, scaled_positions=points, symbols=symbols)
+
+
+@pytest.fixture(scope="session")
+def convcell_al2o3() -> PhonopyAtoms:
+    """Return PhonopyAtoms class instance of rutile Al2O3."""
+    symbols = ["Al"] * 12 + ["O"] * 18
+    lattice = [
+        [4.7742263452989944, 0.0000000000000000, 0.0000000000000000],
+        [-2.3871131726494972, 4.1346012984458653, 0.0000000000000000],
+        [-0.0000000000000000, 0.0000000000000000, 13.0113593913272219],
+    ]
+    points = [
+        [0.3333333333333357, 0.6666666666666643, 0.0187603745624614],
+        [0.3333333333333357, 0.6666666666666643, 0.3145729587708743],
+        [0.0000000000000000, 0.0000000000000000, 0.1479062921042101],
+        [0.6666666666666643, 0.3333333333333357, 0.1854270412291256],
+        [0.0000000000000000, 0.0000000000000000, 0.3520937078957900],
+        [0.0000000000000000, 0.0000000000000000, 0.6479062921042100],
+        [0.6666666666666643, 0.3333333333333357, 0.4812396254375386],
+        [0.3333333333333357, 0.6666666666666643, 0.5187603745624614],
+        [0.6666666666666643, 0.3333333333333357, 0.6854270412291257],
+        [0.6666666666666643, 0.3333333333333357, 0.9812396254375386],
+        [0.3333333333333357, 0.6666666666666643, 0.8145729587708743],
+        [0.0000000000000000, 0.0000000000000000, 0.8520937078957900],
+        [0.3058086537880128, 0.0000000000000000, 0.2500000000000000],
+        [0.3608580128786515, 0.3333333333333357, 0.0833333333333357],
+        [0.0000000000000000, 0.3058086537880128, 0.2500000000000000],
+        [0.6666666666666643, 0.0275246795453229, 0.0833333333333357],
+        [0.6941913462119872, 0.6941913462119872, 0.2500000000000000],
+        [0.9724753204546771, 0.6391419871213485, 0.0833333333333357],
+        [0.9724753204546771, 0.3333333333333357, 0.5833333333333357],
+        [0.0275246795453229, 0.6666666666666643, 0.4166666666666643],
+        [0.6666666666666643, 0.6391419871213485, 0.5833333333333357],
+        [0.3333333333333357, 0.3608580128786515, 0.4166666666666643],
+        [0.3608580128786515, 0.0275246795453229, 0.5833333333333357],
+        [0.6391419871213485, 0.9724753204546771, 0.4166666666666643],
+        [0.6391419871213485, 0.6666666666666643, 0.9166666666666643],
+        [0.6941913462119872, 0.0000000000000000, 0.7500000000000000],
+        [0.3333333333333357, 0.9724753204546771, 0.9166666666666643],
+        [0.0000000000000000, 0.6941913462119872, 0.7500000000000000],
+        [0.0275246795453229, 0.3608580128786515, 0.9166666666666643],
+        [0.3058086537880128, 0.3058086537880128, 0.7500000000000000],
     ]
     return PhonopyAtoms(cell=lattice, scaled_positions=points, symbols=symbols)
 

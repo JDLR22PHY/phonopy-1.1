@@ -1,44 +1,19 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Wien2k calculator interface."""
 
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+from __future__ import annotations
 
+import os
 import sys
+import typing
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 from phonopy.interface.vasp import check_forces, get_drift_forces
+from phonopy.physical_units import get_physical_units
 from phonopy.structure.atoms import PhonopyAtoms
 from phonopy.structure.cells import get_angles, get_cell_parameters
 from phonopy.structure.symmetry import Symmetry
@@ -46,25 +21,25 @@ from phonopy.utils import similarity_transformation
 
 
 def parse_set_of_forces(
-    disps,
-    forces_filenames,
-    supercell,
-    wien2k_P1_mode=False,  # Only for the test
-    symmetry_tolerance=None,
-    verbose=True,
-):
+    disps: Sequence[NDArray[np.double]],
+    forces_filenames: Sequence[str | os.PathLike],
+    supercell: PhonopyAtoms,
+    wien2k_P1_mode: bool = False,  # Only for the test
+    symmetry_tolerance: float | None = None,
+    verbose: bool = True,
+) -> list[NDArray[np.double]]:
     """Parse forces from output files."""
     if symmetry_tolerance is None:
         symprec = 1e-5
     else:
         symprec = symmetry_tolerance
 
-    num_atoms = supercell.get_number_of_atoms()
-    lattice = supercell.get_cell()
+    num_atoms = len(supercell)
+    lattice = supercell.cell
     is_parsed = True
     force_sets = []
 
-    for i, (filename, disp) in enumerate(zip(forces_filenames, disps)):
+    for i, (filename, disp) in enumerate(zip(forces_filenames, disps, strict=True)):
         if verbose:
             sys.stdout.write("%d. " % (i + 1))
 
@@ -80,8 +55,8 @@ def parse_set_of_forces(
             else:
                 forces = wien2k_forces
 
-        if check_forces(forces, num_atoms, filename, verbose=verbose):
-            drift_force = get_drift_forces(forces, filename=filename, verbose=verbose)
+        if check_forces(forces, num_atoms, filename, verbose=verbose):  # type: ignore[arg-type]
+            drift_force = get_drift_forces(forces, filename=filename, verbose=verbose)  # type: ignore[arg-type]
             force_sets.append(np.array(forces) - drift_force)
         else:
             is_parsed = False
@@ -92,7 +67,9 @@ def parse_set_of_forces(
         return []
 
 
-def parse_wien2k_struct(filename):
+def parse_wien2k_struct(
+    filename: str | os.PathLike,
+) -> tuple[PhonopyAtoms, list[int], list[float], list[float]]:
     """Read crystal structure."""
     with open(filename) as f:
         # 1
@@ -163,21 +140,21 @@ def parse_wien2k_struct(filename):
 
 
 def write_supercells_with_displacements(
-    supercell,
-    cells_with_displacements,
-    ids,
-    npts,
-    r0s,
-    rmts,
-    num_unitcells_in_supercell,
-    pre_filename="wien2k",
-    width=3,
-):
+    supercell: PhonopyAtoms,
+    cells_with_displacements: Sequence[PhonopyAtoms],
+    ids: NDArray[np.int64] | Sequence[int],
+    npts: list[int],
+    r0s: list[float],
+    rmts: list[float],
+    num_unitcells_in_supercell: int,
+    pre_filename: str = "wien2k",
+    width: int = 3,
+) -> None:
     """Write supercells with displacements to files."""
     npts_super = []
     r0s_super = []
     rmts_super = []
-    for i, j, k in zip(npts, r0s, rmts):
+    for i, j, k in zip(npts, r0s, rmts, strict=True):
         for _ in range(num_unitcells_in_supercell):
             npts_super.append(i)
             r0s_super.append(j)
@@ -186,7 +163,7 @@ def write_supercells_with_displacements(
     _pre_filename = pre_filename.split("/")[-1] + "S"
     write_wein2k(_pre_filename, supercell, npts_super, r0s_super, rmts_super)
 
-    for i, cell in zip(ids, cells_with_displacements):
+    for i, cell in zip(ids, cells_with_displacements, strict=True):
         symmetry = Symmetry(cell)
         filename = "{pre_filename}-{0:0{width}}.in".format(
             i, pre_filename=_pre_filename, width=width
@@ -198,20 +175,31 @@ def write_supercells_with_displacements(
         write_wein2k(filename, cell, npts_super, r0s_super, rmts_super)
 
 
-def write_wein2k(filename, cell, npts, r0s, rmts):
+def write_wein2k(
+    filename: str | os.PathLike,
+    cell: PhonopyAtoms,
+    npts: list[int],
+    r0s: list[float],
+    rmts: list[float],
+) -> None:
     """Write cell to file."""
     with open(filename, "w") as w:
         w.write(_get_wien2k_struct(cell, npts, r0s, rmts))
 
 
-def _get_wien2k_struct(cell, npts, r0s, rmts):
-    num_atom = cell.get_number_of_atoms()
-    lattice = cell.get_cell()
+def _get_wien2k_struct(
+    cell: PhonopyAtoms,
+    npts: list[int],
+    r0s: list[float],
+    rmts: list[float],
+) -> str:
+    num_atom = len(cell)
+    lattice = cell.cell
     a, b, c = get_cell_parameters(lattice)
     alpha, beta, gamma = get_angles(lattice)
-    positions = cell.get_scaled_positions()
-    symbols = cell.get_chemical_symbols()
-    numbers = cell.get_atomic_numbers()
+    positions = cell.scaled_positions
+    symbols = cell.symbols
+    numbers = cell.numbers
 
     text = ""
 
@@ -275,7 +263,14 @@ def _get_wien2k_struct(cell, npts, r0s, rmts):
     return text
 
 
-def _transform_axis(alpha, beta, gamma, a, b, c):
+def _transform_axis(
+    alpha: float,
+    beta: float,
+    gamma: float,
+    a: float,
+    b: float,
+    c: float,
+) -> tuple[list[Any], list[Any], list[Any]]:
     alpha = alpha / 180 * np.pi
     beta = beta / 180 * np.pi
     gamma = gamma / 180 * np.pi
@@ -292,7 +287,9 @@ def _transform_axis(alpha, beta, gamma, a, b, c):
     return [ax, ay, az], [0, by, bz], [0, 0, cz]
 
 
-def _parse_core_param(file):
+def _parse_core_param(
+    file: typing.IO,
+) -> tuple[list[int], list[float], list[float]]:
     npts = []
     r0s = []
     rmts = []
@@ -309,7 +306,10 @@ def _parse_core_param(file):
     return npts, r0s, rmts
 
 
-def _get_forces_wien2k(filename, lattice):
+def _get_forces_wien2k(
+    filename: str | os.PathLike,
+    lattice: NDArray[np.double],
+) -> list[NDArray[np.double]]:
     forces = []
     red_lattice = []
 
@@ -329,18 +329,24 @@ def _get_forces_wien2k(filename, lattice):
     return forces[-num_atom:]
 
 
-def _distribute_forces(supercell, disp, forces, filename, symprec):
-    natom = supercell.get_number_of_atoms()
-    lattice = supercell.get_cell()
-    symbols = supercell.get_chemical_symbols()
-    positions = supercell.get_positions() + disp
+def _distribute_forces(
+    supercell: PhonopyAtoms,
+    disp: NDArray[np.double],
+    forces: list[NDArray[np.double]],
+    filename: str | os.PathLike,
+    symprec: float,
+) -> list[Any] | bool:
+    natom = len(supercell)
+    lattice = supercell.cell
+    symbols = supercell.symbols
+    positions = supercell.positions + disp
     cell = PhonopyAtoms(cell=lattice, positions=positions, symbols=symbols)
     symmetry = Symmetry(cell, symprec)
     independent_atoms = symmetry.get_independent_atoms()
 
     # Rotation matrices in Cartesian
     rotations = []
-    for r in symmetry.get_symmetry_operations()["rotations"]:
+    for r in symmetry.symmetry_operations["rotations"]:
         rotations.append(similarity_transformation(lattice.T, r))
 
     map_operations = symmetry.get_map_operations()
@@ -355,7 +361,7 @@ def _distribute_forces(supercell, disp, forces, filename, symprec):
         return False
 
     if len(atoms_in_dot_scf) == natom:
-        print("It is assumed that there is no symmetrically-equivalent " "atoms in ")
+        print("It is assumed that there is no symmetrically-equivalent atoms in ")
         print("'%s' at wien2k calculation." % filename)
         force_set = forces
     elif len(forces) != len(independent_atoms):
@@ -368,7 +374,7 @@ def _distribute_forces(supercell, disp, forces, filename, symprec):
         indep_atoms_to_wien2k = []
         forces_remap = []
         for i, pos_wien2k in enumerate(atoms_in_dot_scf):
-            for j, pos in enumerate(cell.get_scaled_positions()):
+            for j, pos in enumerate(cell.scaled_positions):
                 diff = pos_wien2k - pos
                 diff -= np.rint(diff)
                 if (abs(diff) < symprec).all():
@@ -379,7 +385,7 @@ def _distribute_forces(supercell, disp, forces, filename, symprec):
         if len(forces_remap) != len(forces):
             print("Atomic position mapping between Wien2k and phonopy failed.")
             print("If you think this is caused by a bug of phonopy")
-            print("please report it in the phonopy mainling list.")
+            print("please report it in the phonopy mailing list.")
             return False
 
         # 2. Distribute forces from independent to dependent atoms.
@@ -391,7 +397,9 @@ def _distribute_forces(supercell, disp, forces, filename, symprec):
     return force_set
 
 
-def _get_independent_atoms_in_dot_scf(filename):
+def _get_independent_atoms_in_dot_scf(
+    filename: str | os.PathLike,
+) -> NDArray[np.double]:
     positions = []
     for line in open(filename):
         if line[:4] == ":POS":
@@ -415,13 +423,13 @@ if __name__ == "__main__":
     from phonopy.interface.vasp import read_vasp, write_vasp
 
     def _clean_scaled_positions(cell):
-        positions = cell.get_scaled_positions()
+        positions = cell.scaled_positions
         for pos in positions:
             for i in (0, 1, 2):
                 # The following %19.16f follows write_vasp
                 if float("%19.16f" % pos[i]) >= 1:
                     pos[i] -= 1.0
-        cell.set_scaled_positions(positions)
+        cell.scaled_positions = positions
 
     parser = OptionParser()
     parser.set_defaults(w2v=False, v2w=False)
@@ -433,28 +441,26 @@ if __name__ == "__main__":
     )
     (options, args) = parser.parse_args()
 
-    from phonopy.units import Bohr
-
     if options.v2w:
         cell = read_vasp(args[0])
-        lattice = cell.get_cell() / Bohr
-        cell.set_cell(lattice)
+        lattice = cell.cell / get_physical_units().Bohr
+        cell.cell = lattice
         npts, r0s, rmts = _parse_core_param(open(args[1]))
         text = _get_wien2k_struct(cell, npts, r0s, rmts)
         print(text)
 
     elif options.w2v:
         cell, npts, r0s, rmts = parse_wien2k_struct(args[0])
-        positions = cell.get_scaled_positions()
-        lattice = cell.get_cell() * Bohr
-        cell.set_cell(lattice)
-        cell.set_scaled_positions(positions)
+        positions = cell.scaled_positions
+        lattice = cell.cell * get_physical_units().Bohr
+        cell.cell = lattice
+        cell.scaled_positions = positions
         _clean_scaled_positions(cell)
         write_vasp("POSCAR.wien2k", cell, direct=True)
         w = open("wien2k_core.dat", "w")
 
         w.write("# symbol       npt       r0             rmt\n")
-        for symbol, npt, r0, rmt in zip(cell.get_chemical_symbols(), npts, r0s, rmts):
+        for symbol, npt, r0, rmt in zip(cell.symbols, npts, r0s, rmts, strict=True):
             w.write("%-10s     %5d     %10.8f     %10.5f\n" % (symbol, npt, r0, rmt))
     else:
         print("You need to set -r or -w option.")

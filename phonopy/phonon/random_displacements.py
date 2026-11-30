@@ -1,45 +1,13 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Calculate random displacements from phonons at finite temperatures."""
-
-# Copyright (C) 2018 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Optional, Union
+import warnings
+from typing import Literal
 
 import numpy as np
+from numpy.typing import NDArray
 
 from phonopy.harmonic.dynamical_matrix import get_dynamical_matrix
 from phonopy.harmonic.dynmat_to_fc import (
@@ -47,30 +15,30 @@ from phonopy.harmonic.dynmat_to_fc import (
     categorize_commensurate_points,
     get_commensurate_points_in_integers,
 )
+from phonopy.phonon.thermal_properties import (
+    bose_einstein_dist as _bose_einstein_dist,
+)
+from phonopy.physical_units import get_physical_units
 from phonopy.structure.atoms import PhonopyAtoms
 from phonopy.structure.cells import Primitive
-from phonopy.units import AMU, EV, Angstrom, Hbar, Kb, THz, THzToEv, VaspToTHz
 
 
 def bose_einstein_dist(
-    x: Union[np.ndarray, float], t: float
-) -> Union[np.ndarray, float]:
-    """Return Bose-Einsetein distribution.
+    x: NDArray[np.double] | float, t: NDArray[np.double] | float
+) -> NDArray[np.double] | float:
+    """Return Bose-Einstein distribution.
 
-    Parameters
-    ----------
-    x : ndarray or float
-        Phonon frequencies in THz.
-    t : float
-        Temperature in K.
-
-    Returns
-    -------
-    ndarray or float
-        Phonon occupation numbers.
+    Deprecated. Use ``phonopy.phonon.thermal_properties.bose_einstein_dist``.
 
     """
-    return 1.0 / (np.exp(THzToEv * x / (Kb * t)) - 1)
+    # REMOVE-AT-V5
+    warnings.warn(
+        "phonopy.phonon.random_displacements.bose_einstein_dist is deprecated. "
+        "Use phonopy.phonon.thermal_properties.bose_einstein_dist.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return _bose_einstein_dist(x, t)
 
 
 class RandomDisplacements:
@@ -128,12 +96,13 @@ class RandomDisplacements:
         self,
         supercell: PhonopyAtoms,
         primitive: Primitive,
-        force_constants: Union[np.ndarray, Sequence],
-        dist_func: Optional[str] = None,
-        cutoff_frequency: Optional[float] = None,
-        max_distance: Optional[float] = None,
-        factor: float = VaspToTHz,
+        force_constants: NDArray[np.double],
+        dist_func: Literal["quantum", "classical"] | None = None,
+        cutoff_frequency: float | None = None,
+        max_distance: float | None = None,
+        factor: float | None = None,
         use_openmp: bool = False,
+        sampling_matrix: Literal["symmetric", "eigenvector"] | None = None,
     ):
         """Init method.
 
@@ -164,6 +133,19 @@ class RandomDisplacements:
             Phonon frequency unit conversion factor to THz
         use_openmp : bool, optional, default=False
             Use OpenMP in calculate dynamical matrix and its inverse.
+        sampling_matrix : str or None, optional
+            How the random normals are turned into displacements. Both
+            choices give the same distribution, but the same random numbers
+            give different displacements. Default is None, i.e. 'symmetric'.
+
+            'symmetric'
+                Use the Hermitian square root, E.diag(sigma).E^dagger, per
+                commensurate q. This depends on the force constants alone,
+                so a fixed random seed gives the same displacements whatever
+                eigenvectors the eigensolver returns, and nearby force
+                constants give nearby displacements.
+            'eigenvector'
+                Use E.diag(sigma), the behaviour of phonopy 4.4 and earlier.
 
         """
         if cutoff_frequency is None or cutoff_frequency < 0:
@@ -171,9 +153,14 @@ class RandomDisplacements:
         else:
             self._cutoff_frequency = cutoff_frequency
         self._max_distance = max_distance
-        self._factor = factor
-        self._T = None
-        self._u = None
+
+        _physical_units = get_physical_units()
+        if factor is None:
+            self._factor = _physical_units.DefaultToTHz
+        else:
+            self._factor = factor
+        self._T: float | None = None
+        self._u: NDArray[np.double] | None = None
 
         if dist_func is None or dist_func == "quantum":
             self._dist_func = "quantum"
@@ -182,9 +169,27 @@ class RandomDisplacements:
         else:
             raise RuntimeError("Either 'quantum' or 'classical' is required.")
 
-        self._unit_conversion = Hbar * EV / AMU / THz / (2 * np.pi) / Angstrom**2
+        if sampling_matrix is None:
+            self._sampling_matrix = "symmetric"
+        elif sampling_matrix in ("symmetric", "eigenvector"):
+            self._sampling_matrix = sampling_matrix
+        else:
+            raise RuntimeError("Either 'symmetric' or 'eigenvector' is required.")
+
+        self._unit_conversion = (
+            _physical_units.Hbar
+            * _physical_units.EV
+            / _physical_units.AMU
+            / _physical_units.THz
+            / (2 * np.pi)
+            / _physical_units.Angstrom**2
+        )
         self._unit_conversion_classical = (
-            Kb * EV / AMU / (THz * (2 * np.pi)) ** 2 / Angstrom**2
+            _physical_units.KB
+            * _physical_units.EV
+            / _physical_units.AMU
+            / (_physical_units.THz * (2 * np.pi)) ** 2
+            / _physical_units.Angstrom**2
         )
 
         # Dynamical matrix without NAC because of commensurate points only
@@ -192,47 +197,56 @@ class RandomDisplacements:
             force_constants, supercell, primitive, use_openmp=use_openmp
         )
 
-        self._comm_points = None
-        self._ii = None
-        self._ij = None
+        self._comm_points: NDArray[np.int64]
+        self._ii: list[int]
+        self._ij: list[int]
         self._setup_sampling_qpoints(supercell.cell, primitive.cell)
 
-        s2p = primitive.s2p_map
+        self._n_patom = len(primitive)
+        self._n_lattice = len(supercell) // self._n_patom
+        # Positions and phases are ordered (primitive atom, lattice point) so
+        # that _solve_ii and _solve_ij accumulate efficiently; _to_supercell
+        # returns the displacements they generate to the supercell order.
         p2p = primitive.p2p_map
-        self._s2pp = [p2p[i] for i in s2p]
-        # Transformation matrix of scaled supercell positions to primitive
-        tmat = np.dot(supercell.cell, np.linalg.inv(primitive.cell))
-        self._spos = np.dot(self._dynmat.supercell.scaled_positions, tmat)
-        self._ppos = self._dynmat.primitive.scaled_positions
-        self._lpos = self._spos - self._ppos[self._s2pp]
+        self._ppl2s = np.argsort([p2p[i] for i in primitive.s2p_map], kind="stable")
+        self._s2ppl = np.empty(len(supercell), dtype=int)
+        self._s2ppl[self._ppl2s] = np.arange(len(supercell))
+        self._ppos = primitive.scaled_positions
 
-        self._eigvals_ii = None
-        self._eigvecs_ii = None
-        self._phase_ii = None
-        self._eigvals_ij = None
-        self._eigvecs_ij = None
-        self._phase_ij = None
+        self._eigvals_ii: NDArray[np.double]
+        self._eigvecs_ii: NDArray[np.double]
+        self._phase_ii: NDArray[np.double]
+        self._eigvals_ij: NDArray[np.double]
+        self._eigvecs_ij: NDArray[np.cdouble]
+        self._phase_ij: NDArray[np.cdouble]
         self._prepare()
 
         # This is set when running run_d2f.
         # The aim is to produce force constants from modified frequencies.
-        self._force_constants = None
+        self._force_constants: NDArray[np.double] | None = None
 
         # Displacement correlation matrix (nsatom, nsatom, 3, 3)
-        self._uu = None
-        self._uu_inv = None
+        self._uu: NDArray[np.double] | None = None
+        self._uu_inv: NDArray[np.double] | None = None
 
-        # Phonon bands included in integration of dispalcements.
-        self._conditions_ii = None
-        self._conditions_ij = None
+        # Phonon bands included in integration of displacements.
+        self._conditions_ii: NDArray[np.bool_] | None = None
+        self._conditions_ij: NDArray[np.bool_] | None = None
+
+        # Standard normals used by the last run, kept so that they can be
+        # handed to another instance.
+        self._standard_normals: tuple[NDArray[np.double], NDArray[np.double]] | None = (
+            None
+        )
 
     def run(
         self,
         T: float,
         number_of_snapshots: int = 1,
-        random_seed: Optional[int] = None,
-        randn: Optional[tuple] = None,
-    ):
+        random_seed: int | None = None,
+        first_snapshot: int = 0,
+        standard_normals: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+    ) -> None:
         """Calculate random displacements.
 
         Random displacements are calculated from eigensolutions stored by
@@ -242,46 +256,63 @@ class RandomDisplacements:
         ----------
         T : float
             Temperature in Kelvin.
-        number_of_snapshots : int
-            Number of snapshots to be generated.
+        number_of_snapshots : int, optional
+            Number of snapshots to be generated. Default is 1.
         random_seed : int or None, optional
-            Random seed passed to np.random.default_rng(seed). Default is None.
-        randn : tuple
-            (randn_ii, randn_ij). Used for testing purpose for the fixed random
-            numbers of random.Generator.standard_normal that can depends on
-            system.
+            Random seed. Each snapshot is drawn from its own generator,
+            seeded by ``np.random.SeedSequence([random_seed, index])``, so
+            that a snapshot depends on its index and not on how many
+            snapshots are requested alongside it. Default is None, in which
+            case the snapshots are drawn from unseeded generators and none
+            of the guarantees below apply.
+        first_snapshot : int, optional
+            Index of the first snapshot to generate. Snapshots
+            ``first_snapshot`` to ``first_snapshot + number_of_snapshots - 1``
+            are returned. Default is 0. Only meaningful with ``random_seed``.
+        standard_normals : tuple of ndarray, optional
+            The standard normals to turn into displacements, as returned by
+            :meth:`draw_standard_normals`. When given, ``random_seed``,
+            ``first_snapshot`` and ``number_of_snapshots`` are ignored and the
+            number of snapshots is taken from the arrays. Default is None,
+            i.e. draw them. Giving another instance's normals puts both on the
+            same realization of the randomness.
+
+        Notes
+        -----
+        With a seed, snapshot *i* is a function of ``random_seed`` and *i*
+        alone. So asking for snapshots 0 to 99 and later for 100 to 199 gives
+        the same 200 snapshots as asking for 0 to 199 at once, a large
+        ensemble can be generated in blocks, and a single snapshot can be
+        regenerated on its own.
+
+        The displacements themselves are reproduced only to roundoff, since
+        the summation order downstream of the random numbers depends on the
+        array shapes and on the BLAS.
+
+        NumPy does not promise that ``Generator`` distribution methods produce
+        the same stream across its own versions (NEP 19), so a seed does not
+        reproduce displacements across NumPy upgrades.
 
         """
-        if np.issubdtype(type(random_seed), np.integer):
-            rng = np.random.default_rng(seed=random_seed)
+        if standard_normals is None:
+            standard_normals = self.draw_standard_normals(
+                number_of_snapshots,
+                random_seed=random_seed,
+                first_snapshot=first_snapshot,
+            )
         else:
-            rng = np.random.default_rng()
+            self._check_standard_normals(standard_normals)
+        self._standard_normals = standard_normals
+        normals_ii, normals_ij = standard_normals
+        number_of_snapshots = normals_ii.shape[1]
 
         N = len(self._comm_points)
 
-        # This randn is used only for testing purpose.
-        if randn is None:
-            shape = (
-                len(self._eigvals_ii),
-                number_of_snapshots,
-                len(self._eigvals_ii[0]),
-            )
-            randn_ii = rng.standard_normal(size=shape)
-            if self._ij:
-                shape = (
-                    len(self._eigvals_ij),
-                    2,
-                    number_of_snapshots,
-                    len(self._eigvals_ij[0]),
-                )
-                randn_ij = rng.standard_normal(size=shape)
-        else:
-            randn_ii = randn[0]
-            randn_ij = randn[1]
-
-        u_ii, self._conditions_ii = self._solve_ii(T, number_of_snapshots, randn_ii)
+        u_ii, self._conditions_ii = self._solve_ii(T, number_of_snapshots, normals_ii)
         if self._ij:
-            u_ij, self._conditions_ij = self._solve_ij(T, number_of_snapshots, randn_ij)
+            u_ij, self._conditions_ij = self._solve_ij(
+                T, number_of_snapshots, normals_ij
+            )
         else:
             u_ij = 0
             self._conditions_ij = None
@@ -299,66 +330,214 @@ class RandomDisplacements:
         else:
             self._u = u
 
+    def draw_standard_normals(
+        self,
+        number_of_snapshots: int = 1,
+        random_seed: int | None = None,
+        first_snapshot: int = 0,
+    ) -> tuple[NDArray[np.double], NDArray[np.double]]:
+        """Return standard normals for :meth:`run`.
+
+        Drawing them separately from using them lets one realization be shared
+        between structures; see the ``standard_normals`` parameter of
+        :meth:`run`.
+
+        Parameters
+        ----------
+        number_of_snapshots : int, optional
+            Number of snapshots to draw for. Default is 1.
+        random_seed : int or None, optional
+            Random seed. Snapshot *i* is drawn from its own generator, seeded
+            by ``np.random.SeedSequence([random_seed, index])``, so it depends
+            on its index and not on how many snapshots are drawn beside it.
+            Default is None, i.e. unseeded.
+        first_snapshot : int, optional
+            Index of the first snapshot. Default is 0.
+
+        Returns
+        -------
+        tuple[ndarray, ndarray]
+            Shapes ``(n_ii, number_of_snapshots, n_band)`` and
+            ``(n_ij, 2, number_of_snapshots, n_band)``, where ``n_ii`` counts
+            the commensurate q with q = -q + G and ``n_ij`` the pairs of the
+            rest. The two together hold ``3 * len(supercell)`` numbers per
+            snapshot.
+
+        """
+        if random_seed is None or not np.issubdtype(type(random_seed), np.integer):
+            n_ii, b_ii, n_ij, b_ij = self._normals_shape()
+            rng = np.random.default_rng()
+            n = number_of_snapshots
+            return (
+                rng.standard_normal(size=(n_ii, n, b_ii)),
+                rng.standard_normal(size=(n_ij, 2, n, b_ij)),
+            )
+        return self._draw_seeded_normals(
+            number_of_snapshots, random_seed, first_snapshot
+        )
+
+    def _draw_seeded_normals(
+        self,
+        number_of_snapshots: int,
+        random_seed: int,
+        first_snapshot: int = 0,
+    ) -> tuple[NDArray[np.double], NDArray[np.double]]:
+        """Draw standard normals with one generator per snapshot.
+
+        Snapshot *i* comes from ``np.random.SeedSequence([random_seed, i])``,
+        so it depends on its index and on nothing else. In one environment
+        and with one seed, drawing n snapshots and drawing m > n therefore
+        give the same first n.
+
+        That is the point of the loop. It lets an ensemble be extended, be
+        generated in blocks to bound memory, or have a single snapshot
+        regenerated on its own, none of which disturbs the snapshots already
+        drawn -- so displacements whose forces have been computed are not
+        invalidated by wanting more of them.
+
+        Drawing every snapshot from one generator would be simpler and would
+        not have this property: the normals of a snapshot would sit at
+        positions in the stream that depend on how many snapshots are drawn.
+
+        The cost is building one generator per snapshot rather than one per
+        call, which is Python object creation and not random number
+        generation: about 16 us per snapshot, measured. That is a third of
+        what :meth:`run` takes on an 80-atom supercell and under a tenth of it
+        on a 128-atom one, and :meth:`run` is in turn small against computing
+        forces for the snapshots it produces.
+
+        """
+        n_ii, b_ii, n_ij, b_ij = self._normals_shape()
+        normals_ii: NDArray[np.double] = np.zeros(
+            (n_ii, number_of_snapshots, b_ii), dtype="double"
+        )
+        normals_ij: NDArray[np.double] = np.zeros(
+            (n_ij, 2, number_of_snapshots, b_ij), dtype="double"
+        )
+        for i in range(number_of_snapshots):
+            rng = np.random.default_rng(
+                np.random.SeedSequence([random_seed, first_snapshot + i])
+            )
+            normals_ii[:, i, :] = rng.standard_normal(size=(n_ii, b_ii))
+            if n_ij:
+                normals_ij[:, :, i, :] = rng.standard_normal(size=(n_ij, 2, b_ij))
+        return normals_ii, normals_ij
+
+    def _normals_shape(self) -> tuple[int, int, int, int]:
+        """Return (n_ii, n_band, n_ij, n_band) of the standard normals."""
+        n_ii = len(self._eigvals_ii)
+        b_ii = len(self._eigvals_ii[0])
+        n_ij = len(self._eigvals_ij) if self._ij else 0
+        b_ij = len(self._eigvals_ij[0]) if self._ij else 0
+        return n_ii, b_ii, n_ij, b_ij
+
+    def _check_standard_normals(
+        self, standard_normals: tuple[NDArray[np.double], NDArray[np.double]]
+    ) -> None:
+        """Raise if the given normals do not fit this instance.
+
+        Normals shared from another structure fit only if that structure has
+        the same supercell matrix and primitive cell.
+
+        """
+        if len(standard_normals) != 2:
+            raise ValueError("standard_normals must be (normals_ii, normals_ij).")
+        normals_ii, normals_ij = standard_normals
+        n_ii, b_ii, n_ij, b_ij = self._normals_shape()
+        if (
+            normals_ii.ndim != 3
+            or normals_ii.shape[0] != n_ii
+            or normals_ii.shape[2] != b_ii
+        ):
+            raise ValueError(
+                f"normals_ii has shape {normals_ii.shape}, expected "
+                f"({n_ii}, number_of_snapshots, {b_ii})."
+            )
+        if not self._ij:
+            return
+        expected = (n_ij, 2, normals_ii.shape[1], b_ij)
+        if tuple(normals_ij.shape) != expected:
+            raise ValueError(
+                f"normals_ij has shape {tuple(normals_ij.shape)}, expected {expected}."
+            )
+
     @property
-    def u(self):
+    def standard_normals(
+        self,
+    ) -> tuple[NDArray[np.double], NDArray[np.double]] | None:
+        """Return the standard normals the last :meth:`run` used.
+
+        Pass these to another instance's :meth:`run` to give it the same
+        realization of the randomness.
+
+        """
+        return self._standard_normals
+
+    @property
+    def u(self) -> NDArray[np.double] | None:
         """Return random displacements."""
         return self._u
 
     @property
-    def uu(self):
+    def uu(self) -> NDArray[np.double] | None:
         """Return displacement-displacement correlation matrix."""
         return self._uu
 
     @property
-    def uu_inv(self):
+    def uu_inv(self) -> NDArray[np.double] | None:
         """Return inversion of displacement-displacement correlation matrix."""
         return self._uu_inv
 
     @property
-    def frequencies(self):
+    def frequencies(self) -> NDArray[np.double]:
         """Setter and getter of phonon frequencies.
 
-        Phonon frequences themselves are not stored in this instance, but are
-        stored in a way of eigenvalues. The eigenvalues can be stored vai
+        Phonon frequencies themselves are not stored in this instance, but are
+        stored in a way of eigenvalues. The eigenvalues can be stored via
         frequencies setter attributed.
 
         """
         if self._ij:
             eigvals = np.vstack((self._eigvals_ii, self._eigvals_ij))
         else:
-            eigvals = self._eigvals_ii
+            eigvals = np.array(self._eigvals_ii)
         freqs = np.sqrt(np.abs(eigvals)) * np.sign(eigvals) * self._factor
         return np.array(freqs, dtype="double", order="C")
 
     @frequencies.setter
-    def frequencies(self, freqs):
+    def frequencies(self, freqs: NDArray[np.double]) -> None:
         eigvals = (freqs / self._factor) ** 2 * np.sign(freqs)
-        if len(eigvals) != len(self._eigvals_ii) + len(self._eigvals_ij):
+        n_ii = len(self._eigvals_ii)
+        n_ij = len(self._eigvals_ij) if self._ij else 0
+        if len(eigvals) != n_ii + n_ij:
             raise RuntimeError("Dimension of frequencies is wrong.")
-
-        self._eigvals_ii = eigvals[: len(self._eigvals_ii)]
-        self._eigvals_ij = eigvals[len(self._eigvals_ii) :]
+        self._eigvals_ii = eigvals[:n_ii]
+        if self._ij:
+            self._eigvals_ij = eigvals[n_ii:]
 
     @property
-    def qpoints(self):
+    def qpoints(self) -> NDArray[np.double]:
         """Return commensurate q-points where phonons are computed.."""
         N = len(self._comm_points)
         return self._comm_points[self._ii + self._ij] / float(N)
 
     @property
-    def integrated_modes(self):
+    def integrated_modes(self) -> NDArray[np.bool_]:
         """Return commensurate q-points where phonons are computed.."""
+        if self._conditions_ii is None:
+            raise RuntimeError("Run random displacements first.")
+
         if self._conditions_ij is None:
             return self._conditions_ii
         else:
             return np.vstack((self._conditions_ii, self._conditions_ij))
 
     @property
-    def force_constants(self):
+    def force_constants(self) -> NDArray[np.double] | None:
         """Return force constants."""
         return self._force_constants
 
-    def run_d2f(self):
+    def run_d2f(self) -> None:
         """Calculate force constants from phonon eigen-solutions."""
         qpoints, eigvals, eigvecs = self._collect_eigensolutions()
         d2f = DynmatToForceConstants(
@@ -371,7 +550,7 @@ class RandomDisplacements:
         d2f.run()
         self._force_constants = d2f.force_constants
 
-    def run_correlation_matrix(self, T):
+    def run_correlation_matrix(self, T: float) -> None:
         """Calculate displacement-displacement correlation matrix."""
         qpoints, eigvals, eigvecs = self._collect_eigensolutions()
         d2f = DynmatToForceConstants(
@@ -395,12 +574,15 @@ class RandomDisplacements:
         d2f.create_dynamical_matrices(a2, eigvecs)
         d2f.run()
         matrix = d2f.force_constants
+        assert matrix is not None
         for i, m_i in enumerate(masses):
             for j, m_j in enumerate(masses):
                 matrix[i, j] /= m_i * m_j
         self._uu = np.array(matrix, dtype="double", order="C")
 
-    def treat_imaginary_modes(self, freq_from=0.01, freq_to=0.5, freq_shift=1.0):
+    def treat_imaginary_modes(
+        self, freq_from: float = 0.01, freq_to: float = 0.5, freq_shift: float = 1.0
+    ) -> None:
         """Apply treatment to imaginary modes.
 
         This method modifies force constants to make phonon frequencies
@@ -421,27 +603,32 @@ class RandomDisplacements:
         self.frequencies = np.where(condition, freqs + freq_shift, freqs)
         self.run_d2f()
 
-    def _collect_eigensolutions(self):
+    def _collect_eigensolutions(
+        self,
+    ) -> tuple[NDArray[np.double], NDArray[np.double], NDArray[np.cdouble]]:
         N = len(self._comm_points)
 
         qpoints = self._comm_points[self._ii] / float(N)
         eigvals = self._eigvals_ii
         eigvecs = []
         # Transform eigenvectors of D-type to those of C-type
-        for q, eigvec in zip(qpoints, self._eigvecs_ii):
+        for q, eigvec in zip(qpoints, self._eigvecs_ii, strict=True):
             Vd = np.repeat(np.exp(-2j * np.pi * np.dot(self._ppos, q)), 3)
             eigvecs.append((Vd * eigvec.T).T)
+        eigvecs = np.array(eigvecs, dtype="cdouble", order="C")
 
         if self._ij:
             eigvals = np.vstack((eigvals, self._eigvals_ij, self._eigvals_ij))
-            eigvecs = np.vstack((eigvecs, self._eigvecs_ij, self._eigvecs_ij))
+            eigvecs = np.vstack(
+                (eigvecs, self._eigvecs_ij, self._eigvecs_ij), dtype="cdouble"
+            )
             eigvecs[-len(self._ij) :] = eigvecs[-len(self._ij) :].conj()
             qpoints = self._comm_points[self._ii + self._ij * 2] / float(N)
             qpoints[-len(self._ij) :] = -qpoints[-len(self._ij) :]
 
         return qpoints, eigvals, eigvecs
 
-    def _prepare(self):
+    def _prepare(self) -> None:
         """Calculate eigensolutions and phase factors used for random disps.
 
         A is a set of q-points where q = -q + G. B is a set of other q-points
@@ -452,103 +639,168 @@ class RandomDisplacements:
         However C-type dynamical matrix is used for B in this implementation.
 
         """
+        supercell = self._dynmat.supercell
+        primitive = self._dynmat.primitive
+        # Scaled positions in the primitive basis, ordered (primitive atom,
+        # lattice point); lpos drops the basis position and leaves the lattice
+        # vector.
+        tmat = np.dot(supercell.cell, np.linalg.inv(primitive.cell))
+        spos = np.dot(supercell.scaled_positions, tmat)[self._ppl2s].reshape(
+            self._n_patom, self._n_lattice, 3
+        )
+        lpos = spos - primitive.scaled_positions[:, None, :]
+
         N = len(self._comm_points)
-        self._eigvals_ii = []
-        self._eigvecs_ii = []
-        self._phase_ii = []
-        self._eigvals_ij = []
-        self._eigvecs_ij = []
-        self._phase_ij = []
+        eigvals_ii = []
+        eigvecs_ii = []
+        phase_ii = []
 
         # q in A
         for q in self._comm_points[self._ii] / float(N):
             self._dynmat.run(q)
-            dm = self._C_to_D(self._dynmat.dynamical_matrix, q)
-            self._phase_ii.append(
-                np.cos(2 * np.pi * np.dot(self._lpos, q)).reshape(-1, 1)
-            )
-            eigvals, eigvecs = np.linalg.eigh(dm)
-            self._eigvals_ii.append(eigvals)
-            self._eigvecs_ii.append(eigvecs)
+            dynmat = self._dynmat.dynamical_matrix
+            assert dynmat is not None
+            dm = self._C_to_D(dynmat, q)
+            eigvals, eigvecs = np.linalg.eigh(dm)  # dm is real.
+            eigvals_ii.append(eigvals)
+            eigvecs_ii.append(eigvecs)
+            phase_ii.append(np.cos(2 * np.pi * np.dot(lpos, q)))
+        self._eigvals_ii = np.array(eigvals_ii, dtype="double", order="C")
+        self._eigvecs_ii = np.array(eigvecs_ii, dtype="double", order="C")
+        self._phase_ii = np.array(phase_ii, dtype="double", order="C")
 
         # q in B
         if self._ij:
+            eigvals_ij = []
+            eigvecs_ij = []
+            phase_ij = []
             for q in self._comm_points[self._ij] / float(N):
                 self._dynmat.run(q)
-                dm = self._dynmat.dynamical_matrix
-                eigvals, eigvecs = np.linalg.eigh(dm)
-                self._eigvals_ij.append(eigvals.real)
-                self._eigvecs_ij.append(eigvecs)
-                self._phase_ij.append(
-                    np.exp(2j * np.pi * np.dot(self._spos, q)).reshape(-1, 1)
-                )
+                dm_complex = self._dynmat.dynamical_matrix
+                assert dm_complex is not None
+                eigvals, eigvecs = np.linalg.eigh(dm_complex)
+                eigvals_ij.append(eigvals.real)  # type: ignore
+                eigvecs_ij.append(eigvecs)
+                phase_ij.append(np.exp(2j * np.pi * np.dot(spos, q)))
+            self._eigvals_ij = np.array(eigvals_ij, dtype="double", order="C")
+            self._eigvecs_ij = np.array(eigvecs_ij, dtype="cdouble", order="C")
+            self._phase_ij = np.array(phase_ij, dtype="cdouble", order="C")
 
-    def _C_to_D(self, dm, q):
+    def _C_to_D(
+        self, dm: NDArray[np.cdouble], q: NDArray[np.double]
+    ) -> NDArray[np.double]:
         """Transform C-type dynamical matrix to D-type."""
         V = np.repeat(np.exp(2j * np.pi * np.dot(self._ppos, q)), 3)
-        dm = ((V * (V.conj() * dm).T).T).real  # C-type to D-type
-        return dm
+        dm_D = (V * (V.conj() * dm).T).T
+        dm_real: NDArray[np.double] = dm_D.real  # C-type to D-type
+        assert np.abs(dm_D - dm_real).max() < 1e-8
 
-    def _setup_sampling_qpoints(self, slat, plat):
+        return dm_real
+
+    def _setup_sampling_qpoints(
+        self, slat: NDArray[np.double], plat: NDArray[np.double]
+    ) -> None:
         smat = np.rint(np.dot(slat, np.linalg.inv(plat)).T).astype(int)
         self._comm_points = get_commensurate_points_in_integers(smat)
         self._ii, self._ij = categorize_commensurate_points(self._comm_points)
 
-    def _solve_ii(
+    def _amplitudes(
         self,
-        T: float,
-        number_of_snapshots: int,
-        randn: np.ndarray,
+        norm_dist: NDArray[np.double],
+        sigma: NDArray[np.double],
+        eigvecs: NDArray,
+    ) -> NDArray:
+        """Return the mode amplitudes of one commensurate q point.
+
+        'symmetric' projects the normals onto the eigenvectors before scaling
+        them, so that the pair of contractions with eigvecs makes
+        E.diag(sigma).E^dagger. That product is unchanged by a rotation within
+        a degenerate subspace or a phase per band, which is what makes the
+        displacements independent of the eigenvectors the solver returned.
+
+        """
+        if self._sampling_matrix == "symmetric":
+            return np.dot(norm_dist, eigvecs.conj()) * sigma
+        return norm_dist * sigma
+
+    def _solve_ii(
+        self, T: float, number_of_snapshots: int, normals: NDArray[np.double]
     ):
         """Solve ii terms.
 
-        randn parameter is used for the test.
+        The normals parameter is used for the test.
 
         """
-        natom = len(self._dynmat.supercell)
-        u = np.zeros((number_of_snapshots, natom, 3), dtype="double")
+        u = np.zeros(
+            (number_of_snapshots, self._n_patom, 3, self._n_lattice),
+            dtype="double",
+        )
 
         sigmas, conditions = self._get_sigma(self._eigvals_ii, T)
         for norm_dist, sigma, eigvecs, phase in zip(
-            randn, sigmas, self._eigvecs_ii, self._phase_ii
+            normals, sigmas, self._eigvecs_ii, self._phase_ii, strict=True
         ):
-            u_red = np.dot(norm_dist * sigma, eigvecs.T).reshape(
-                number_of_snapshots, -1, 3
-            )[:, self._s2pp, :]
-            # u_red.shape = (snapshots, satoms, 3)
-            # phase.shape = (satoms,)
-            u += u_red * phase
+            amplitudes = self._amplitudes(norm_dist, sigma, eigvecs)
+            u_red = np.dot(amplitudes, eigvecs.T).reshape(
+                number_of_snapshots, self._n_patom, 3
+            )
+            # u_red.shape = (snapshots, patoms, 3)
+            # phase.shape = (patoms, lattice points)
+            u += u_red[:, :, :, None] * phase[None, :, None, :]
 
-        return u, conditions
+        return self._to_supercell(u), conditions
 
     def _solve_ij(
         self,
         T: float,
         number_of_snapshots: int,
-        randn: Optional[np.ndarray] = None,
+        normals: NDArray[np.double],
     ):
         """Solve ij terms.
 
-        randn parameter is used for the test.
+        normals parameter is used for the test.
 
         """
-        natom = len(self._dynmat.supercell)
-        u = np.zeros((number_of_snapshots, natom, 3), dtype="double")
+        u = np.zeros(
+            (number_of_snapshots, self._n_patom, 3, self._n_lattice),
+            dtype="double",
+        )
         sigmas, conditions = self._get_sigma(self._eigvals_ij, T)
         for norm_dist, sigma, eigvecs, phase in zip(
-            randn, sigmas, self._eigvecs_ij, self._phase_ij
+            normals, sigmas, self._eigvecs_ij, self._phase_ij, strict=True
         ):
-            u_red = np.dot(norm_dist * sigma, eigvecs.T).reshape(
-                2, number_of_snapshots, -1, 3
-            )[:, :, self._s2pp, :]
-            # u_red.shape = (2, snapshots, satoms, 3)
-            # phase.shape = (satoms,)
-            u += (u_red[0] * phase).real
-            u -= (u_red[1] * phase).imag
+            # The two sets of normals are the real and imaginary parts of one
+            # complex normal. Projecting them separately and recombining below
+            # is the same as projecting the complex vector, because the
+            # projection is complex linear and Re[(a + ib) p] = Re[a p] -
+            # Im[b p]. E^dagger is unitary, so the projected amplitudes are
+            # again complex normal with the same second moments.
+            amplitudes = self._amplitudes(norm_dist, sigma, eigvecs)
+            u_red = np.dot(amplitudes, eigvecs.T).reshape(
+                2, number_of_snapshots, self._n_patom, 3
+            )
+            # u_red.shape = (2, snapshots, patoms, 3)
+            # phase.shape = (patoms, lattice points)
+            ph = phase[None, :, None, :]
+            u += (u_red[0][:, :, :, None] * ph).real
+            u -= (u_red[1][:, :, :, None] * ph).imag
 
-        return u * np.sqrt(2), conditions
+        return self._to_supercell(u) * np.sqrt(2), conditions
 
-    def _get_sigma(self, eigvals, T):
+    def _to_supercell(self, u: NDArray[np.double]) -> NDArray[np.double]:
+        """Return (snapshots, patoms, 3, lattice) as (snapshots, satoms, 3).
+
+        The lattice point is the innermost axis while the contributions are
+        accumulated, because that is the axis the phase runs along.
+
+        """
+        n = u.shape[0]
+        flat = u.transpose(0, 1, 3, 2).reshape(n, self._n_patom * self._n_lattice, 3)
+        return np.array(flat[:, self._s2ppl, :], dtype="double", order="C")
+
+    def _get_sigma(
+        self, eigvals: NDArray[np.double], T: float
+    ) -> tuple[NDArray[np.double], NDArray[np.bool_]]:
         """Return sigma in sqrt(AMU).Angstrom unit."""
         freqs = np.sqrt(np.abs(eigvals)) * self._factor
         conditions = freqs > self._cutoff_frequency
@@ -556,7 +808,7 @@ class RandomDisplacements:
         if self._dist_func == "classical":
             sigma = np.sqrt(T * self._unit_conversion_classical) / freqs
         else:
-            n = bose_einstein_dist(freqs, T)
+            n = _bose_einstein_dist(freqs, T)
             sigma = np.sqrt(self._unit_conversion / freqs * (0.5 + n))
         sigma = np.where(conditions, sigma, 0)
         return sigma, conditions

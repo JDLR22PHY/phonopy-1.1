@@ -1,53 +1,33 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Phonon band structure module."""
-
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
 
 from __future__ import annotations
 
 import gzip
 import lzma
-import sys
-import warnings
-from typing import Optional, Union
+import os
+from collections.abc import Sequence
+from typing import IO, Any, Literal, TypedDict
 
+import h5py
 import numpy as np
 import yaml
+from numpy.typing import NDArray
 
 from phonopy.harmonic.dynamical_matrix import DynamicalMatrix, DynamicalMatrixNAC
 from phonopy.phonon.group_velocity import GroupVelocity
-from phonopy.units import VaspToTHz
+from phonopy.physical_units import get_physical_units
+from phonopy.structure.atoms import PhonopyAtoms
+
+
+class BandStructureDict(TypedDict):
+    """Return type of Phonopy.get_band_structure_dict."""
+
+    qpoints: list[NDArray[np.double]]
+    distances: list[NDArray[np.double]]
+    frequencies: list[NDArray[np.double]] | None
+    eigenvectors: list[NDArray[np.cdouble]] | None
+    group_velocities: list[NDArray[np.double]] | None
 
 
 class BandPlot:
@@ -65,7 +45,7 @@ class BandPlot:
 
     """
 
-    def __init__(self, axs):
+    def __init__(self, axs: Any):
         """Init method.
 
         Parameters
@@ -75,10 +55,29 @@ class BandPlot:
 
         """
         self._axs = axs
-        self.xscale = None
+        self._xscale: float | None = None
         self._decorated = False
 
-    def plot(self, distances, frequencies, path_connections, fmt=None, label=None):
+    @property
+    def xscale(self) -> float:
+        """Return xscale."""
+        if self._xscale is None:
+            raise RuntimeError("Run plot() or set_xscale_from_data() first.")
+        return self._xscale
+
+    @xscale.setter
+    def xscale(self, value: float):
+        """Set xscale."""
+        self._xscale = value
+
+    def plot(
+        self,
+        distances: list[NDArray[np.double]],
+        frequencies: list[NDArray[np.double]],
+        path_connections: list[bool],
+        fmt: str | None = None,
+        label: str | None = None,
+    ) -> None:
         """Plot one band structure.
 
         If ``labels`` is given, decoration such as horizontal line at freq=0,
@@ -105,13 +104,14 @@ class BandPlot:
         else:
             _fmt = fmt
 
-        if self.xscale is None:
+        if self._xscale is None:
             self.set_xscale_from_data(frequencies, distances)
+        assert self._xscale is not None
 
         count = 0
-        distances_scaled = [d * self.xscale for d in distances]
+        distances_scaled = [d * self._xscale for d in distances]
         for i, (d, f, c) in enumerate(
-            zip(distances_scaled, frequencies, path_connections)
+            zip(distances_scaled, frequencies, path_connections, strict=True)
         ):
             ax = self._axs[count]
             if i == 0 and label is not None:
@@ -123,13 +123,24 @@ class BandPlot:
             if not c:
                 count += 1
 
-    def set_xscale_from_data(self, frequencies, distances):
+    def set_xscale_from_data(
+        self,
+        frequencies: Sequence[NDArray[np.double]],
+        distances: Sequence[NDArray[np.double]],
+    ) -> None:
         """Set xscale from data."""
         max_freq = max([np.max(fq) for fq in frequencies])
         max_dist = distances[-1][-1]
-        self.xscale = max_freq / max_dist * 1.5
+        self._xscale = max_freq / max_dist * 1.5
 
-    def decorate(self, labels, path_connections, frequencies, distances):
+    def decorate(
+        self,
+        labels: Sequence[str] | None,
+        path_connections: Sequence[bool],
+        frequencies: Sequence[NDArray[np.double]],
+        distances: Sequence[NDArray[np.double]],
+        ylabel: str | None = None,
+    ) -> None:
         """Decorate plots.
 
         Parameters
@@ -144,10 +155,11 @@ class BandPlot:
         else:
             self._decorated = True
 
-        if self.xscale is None:
+        if self._xscale is None:
             self.set_xscale_from_data(frequencies, distances)
+        assert self._xscale is not None
 
-        distances_scaled = [d * self.xscale for d in distances]
+        distances_scaled = [d * self._xscale for d in distances]
 
         # T T T F F -> [[0, 3], [4, 4]]
         lefts = [0]
@@ -156,16 +168,22 @@ class BandPlot:
             if not c:
                 lefts.append(i + 1)
                 rights.append(i)
-        seg_indices = [list(range(lft, rgt + 1)) for lft, rgt in zip(lefts, rights)]
+        lefts.pop(-1)
+        seg_indices = [
+            list(range(lft, rgt + 1)) for lft, rgt in zip(lefts, rights, strict=True)
+        ]
         special_points = []
         for indices in seg_indices:
             pts = [distances_scaled[i][0] for i in indices]
             pts.append(distances_scaled[indices[-1]][-1])
             special_points.append(pts)
 
-        self._axs[0].set_ylabel("Frequency")
+        if ylabel is not None:
+            self._axs[0].set_ylabel(ylabel)
+        else:
+            self._axs[0].set_ylabel("Frequency")
         l_count = 0
-        for ax, spts in zip(self._axs, special_points):
+        for ax, spts in zip(self._axs, special_points, strict=True):
             ax.xaxis.set_ticks_position("both")
             ax.yaxis.set_ticks_position("both")
             ax.xaxis.set_tick_params(which="both", direction="in")
@@ -210,7 +228,7 @@ class BandStructure:
             dtype='double'
             shape=(qpoints on a path, 3)
     frequencies: list of ndarray
-        Phonon frequencies. Imaginary frequenies are represented by negative
+        Phonon frequencies. Imaginary frequencies are represented by negative
         real numbers.
         Each ndarray corresponding to each q-path has
             dtype='double'
@@ -234,20 +252,31 @@ class BandStructure:
         This is only used in graphical plot of band structure and gives
         labels of end points of each path. The number of labels is equal
         to (2 - np.array(path_connections)).sum().
+        For non-legacy plot, for example:
+
+            band_paths = [
+                [[0, 0, 0], [0.5, 0.5, 0.5]],
+                [[0.5, 0.5, 0], [0, 0, 0], [0.5, 0.25, 0.75]],
+            ]
+            labels = ["G", "L", "X", "G", "W"]
+            path_connections = [False, True, False]
+                G -> L  False
+                X -> G  True
+                G -> W  False (last one has to be False)
 
     """
 
     def __init__(
         self,
-        paths: list,
-        dynamical_matrix: Union[DynamicalMatrix, DynamicalMatrixNAC],
+        paths: Sequence[NDArray[np.double]] | Sequence[Sequence[float]],
+        dynamical_matrix: DynamicalMatrix,
         with_eigenvectors: bool = False,
         is_band_connection: bool = False,
-        group_velocity: Optional[GroupVelocity] = None,
-        path_connections: Optional[Union[list, bool]] = None,
-        labels: Optional[list[str]] = None,
+        group_velocity: GroupVelocity | None = None,
+        path_connections: Sequence[bool] | None = None,
+        labels: Sequence[str] | None = None,
         is_legacy_plot: bool = False,
-        factor: float = VaspToTHz,
+        factor: float | None = None,
     ):
         """Init method.
 
@@ -263,7 +292,7 @@ class BandStructure:
             Flag whether eigenvectors are calculated or not. Default is False.
         is_band_connection : bool, optional
             Flag whether each band is connected or not. This is achieved by
-            comparing similarity of eigenvectors of neghboring poins. Sometimes
+            comparing similarity of eigenvectors of neghboring points. Sometimes
             this fails. Default is False.
         group_velocity : GroupVelocity, optional
             Group velocity calculator. Default is None.
@@ -282,21 +311,27 @@ class BandStructure:
         """
         self._dynamical_matrix = dynamical_matrix
         self._cell = dynamical_matrix.primitive
+        self._rec_lattice = np.array(
+            np.linalg.inv(self._cell.cell), dtype="double", order="C"
+        )  # column vecs
         self._supercell = dynamical_matrix.supercell
-        self._factor = factor
+        if factor is None:
+            self._factor = get_physical_units().DefaultToTHz
+        else:
+            self._factor = factor
         self._with_eigenvectors = with_eigenvectors
         self._is_band_connection = is_band_connection
         if is_band_connection:
             self._with_eigenvectors = True
         self._group_velocity = group_velocity
 
-        self._paths = [np.array(path) for path in paths]
+        self._paths = [np.array(path, dtype="double") for path in paths]
         self._is_legacy_plot = is_legacy_plot
         self._labels = None
-        self._path_connections = None
+        self._path_connections: list[bool]
         if self._is_legacy_plot:
             if labels is not None and len(labels) == len(self._paths) + 1:
-                self._labels = labels
+                self._labels = list(labels)
         else:
             if path_connections is None:
                 self._path_connections = [
@@ -304,121 +339,63 @@ class BandStructure:
                 ] * len(self._paths)
                 self._path_connections[-1] = False
             else:
-                self._path_connections = path_connections
+                self._path_connections = list(path_connections)
             if (
                 labels is not None
                 and len(labels) == (2 - np.array(self._path_connections)).sum()
-            ):  # noqa #129 #E501
-                self._labels = labels
-        self._distances = []
-        self._distance = 0.0
-        self._special_points = [0.0]
-        self._eigenvalues = None
-        self._eigenvectors = None
-        self._frequencies = None
-        self._group_velocities = None
+            ):
+                self._labels = list(labels)
+        self._distances: list[NDArray[np.double]]
+        self._distance: float = 0.0
+        self._special_points: list[float] = [0.0]
+        self._eigenvalues: list[NDArray[np.cdouble]]
+        self._eigenvectors: list[NDArray[np.cdouble]] | None = None
+        self._frequencies: list[NDArray[np.double]]
+        self._group_velocities: list[NDArray[np.double]] | None = None
         self._set_band()
 
     @property
-    def distances(self) -> list:
+    def distances(self) -> list[NDArray[np.double]]:
         """Return distances of band segments."""
         return self._distances
 
-    def get_distances(self):
-        """Return distances of band segments."""
-        warnings.warn(
-            "BandStructure.get_distances() is deprecated."
-            "Use BandStructure.distances attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.distances
-
     @property
-    def qpoints(self) -> list:
+    def qpoints(self) -> list[NDArray[np.double]]:
         """Return qpoints of band segments."""
         return self._paths
 
-    def get_qpoints(self):
-        """Return qpoints of band segments."""
-        warnings.warn(
-            "BandStructure.get_qpoints() is deprecated."
-            "Use BandStructure.qpoints attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.qpoints
-
     @property
-    def eigenvectors(self) -> Optional[list]:
-        """Return phonon eigenvectors of band segments."""
+    def eigenvectors(self) -> list[NDArray[np.cdouble]] | None:
+        """Return phonon eigenvectors of band segments.
+
+        None when the band structure was computed without
+        eigenvectors.
+
+        """
         return self._eigenvectors
 
-    def get_eigenvectors(self):
-        """Return phonon eigenvectors of band segments."""
-        warnings.warn(
-            "BandStructure.get_eigenvectors() is deprecated."
-            "Use BandStructure.eigenvectors attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.eigenvectors
-
     @property
-    def frequencies(self) -> Optional[list]:
+    def frequencies(self) -> list[NDArray[np.double]]:
         """Return phonon frequencies of band segments."""
         return self._frequencies
 
-    def get_frequencies(self):
-        """Return phonon frequencies of band segments."""
-        warnings.warn(
-            "BandStructure.get_frequencies() is deprecated."
-            "Use BandStructure.frequencies attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.frequencies
-
     @property
-    def group_velocities(self) -> Optional[list]:
-        """Return phonon group velocities of band segments."""
+    def group_velocities(self) -> list[NDArray[np.double]] | None:
+        """Return phonon group velocities of band segments.
+
+        None when the band structure was computed without group
+        velocities.
+
+        """
         return self._group_velocities
 
-    def get_group_velocities(self):
-        """Return phonon group velocities of band segments."""
-        warnings.warn(
-            "BandStructure.get_group_velocities() is deprecated."
-            "Use BandStructure.group_velocities attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.group_velocities
-
-    def get_eigenvalues(self):
-        """Return phonon eigenvalues of band segments."""
-        warnings.warn(
-            "Bandstructure.get_engenvalues is deprecated.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self._eigenvalues
-
-    def get_unit_conversion_factor(self):
-        """Return frequency unit conversion factor of band segments."""
-        warnings.warn(
-            "Bandstructure.get_unit_conversion_factor is deprecated.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self._factor
-
     @property
-    def labels(self) -> Optional[list]:
+    def labels(self) -> list[str] | None:
         """Return special point symbols."""
         return self._labels
 
     @property
-    def path_connections(self):
+    def path_connections(self) -> list[bool]:
         """Return band segment connections."""
         return self._path_connections
 
@@ -427,7 +404,7 @@ class BandStructure:
         """Identify legacy plot or not."""
         return self._is_legacy_plot
 
-    def plot(self, ax):
+    def plot(self, ax: Any) -> None:
         """Plot band structure.
 
         Parameters
@@ -440,7 +417,7 @@ class BandStructure:
         else:
             self._plot(ax)
 
-    def _plot(self, axs):
+    def _plot(self, axs: Any) -> None:
         if self._is_band_connection:
             fmt = "-"
         else:
@@ -454,7 +431,7 @@ class BandStructure:
             fmt=fmt,
         )
 
-    def _plot_legacy(self, axs):
+    def _plot_legacy(self, axs: Any) -> None:
         _plot_legacy(
             axs,
             self._distances,
@@ -464,18 +441,78 @@ class BandStructure:
             self._is_band_connection,
         )
 
-    def write_hdf5(self, comment=None, filename="band.hdf5"):
-        """Write band structure in hdf5 format."""
-        import h5py
+    def write_hdf5(
+        self,
+        comment: dict | None = None,
+        filename: str | os.PathLike = "band.hdf5",
+        compression: Literal["gzip", "lzf"] | int | None = None,
+    ) -> None:
+        """Write band structure in hdf5 format.
+
+        When the number of sampling points in each segment is not uniform,
+        the largest number is used to define the dataset shape. Smaller
+        segments are padded with zeros. The number of valid points is stored
+        in 'segment_nqpoint'.
+
+        """
+
+        def pad_array(array: Sequence[NDArray], nq: int) -> list[NDArray]:
+            ret = []
+            shape = array[0].shape[1:]
+            for vals in array:
+                vals_padded = np.zeros((nq,) + shape, dtype=vals.dtype)
+                vals_padded[: len(vals)] = vals
+                ret.append(vals_padded)
+            return ret
+
+        nq_paths = [len(qpoints) for qpoints in self._paths]
+        if len(set(nq_paths)) == 1:
+            paths = self._paths
+            distances = self._distances
+            frequencies = self._frequencies
+            eigenvectors = self._eigenvectors
+            group_velocities = self._group_velocities
+        else:
+            nq = max(nq_paths)
+            paths = pad_array(self._paths, nq)
+            distances = pad_array(self._distances, nq)
+            frequencies = pad_array(self._frequencies, nq)
+            if self._eigenvectors is None:
+                eigenvectors = None
+            else:
+                eigenvectors = pad_array(self._eigenvectors, nq)
+            if self._group_velocities is None:
+                group_velocities = None
+            else:
+                group_velocities = pad_array(self._group_velocities, nq)
 
         with h5py.File(filename, "w") as w:
-            w.create_dataset("path", data=self._paths)
-            w.create_dataset("distance", data=self._distances)
-            w.create_dataset("frequency", data=self._frequencies)
+            w.create_dataset("nqpoint", data=[np.sum(nq_paths)])
+            w.create_dataset("segment_nqpoint", data=nq_paths)
+            w.create_dataset("reciprocal_lattice", data=self._rec_lattice.T)
+            w.create_dataset("lattice", data=self._cell.cell)
+            w.create_dataset("natom", data=len(self._cell))
+            w.create_dataset("coordinates", data=self._cell.scaled_positions)
+            w.create_dataset("symbols", data=self._cell.symbols)
+            w.create_dataset("numbers", data=self._cell.numbers)
+            w.create_dataset("masses", data=self._cell.masses)
+            if self._cell.magnetic_moments is not None:
+                w.create_dataset("magnetic_moments", data=self._cell.magnetic_moments)
+
+            w.create_dataset("path", data=paths, compression=compression)
+            w.create_dataset("distance", data=distances, compression=compression)
+            w.create_dataset("frequency", data=frequencies, compression=compression)
+
             if self._eigenvectors is not None:
-                w.create_dataset("eigenvector", data=self._eigenvectors)
+                w.create_dataset(
+                    "eigenvector", data=eigenvectors, compression=compression
+                )
             if self._group_velocities is not None:
-                w.create_dataset("group_velocity", data=self._group_velocities)
+                w.create_dataset(
+                    "group_velocity",
+                    data=group_velocities,
+                    compression=compression,
+                )
             if comment:
                 for key in comment:
                     if key not in (
@@ -485,7 +522,7 @@ class BandStructure:
                         "eigenvector",
                         "group_velocity",
                     ):
-                        w.create_dataset(key, data=np.string_(comment[key]))
+                        w.create_dataset(key, data=comment[key])
 
             path_labels = []
             if self._labels:
@@ -493,8 +530,8 @@ class BandStructure:
                     for i in range(len(self._paths)):
                         path_labels.append(
                             [
-                                np.string_(self._labels[i]),
-                                np.string_(self._labels[i + 1]),
+                                self._labels[i],
+                                self._labels[i + 1],
                             ]
                         )
                 else:
@@ -502,8 +539,8 @@ class BandStructure:
                     for c in self._path_connections:
                         path_labels.append(
                             [
-                                np.string_(self._labels[i]),
-                                np.string_(self._labels[i + 1]),
+                                self._labels[i],
+                                self._labels[i + 1],
                             ]
                         )
                         if c:
@@ -512,51 +549,52 @@ class BandStructure:
                             i += 2
             w.create_dataset("label", data=path_labels)
 
-            nq_paths = []
-            for qpoints in self._paths:
-                nq_paths.append(len(qpoints))
-            w.create_dataset("nqpoint", data=[np.sum(nq_paths)])
-            w.create_dataset("segment_nqpoint", data=nq_paths)
-
-    def write_yaml(self, comment=None, filename=None, compression=None):
+    def write_yaml(
+        self,
+        comment: dict | None = None,
+        filename: str | os.PathLike | None = None,
+        compression: Literal["gzip", "lzma"] | None = None,
+    ) -> None:
         """Write band structure in yaml format.
 
         Parameters
         ----------
         comment : dict
             Data structure dumped in YAML and the dumped YAML text is put
-            at the beggining of the file.
+            at the beginning of the file.
         filename : str
             Default filename is 'band.yaml' when compression=None.
-            With compression, an extention of filename is added such as
+            With compression, an extension of filename is added such as
             'band.yaml.xz'.
         compression : None, 'gzip', or 'lzma'
             None gives usual text file. 'gzip and 'lzma' compresse yaml
             text in respective compression methods.
 
         """
-        if filename is not None:
-            _filename = filename
-
         if compression is None:
-            if filename is None:
-                _filename = "band.yaml"
+            _filename = filename if filename is not None else "band.yaml"
             with open(_filename, "w") as w:
                 self._write_yaml(w, comment)
         elif compression == "gzip":
-            if filename is None:
-                _filename = "band.yaml.gz"
-            with gzip.open(_filename, "wb") as w:
-                self._write_yaml(w, comment, is_binary=True)
+            _filename = filename if filename is not None else "band.yaml.gz"
+            with gzip.open(_filename, "wt") as w:
+                self._write_yaml(w, comment)
         elif compression == "lzma":
-            if filename is None:
-                _filename = "band.yaml.xz"
-            with lzma.open(_filename, "w") as w:
-                self._write_yaml(w, comment, is_binary=True)
+            _filename = filename if filename is not None else "band.yaml.xz"
+            with lzma.open(_filename, "wt") as w:
+                self._write_yaml(w, comment)
 
-    def _write_yaml(self, w, comment, is_binary=False):
+    def _write_yaml(self, w: IO[str], comment: dict | None) -> None:
+        """Write band structure in yaml format.
+
+        w is typed as IO[Any] because this method handles both text (open) and
+        binary (gzip.open, lzma.open) file objects. IO[str] | IO[bytes] causes
+        type errors on w.write() calls due to union narrowing, and gzip.GzipFile
+        is not recognized as IO[bytes] by pyright. The gzip call site uses
+        # type: ignore[arg-type] to suppress the GzipFile incompatibility.
+
+        """
         natom = len(self._cell)
-        rec_lattice = np.linalg.inv(self._cell.cell)  # column vecs
         nq_paths = []
         for qpoints in self._paths:
             nq_paths.append(len(qpoints))
@@ -571,28 +609,24 @@ class BandStructure:
             text.append("labels:")
             if self._is_legacy_plot:
                 for i in range(len(self._paths)):
-                    text.append(
-                        "- [ '%s', '%s' ]" % (self._labels[i], self._labels[i + 1])
-                    )
+                    text.append(f"- [ '{self._labels[i]}', '{self._labels[i + 1]}' ]")
             else:
                 i = 0
                 for c in self._path_connections:
-                    text.append(
-                        "- [ '%s', '%s' ]" % (self._labels[i], self._labels[i + 1])
-                    )
+                    text.append(f"- [ '{self._labels[i]}', '{self._labels[i + 1]}' ]")
                     if c:
                         i += 1
                     else:
                         i += 2
         text.append("reciprocal_lattice:")
-        for vec, axis in zip(rec_lattice.T, ("a*", "b*", "c*")):
+        for vec, axis in zip(self._rec_lattice.T, ("a*", "b*", "c*"), strict=True):
             text.append("- [ %12.8f, %12.8f, %12.8f ] # %2s" % (tuple(vec) + (axis,)))
         text.append("natom: %-7d" % (natom))
         text.append(str(self._cell))
         text.append("")
         text.append("phonon:")
         text.append("")
-        self._write_lines(w, text, is_binary)
+        self._write_lines(w, text)
 
         for i in range(len(self._paths)):
             qpoints = self._paths[i]
@@ -610,11 +644,16 @@ class BandStructure:
             text = self._get_q_segment_yaml(
                 qpoints, distances, frequencies, eigenvectors, group_velocities
             )
-            self._write_lines(w, text, is_binary)
+            self._write_lines(w, text)
 
     def _get_q_segment_yaml(
-        self, qpoints, distances, frequencies, eigenvectors, group_velocities
-    ):
+        self,
+        qpoints: NDArray[np.double],
+        distances: NDArray[np.double],
+        frequencies: NDArray[np.double],
+        eigenvectors: NDArray[np.cdouble] | None,
+        group_velocities: NDArray[np.double] | None,
+    ) -> list[str]:
         natom = len(self._cell)
         text = []
         for j in range(len(qpoints)):
@@ -629,7 +668,7 @@ class BandStructure:
                 if group_velocities is not None:
                     gv = group_velocities[j, k]
                     text.append(
-                        "    group_velocity: " "[ %13.7f, %13.7f, %13.7f ]" % tuple(gv)
+                        "    group_velocity: [ %13.7f, %13.7f, %13.7f ]" % tuple(gv)
                     )
 
                 if eigenvectors is not None:
@@ -649,26 +688,22 @@ class BandStructure:
 
         return text
 
-    def _write_lines(self, w, lines, is_binary):
+    def _write_lines(self, w: IO[str], lines: list[str]) -> None:
         text = "\n".join(lines)
-        if is_binary:
-            if sys.version_info < (3, 0):
-                w.write(bytes(text))
-            else:
-                w.write(bytes(text, "utf8"))
-        else:
-            w.write(text)
+        w.write(text)
 
-    def _set_initial_point(self, qpoint):
+    def _set_initial_point(self, qpoint: NDArray[np.double]) -> None:
         self._lastq = qpoint.copy()
 
-    def _shift_point(self, qpoint):
-        self._distance += np.linalg.norm(
-            np.dot(qpoint - self._lastq, np.linalg.inv(self._cell.cell).T)
+    def _shift_point(self, qpoint: NDArray[np.double]) -> None:
+        self._distance += float(
+            np.linalg.norm(
+                np.dot(qpoint - self._lastq, np.linalg.inv(self._cell.cell).T)
+            )
         )
         self._lastq = qpoint.copy()
 
-    def _set_band(self):
+    def _set_band(self) -> None:
         eigvals = []
         eigvecs = []
         group_velocities = []
@@ -684,12 +719,12 @@ class BandStructure:
                 gv_on_path,
             ) = self._solve_dm_on_path(path)
 
-            eigvals.append(np.array(eigvals_on_path))
+            eigvals.append(np.array(eigvals_on_path, dtype="double"))
             if self._with_eigenvectors:
-                eigvecs.append(np.array(eigvecs_on_path))
+                eigvecs.append(np.array(eigvecs_on_path, dtype="cdouble"))
             if self._group_velocity is not None:
-                group_velocities.append(np.array(gv_on_path))
-            distances.append(np.array(distances_on_path))
+                group_velocities.append(np.array(gv_on_path, dtype="double"))
+            distances.append(np.array(distances_on_path, dtype="double"))
             self._special_points.append(self._distance)
 
         self._eigenvalues = eigvals
@@ -701,19 +736,29 @@ class BandStructure:
 
         self._set_frequencies()
 
-    def _solve_dm_on_path(self, path):
-        distances_on_path = []
-        eigvals_on_path = []
-        eigvecs_on_path = []
-        gv_on_path = []
-        prev_eigvecs = None
+    def _solve_dm_on_path(
+        self, path: NDArray[np.double]
+    ) -> tuple[
+        list[float],
+        list[NDArray[np.double]],
+        list[NDArray[np.cdouble]],
+        list[NDArray[np.double]],
+    ]:
+        distances_on_path: list[float] = []
+        eigvals_on_path: list[NDArray[np.double]] = []
+        eigvecs_on_path: list[NDArray[np.cdouble]] = []
+        gv_on_path: list[NDArray[np.double]] = []
+        prev_eigvecs: NDArray[np.cdouble] | None = None
+        eigvecs: NDArray[np.cdouble] = np.empty(0, dtype=np.cdouble)
+        band_order: Sequence[int] = range(0)
+        gv: NDArray[np.double] | None = None
+        q_direction: NDArray[np.double] | None = None
 
         if self._group_velocity is not None:
             self._group_velocity.run(path)
             gv = self._group_velocity.group_velocities
 
         if isinstance(self._dynamical_matrix, DynamicalMatrixNAC):
-            q_direction = None
             # A cross product close to 0 indicates a path crossing or ending at Gamma
             rec_lat = np.linalg.inv(self._dynamical_matrix.primitive.cell)
             dist_from_Gamma = np.linalg.norm(
@@ -733,15 +778,16 @@ class BandStructure:
             dm = self._dynamical_matrix.dynamical_matrix
 
             if self._with_eigenvectors:
-                eigvals, eigvecs = np.linalg.eigh(dm)
+                eigvals, eigvecs = np.linalg.eigh(dm)  # type: ignore
                 eigvals = eigvals.real
             else:
-                eigvals = np.linalg.eigvalsh(dm).real
+                eigvals = np.linalg.eigvalsh(dm).real  # type: ignore
 
             if self._is_band_connection:
                 if i == 0:
                     band_order = range(len(eigvals))
                 else:
+                    assert prev_eigvecs is not None
                     band_order = estimate_band_connection(
                         prev_eigvecs, eigvecs, band_order
                     )
@@ -749,6 +795,7 @@ class BandStructure:
                 eigvecs_on_path.append((eigvecs.T)[band_order].T)
 
                 if self._group_velocity is not None:
+                    assert gv is not None
                     gv_on_path.append(gv[i][band_order])
                 prev_eigvecs = eigvecs
             else:
@@ -756,11 +803,12 @@ class BandStructure:
                 if self._with_eigenvectors:
                     eigvecs_on_path.append(eigvecs)
                 if self._group_velocity is not None:
+                    assert gv is not None
                     gv_on_path.append(gv[i])
 
         return distances_on_path, eigvals_on_path, eigvecs_on_path, gv_on_path
 
-    def _set_frequencies(self):
+    def _set_frequencies(self) -> None:
         frequencies = []
         for eigs_path in self._eigenvalues:
             frequencies.append(
@@ -769,12 +817,17 @@ class BandStructure:
         self._frequencies = frequencies
 
 
-def estimate_band_connection(prev_eigvecs, eigvecs, prev_band_order):
+def estimate_band_connection(
+    prev_eigvecs: NDArray[np.cdouble],
+    eigvecs: NDArray[np.cdouble],
+    prev_band_order: Sequence[int],
+) -> list[int]:
     """Connect neighboring qpoints by eigenvector similarity."""
     metric = np.abs(np.dot(prev_eigvecs.conjugate().T, eigvecs))
     connection_order = []
     for overlaps in metric:
         maxval = 0
+        maxindex = 0
         for i in reversed(range(len(metric))):
             val = overlaps[i]
             if i in connection_order:
@@ -789,7 +842,12 @@ def estimate_band_connection(prev_eigvecs, eigvecs, prev_band_order):
     return band_order
 
 
-def get_band_qpoints_and_path_connections(band_paths, npoints=51, rec_lattice=None):
+def get_band_qpoints_and_path_connections(
+    band_paths: Sequence[Sequence[Sequence[float]]]
+    | Sequence[Sequence[NDArray[np.double]]],
+    npoints: int = 51,
+    rec_lattice: NDArray[np.double] | None = None,
+) -> tuple[list[NDArray[np.double]], list[bool]]:
     """Return qpoints and connections of paths."""
     path_connections = []
     for paths in band_paths:
@@ -803,7 +861,12 @@ def get_band_qpoints_and_path_connections(band_paths, npoints=51, rec_lattice=No
     )
 
 
-def get_band_qpoints(band_paths, npoints=51, rec_lattice=None):
+def get_band_qpoints(
+    band_paths: Sequence[Sequence[Sequence[float]]]
+    | Sequence[Sequence[NDArray[np.double]]],
+    npoints: int = 51,
+    rec_lattice: Sequence[Sequence[float]] | NDArray[np.double] | None = None,
+) -> list[NDArray[np.double]]:
     """Generate qpoints for band structure path.
 
     Note
@@ -847,7 +910,11 @@ def get_band_qpoints(band_paths, npoints=51, rec_lattice=None):
     return qpoints_of_paths
 
 
-def get_band_qpoints_by_seekpath(primitive, npoints, is_const_interval=False):
+def get_band_qpoints_by_seekpath(
+    primitive: PhonopyAtoms,
+    npoints: int,
+    is_const_interval: bool = False,
+) -> tuple[list, list[str], list[bool]]:
     """q-points along BZ high symmetry paths are generated using seekpath.
 
     Parameters
@@ -883,7 +950,7 @@ def get_band_qpoints_by_seekpath(primitive, npoints, is_const_interval=False):
     point_coords = band_path["point_coords"]
     qpoints_of_paths = []
     if is_const_interval:
-        reclat = np.linalg.inv(primitive.cell)
+        reclat = np.array(np.linalg.inv(primitive.cell), dtype="double", order="C")
     else:
         reclat = None
     band_paths = [
@@ -900,7 +967,14 @@ def get_band_qpoints_by_seekpath(primitive, npoints, is_const_interval=False):
     return qpoints_of_paths, labels, path_connections
 
 
-def band_plot(axs, frequencies, distances, path_connections, labels, fmt="r-"):
+def band_plot(
+    axs: Any,
+    frequencies: list[NDArray[np.double]],
+    distances: list[NDArray[np.double]],
+    path_connections: list[bool],
+    labels: list[str] | None,
+    fmt: str | None = "r-",
+) -> None:
     """Return band structure plot."""
     bp = BandPlot(axs)
     bp.decorate(labels, path_connections, frequencies, distances)
@@ -908,15 +982,20 @@ def band_plot(axs, frequencies, distances, path_connections, labels, fmt="r-"):
 
 
 def _plot_legacy(
-    ax, all_distances, all_frequencies, labels, special_points, is_band_connection
-):
+    ax: Any,
+    all_distances: list[NDArray[np.double]],
+    all_frequencies: list[NDArray[np.double]],
+    labels: list[str] | None,
+    special_points: list[float],
+    is_band_connection: bool,
+) -> None:
     """Plot band structure in legacy style."""
     ax.xaxis.set_ticks_position("both")
     ax.yaxis.set_ticks_position("both")
     ax.xaxis.set_tick_params(which="both", direction="in")
     ax.yaxis.set_tick_params(which="both", direction="in")
 
-    for distances, frequencies in zip(all_distances, all_frequencies):
+    for distances, frequencies in zip(all_distances, all_frequencies, strict=True):
         for freqs in frequencies.T:
             if is_band_connection:
                 ax.plot(distances, freqs, "-")
@@ -942,8 +1021,14 @@ def _plot_legacy(
     ax.axhline(y=0, linestyle=":", linewidth=0.5, color="b")
 
 
-def _get_npts(band_paths, npoints, rec_lattice):
+def _get_npts(
+    band_paths: Sequence[Sequence[Sequence[float]]]
+    | Sequence[Sequence[NDArray[np.double]]],
+    npoints: int,
+    rec_lattice: Sequence[Sequence[float]] | NDArray[np.double] | None,
+) -> list[int]:
     """Return numbers of qpoints of band segments."""
+    npts: list[int]
     if rec_lattice is not None:
         path_lengths = []
         for band_path in band_paths:
@@ -953,11 +1038,9 @@ def _get_npts(band_paths, npoints, rec_lattice):
                 length = np.linalg.norm(np.dot(rec_lattice, vector))
                 path_lengths.append(length)
         max_length = max(path_lengths)
-        npts = [np.rint(pl / max_length * npoints).astype(int) for pl in path_lengths]
+        npts = [int(np.rint(pl / max_length * npoints)) for pl in path_lengths]
     else:
-        npts = [
-            npoints,
-        ] * np.sum([len(paths) for paths in band_paths])
+        npts = [npoints] * int(np.sum([len(paths) for paths in band_paths]))
 
     for i, npt in enumerate(npts):
         if npt < 2:
@@ -966,7 +1049,9 @@ def _get_npts(band_paths, npoints, rec_lattice):
     return npts
 
 
-def _get_labels(pairs_of_symbols):
+def _get_labels(
+    pairs_of_symbols: Sequence[Sequence[str]],
+) -> tuple[list[str], list[bool]]:
     path_connections = []
     labels = []
 

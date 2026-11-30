@@ -1,42 +1,15 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """CASTEP calculator interface."""
 
-# Copyright (C) 2014 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+from __future__ import annotations
 
+import os
 import sys
+import typing
+from collections.abc import Sequence
 
 import numpy as np
+from numpy.typing import NDArray
 
 from phonopy.interface.vasp import check_forces, get_drift_forces
 from phonopy.structure.atoms import PhonopyAtoms
@@ -48,7 +21,14 @@ from phonopy.structure.symmetry import Symmetry
 # Below is the reimplementation of the collect_forces() function for Castep with
 # only one new variable skipafterhook. Setting this variable to zero (default value)
 # is equivalent to original collect_forces() function.
-def collect_forces_castep(f, num_atom, hook, force_pos, word=None, skipafterhook=0):
+def collect_forces_castep(
+    f: typing.IO[str],
+    num_atom: int,
+    hook: str,
+    force_pos: Sequence[int],
+    word: str | None = None,
+    skipafterhook: int = 0,
+) -> list[list[float]] | bool:
     """Collect forces from CASTEP output."""
     for line in f:
         if hook in line:
@@ -81,7 +61,11 @@ def collect_forces_castep(f, num_atom, hook, force_pos, word=None, skipafterhook
     return forces
 
 
-def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
+def parse_set_of_forces(
+    num_atoms: int,
+    forces_filenames: Sequence[str | os.PathLike],
+    verbose: bool = True,
+) -> list[NDArray[np.double]]:
     """Parse forces from output files."""
     hook = "Cartesian components (eV/A)"
     # skipafterhook = 3
@@ -96,9 +80,11 @@ def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
             f, num_atoms, hook, [3, 4, 5], skipafterhook=3
         )
 
-        if check_forces(castep_forces, num_atoms, filename, verbose=verbose):
+        if check_forces(castep_forces, num_atoms, filename, verbose=verbose):  # type: ignore[arg-type]
             drift_force = get_drift_forces(
-                castep_forces, filename=filename, verbose=verbose
+                castep_forces,
+                filename=filename,
+                verbose=verbose,  # type: ignore[arg-type]
             )
             force_sets.append(np.array(castep_forces) - drift_force)
         else:
@@ -110,7 +96,7 @@ def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
         return []
 
 
-def read_castep(filename):
+def read_castep(filename: str | os.PathLike) -> PhonopyAtoms:
     """Read crystal structure."""
     f_castep = open(filename)
     castep_in = CastepIn(f_castep.readlines())
@@ -131,62 +117,65 @@ def read_castep(filename):
         print(
             "CASTEP-interface: Magnetic structure, "
             "number of operations without spin: %d"
-            % len(symmetry.get_symmetry_operations()["rotations"])
+            % len(symmetry.symmetry_operations["rotations"])
         )
         print(
             "CASTEP-interface: Spacegroup without spin: %s"
             % symmetry.get_international_table()
         )
 
-        cell.set_magnetic_moments(magmoms)
+        cell.magnetic_moments = magmoms
         symmetry = Symmetry(cell, symprec=1e-5)
         print(
             "CASTEP-interface: Magnetic structure, number of operations with spin: %d"
-            % len(symmetry.get_symmetry_operations()["rotations"])
+            % len(symmetry.symmetry_operations["rotations"])
         )
         print("")
 
     return cell
 
 
-def write_castep(filename, cell):
+def write_castep(filename: str | os.PathLike, cell: PhonopyAtoms) -> None:
     """Write cell to file."""
     with open(filename, "w") as f:
         f.write(get_castep_structure(cell))
 
 
 def write_supercells_with_displacements(
-    supercell, cells_with_displacements, ids, pre_filename="supercell", width=3
-):
+    supercell: PhonopyAtoms,
+    cells_with_displacements: Sequence[PhonopyAtoms],
+    ids: NDArray[np.int64] | Sequence[int],
+    pre_filename: str | os.PathLike = "supercell",
+    width: int = 3,
+) -> None:
     """Write supercells with displacements to files."""
     write_castep("%s.cell" % pre_filename, supercell)
-    for i, cell in zip(ids, cells_with_displacements):
+    for i, cell in zip(ids, cells_with_displacements, strict=True):
         filename = "{pre_filename}-{0:0{width}}.cell".format(
             i, pre_filename=pre_filename, width=width
         )
         write_castep(filename, cell)
 
 
-def get_castep_structure(cell):
+def get_castep_structure(cell: PhonopyAtoms) -> str:
     """Return CASTEP structure in text."""
     lines = ""
     lines += "%BLOCK LATTICE_CART\n"
-    lines += ((" % 20.16f" * 3 + "\n") * 3) % tuple(cell.get_cell().ravel())
+    lines += ((" % 20.16f" * 3 + "\n") * 3) % tuple(cell.cell.ravel())
     lines += "%ENDBLOCK LATTICE_CART\n\n"
     lines += "%BLOCK POSITIONS_FRAC\n"
-    magmoms = cell.get_magnetic_moments()
+    magmoms = cell.magnetic_moments
 
-    for i in range(len(cell.get_chemical_symbols())):
-        atpos = "".join("% 12.10f " % ap for ap in cell.get_scaled_positions()[i])
+    for i in range(len(cell.symbols)):
+        atpos = "".join("% 12.10f " % ap for ap in cell.scaled_positions[i])
         # Spin polarized case
         if (magmoms is not None) and (magmoms[i] != 0.0):
             lines += "".join(
-                "%2s %s  spin=% 5.2f\n"
-                % (cell.get_chemical_symbols()[i], atpos, magmoms[i])
+                "%2s %s  spin=% 5.2f\n" % (cell.symbols[i], atpos, magmoms[i])
             )
         # No spin ordering
         else:
-            lines += "".join("%2s %s\n" % (cell.get_chemical_symbols()[i], atpos))
+            lines += "".join("%2s %s\n" % (cell.symbols[i], atpos))
     lines += "%ENDBLOCK POSITIONS_FRAC\n\n"
 
     return lines
@@ -195,23 +184,23 @@ def get_castep_structure(cell):
 class CastepIn:
     """Class to create CASTEP input file."""
 
-    def __init__(self, lines):
+    def __init__(self, lines: list[str]) -> None:
         """Init method."""
-        self._tags = {
+        self._tags: dict[str, list | None] = {
             "lattice_vectors": None,
             "atomic_species": None,
             "coordinates": None,
             "magnetic_moments": None,
         }
 
-        self._values = None
+        self._values: list[str] | None = None
         self._collect(lines)
 
-    def get_tags(self):
+    def get_tags(self) -> dict[str, list | None]:
         """Return tags."""
         return self._tags
 
-    def _collect(self, lines):
+    def _collect(self, lines: list[str]) -> None:
         magmoms = []
 
         # numspins = 0
@@ -228,7 +217,7 @@ class CastepIn:
                     if "ENDBLOCK" in lines[i].upper():
                         break
                     if "BOHR" in lines[i].upper():
-                        # The lattice vector units is Bohr. Convertion needed.
+                        # The lattice vector units is Bohr. Conversion needed.
                         units = 0.529177211
                     elif len(lines[i].split()) >= 3:
                         lattvecs.append(

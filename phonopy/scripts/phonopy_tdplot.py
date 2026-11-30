@@ -1,37 +1,4 @@
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
-
+# SPDX-License-Identifier: BSD-3-Clause
 # Thermal displacement plot (tdplot)
 #
 # Usage:
@@ -40,9 +7,9 @@
 # The axis resolved thermal displacements are averaged by root mean
 # square with the successive indices separated by ",". In this
 # example, values at a temperature with the indices 1 and 2, 3 and 4
-# are averaged by root mean square respectively as follwos:
+# are averaged by root mean square respectively as follows:
 #   sqrt( ( x_1 ** 2 + x_2 ** 2 + x_3 ** 2 + x_4 ** 2 ) / 4 ),
-# and then they are ploted as a function of temperature.
+# and then they are plotted as a function of temperature.
 #
 # The definition is that indices correspond to those as follows:
 # 1 2 3 : X Y Z of the 1st atom,
@@ -153,7 +120,7 @@ def run():
         td = yamldata["thermal_distances"]
         temperatures = [v["temperature"] for v in td]
         distances = [v["distance"] for v in td]
-        for t, dists in zip(temperatures, distances):
+        for t, dists in zip(temperatures, distances, strict=True):
             print(("%14.7f" * (len(dists) + 1)) % ((t,) + tuple(dists)))
             print("")
         print("")

@@ -1,0 +1,437 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""Tests for Phonon Angular Momentum (PAM), PAMDOS, and dynamic frequency units."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import pathlib
+import tempfile
+
+import matplotlib
+import numpy as np
+import pytest
+import yaml
+
+from phonopy import Phonopy
+from phonopy.cui.phonopy_argparse import PhonopyMockArgs
+from phonopy.cui.phonopy_script import main
+from phonopy.cui.settings import PhonopyConfParser
+from phonopy.phonon.pam import (
+    calculate_pam,
+    phonon_angular_momentum,
+    read_band_yaml,
+    resolve_frequency_unit,
+    resolve_frequency_unit_from_scale,
+)
+from phonopy.physical_units import get_calculator_physical_units, get_physical_units
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+NACL_YAML = REPO_ROOT / "test" / "phonopy_params_NaCl-fd.yaml.xz"
+
+
+def test_resolve_frequency_unit_known_and_custom():
+    """Verify automatic resolution of THz, cm^-1, eV, meV, and custom factors."""
+    pu = get_physical_units()
+    vasp_thz = get_calculator_physical_units("vasp").factor
+    qe_thz = get_calculator_physical_units("qe").factor
+
+    unit, label, to_thz = resolve_frequency_unit(vasp_thz, calculator="vasp")
+    assert unit == "THz"
+    assert label == "Frequency (THz)"
+    assert np.isclose(to_thz, 1.0)
+
+    unit, label, to_thz = resolve_frequency_unit(
+        vasp_thz * pu.THzToCm, calculator="vasp"
+    )
+    assert unit == "cm⁻¹"
+    assert label == r"Frequency (cm$^{-1}$)"
+    assert np.isclose(to_thz, 1.0 / pu.THzToCm)
+
+    unit, label, to_thz = resolve_frequency_unit(
+        vasp_thz * pu.THzToEv, calculator="vasp"
+    )
+    assert unit == "eV"
+    assert label == "Frequency (eV)"
+    assert np.isclose(to_thz, 1.0 / pu.THzToEv)
+
+    unit, label, to_thz = resolve_frequency_unit(
+        vasp_thz * pu.THzToEv * 1000.0, calculator="vasp"
+    )
+    assert unit == "meV"
+    assert label == "Frequency (meV)"
+    assert np.isclose(to_thz, 1.0 / (pu.THzToEv * 1000.0))
+
+    # QE calculator in cm^-1
+    unit, label, to_thz = resolve_frequency_unit(qe_thz * pu.THzToCm, calculator="qe")
+    assert unit == "cm⁻¹"
+    assert label == r"Frequency (cm$^{-1}$)"
+    assert np.isclose(to_thz, 1.0 / pu.THzToCm)
+
+    # Custom factor falls back to generic "Frequency"
+    unit, label, to_thz = resolve_frequency_unit(vasp_thz * 2.5, calculator="vasp")
+    assert unit == ""
+    assert label == "Frequency"
+    assert np.isclose(to_thz, 1.0 / 2.5)
+
+    # Scale-based resolution (e.g. post-processing THz -> cm^-1)
+    unit, label, to_thz = resolve_frequency_unit_from_scale(
+        scale_factor=pu.THzToCm,
+        base_unit_conversion_factor=vasp_thz,
+        calculator="vasp",
+    )
+    assert unit == "cm⁻¹"
+    assert label == r"Frequency (cm$^{-1}$)"
+    assert np.isclose(to_thz, 1.0 / pu.THzToCm)
+
+
+def test_phonon_angular_momentum_units_and_stability():
+    """PAM is invariant under frequency unit conversion and safe at freq <= 0."""
+    pu = get_physical_units()
+
+    # Right- and left-circularly polarized modes in xy plane: e = (1, +-i, 0) / sqrt(2)
+    # shape = (nqpts=1, nbnds=3, natoms=1, 3)
+    e_plus = np.array([1.0, 1.0j, 0.0]) / np.sqrt(2.0)
+    e_minus = np.array([1.0, -1.0j, 0.0]) / np.sqrt(2.0)
+    e_zero = np.array([0.0, 0.0, 1.0])
+    polar_vec = np.array([[e_plus, e_minus, e_zero]])  # (1, 3, 3) -> 1 atom
+
+    freqs_thz = np.array([[5.0, 0.0, -0.5]])
+    freqs_cm = freqs_thz * pu.THzToCm
+    freqs_mev = freqs_thz * pu.THzToEv * 1000.0
+
+    # At T=0, nbose = 0.5 and 2 * Im(e_x* e_y - e_x e_y*) * 0.5 = +-1.0
+    J_t0 = phonon_angular_momentum(freqs_thz, polar_vec, temp=0.0)
+    assert J_t0.shape == (3, 1, 3)
+    np.testing.assert_allclose(J_t0[2, 0, :], [1.0, -1.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(J_t0[:2], 0.0, atol=1e-12)
+
+    # At T=300 K, THz, cm^-1, and meV inputs give identical PAM when freq_to_THz is set
+    J_thz = phonon_angular_momentum(freqs_thz, polar_vec, temp=300.0, freq_to_THz=1.0)
+    J_cm = phonon_angular_momentum(
+        freqs_cm, polar_vec, temp=300.0, freq_to_THz=1.0 / pu.THzToCm
+    )
+    J_mev = phonon_angular_momentum(
+        freqs_mev, polar_vec, temp=300.0, freq_to_THz=1.0 / (pu.THzToEv * 1000.0)
+    )
+    assert np.all(np.isfinite(J_thz))
+    np.testing.assert_allclose(J_thz, J_cm, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(J_thz, J_mev, rtol=1e-12, atol=1e-12)
+    assert J_thz[2, 0, 0] > J_t0[2, 0, 0]
+
+
+@pytest.mark.parametrize("use_tetrahedron_method", [True, False])
+def test_pam_dos_dynamic_units_and_invariance(
+    ph_nacl_nofcsym: Phonopy,
+    use_tetrahedron_method: bool,
+    tmp_path: pathlib.Path,
+):
+    """PAMDOS adapts labels/headers dynamically and preserves integrated DOS across units."""
+    pu = get_physical_units()
+    vasp_thz = get_calculator_physical_units("vasp").factor
+    vasp_cm = vasp_thz * pu.THzToCm
+
+    sigma = None if use_tetrahedron_method else 0.2
+
+    # Run in THz (default)
+    ph_nacl_nofcsym.unit_conversion_factor = vasp_thz
+    ph_nacl_nofcsym.run_mesh([5, 5, 5], is_mesh_symmetry=False, with_eigenvectors=True)
+    pam_thz = ph_nacl_nofcsym.run_pam_dos(
+        sigma=sigma,
+        use_tetrahedron_method=use_tetrahedron_method,
+        temperature=300.0,
+    )
+    assert pam_thz.frequency_unit == "THz"
+    assert pam_thz.frequency_label == "Frequency (THz)"
+    f_thz, pos_thz, neg_thz = pam_thz.get_pam_dos()
+    assert pos_thz is not None and neg_thz is not None
+    assert pos_thz.shape == (3, len(f_thz))
+    assert neg_thz.shape == (3, len(f_thz))
+    assert np.all(np.isfinite(pos_thz)) and np.all(np.isfinite(neg_thz))
+
+    # Write THz dat & integration file
+    dat_thz = tmp_path / "pam_dos_thz.dat"
+    pam_thz.write_pam_dos(filename=str(dat_thz))
+    header_thz = dat_thz.read_text().splitlines()[0]
+    assert "THz" in header_thz
+    assert "cm⁻¹" not in header_thz
+
+    # Plot THz and check axis label + custom override
+    plt_mod = ph_nacl_nofcsym.plot_pam_dos()
+    assert plt_mod.gca().get_xlabel() == "Frequency (THz)"
+    plt.close("all")
+
+    plt_mod = ph_nacl_nofcsym.plot_pam_dos(xlabel="Custom Freq")
+    assert plt_mod.gca().get_xlabel() == "Custom Freq"
+    plt.close("all")
+
+    # Run in cm^-1
+    ph_nacl_nofcsym.unit_conversion_factor = vasp_cm
+    ph_nacl_nofcsym.run_mesh([5, 5, 5], is_mesh_symmetry=False, with_eigenvectors=True)
+    sigma_cm = None if use_tetrahedron_method else sigma * pu.THzToCm
+    pam_cm = ph_nacl_nofcsym.run_pam_dos(
+        sigma=sigma_cm,
+        use_tetrahedron_method=use_tetrahedron_method,
+        temperature=300.0,
+    )
+    assert pam_cm.frequency_unit == "cm⁻¹"
+    assert pam_cm.frequency_label == r"Frequency (cm$^{-1}$)"
+    f_cm, pos_cm, neg_cm = pam_cm.get_pam_dos()
+    assert pos_cm is not None and neg_cm is not None
+
+    # Frequencies scale by THzToCm; DOS density scales by 1/THzToCm
+    np.testing.assert_allclose(f_cm, f_thz * pu.THzToCm, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(pos_cm, pos_thz / pu.THzToCm, rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(neg_cm, neg_thz / pu.THzToCm, rtol=1e-4, atol=1e-6)
+
+    dat_cm = tmp_path / "pam_dos_cm.dat"
+    pam_cm.write_pam_dos(filename=str(dat_cm))
+    header_cm = dat_cm.read_text().splitlines()[0]
+    assert "cm⁻¹" in header_cm
+
+    # Integration output works on NumPy 2 and writes active unit
+    int_file = tmp_path / "int_pamdos_results.dat"
+    pam_cm.save_integration_results(filename=str(int_file))
+    int_text = int_file.read_text()
+    assert "cm⁻¹" in int_text
+
+    plt_mod = ph_nacl_nofcsym.plot_pam_dos()
+    assert plt_mod.gca().get_xlabel() == r"Frequency (cm$^{-1}$)"
+    plt.close("all")
+
+    # Reset factor so shared fixture stays clean
+    ph_nacl_nofcsym.unit_conversion_factor = vasp_thz
+
+
+def test_band_yaml_pam_roundtrip_auto_conversion(
+    ph_nacl_nofcsym: Phonopy,
+    tmp_path: pathlib.Path,
+):
+    """band.yaml stores frequency_unit_conversion_factor and PAM auto-converts THz <-> cm^-1."""
+    pu = get_physical_units()
+    vasp_thz = get_calculator_physical_units("vasp").factor
+    vasp_cm = vasp_thz * pu.THzToCm
+
+    ph_nacl_nofcsym.unit_conversion_factor = vasp_thz
+    ph_nacl_nofcsym.run_band_structure(
+        [[[0.0, 0.0, 0.0], [0.5, 0.0, 0.5]]],
+        with_eigenvectors=True,
+        labels=["G", "X"],
+    )
+    band_yaml_thz = tmp_path / "band_thz.yaml"
+    ph_nacl_nofcsym.write_yaml_band_structure(
+        filename=band_yaml_thz,
+        comment={"frequency_unit_conversion_factor": float(vasp_thz)},
+    )
+
+    # Confirm metadata written and parsed
+    _, _, _, _, _, _, _, meta = read_band_yaml(
+        str(band_yaml_thz), return_metadata=True
+    )
+    assert np.isclose(meta["frequency_unit_conversion_factor"], vasp_thz)
+
+    # Calculate PAM in THz
+    J_thz, _, freqs_thz, _, _ = calculate_pam(
+        str(band_yaml_thz),
+        temp=300.0,
+        unit_conversion_factor=vasp_thz,
+        calculator="vasp",
+    )
+
+    # Calculate PAM from the SAME THz band.yaml but requesting cm^-1
+    J_cm, _, freqs_cm, _, _ = calculate_pam(
+        str(band_yaml_thz),
+        temp=300.0,
+        unit_conversion_factor=vasp_cm,
+        calculator="vasp",
+    )
+    np.testing.assert_allclose(freqs_cm, freqs_thz * pu.THzToCm, rtol=1e-6)
+    # Physical PAM values must match identically!
+    np.testing.assert_allclose(J_cm, J_thz, rtol=1e-10, atol=1e-10)
+
+    # Check plot_pam_from_yaml dynamic y-axis labels
+    ph_nacl_nofcsym.unit_conversion_factor = vasp_cm
+    fig_pam = ph_nacl_nofcsym.plot_pam_from_yaml(str(band_yaml_thz), temperature=300.0)
+    assert fig_pam.axes[0].get_ylabel() == r"Frequency (cm$^{-1}$)"
+    plt.close("all")
+
+    # Check combined band + PAMDOS plot uses dynamic frequency label
+    ph_nacl_nofcsym.run_mesh([5, 5, 5], is_mesh_symmetry=False, with_eigenvectors=True)
+    ph_nacl_nofcsym.run_pam_dos(use_tetrahedron_method=False, sigma=5.0)
+    fig_comb = ph_nacl_nofcsym.plot_band_structure_and_pam_dos(
+        yaml_file=str(band_yaml_thz),
+        temperature=300.0,
+    )
+    fig_obj = fig_comb.gcf() if hasattr(fig_comb, "gcf") else fig_comb
+    assert fig_obj.axes[0].get_ylabel() == r"Frequency (cm$^{-1}$)"
+    plt.close("all")
+
+    ph_nacl_nofcsym.unit_conversion_factor = vasp_thz
+
+
+def test_cui_pam_does_not_disable_symmetry_globally():
+    """Standard mesh run keeps mesh symmetry enabled; --pamdos disables it only when active."""
+    args_normal = PhonopyMockArgs(mesh_numbers="5 5 5")
+    conf_normal = PhonopyConfParser(args=args_normal)
+    assert conf_normal.settings.is_mesh_symmetry is True
+    assert conf_normal.settings.pamdos is False
+
+    args_pam = PhonopyMockArgs(mesh_numbers="5 5 5", pamdos=True)
+    conf_pam = PhonopyConfParser(args=args_pam)
+    assert conf_pam.settings.pamdos is True
+    assert conf_pam.settings.is_mesh_symmetry is False
+    assert conf_pam.settings.is_eigenvectors is True
+
+
+@pytest.mark.skipif(not NACL_YAML.exists(), reason="NaCl test data not found")
+def test_cui_pamdos_and_pam_bands_cli_units():
+    """End-to-end CUI test for --pamdos (without -p) and --pam-bands with --factor."""
+    pu = get_physical_units()
+    vasp_cm = get_calculator_physical_units("vasp").factor * pu.THzToCm
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        original_cwd = pathlib.Path.cwd()
+        os.chdir(temp_dir)
+        try:
+            # 1. --pamdos with --int-pamdos in cm^-1 WITHOUT -p (verifies no UnboundLocalError)
+            args = PhonopyMockArgs(
+                filename=[NACL_YAML],
+                mesh_numbers="5 5 5",
+                pamdos=True,
+                int_pamdos=True,
+                frequency_conversion_factor=vasp_cm,
+                log_level=0,
+            )
+            with pytest.raises(SystemExit) as excinfo:
+                main(args=args, load_phonopy_yaml=True)
+            assert excinfo.value.code == 0
+
+            pam_dat = pathlib.Path("pam_dos.dat")
+            int_dat = pathlib.Path("int_pamdos_results.dat")
+            assert pam_dat.exists()
+            assert int_dat.exists()
+            assert "cm⁻¹" in pam_dat.read_text().splitlines()[0]
+            assert "cm⁻¹" in int_dat.read_text()
+
+            # 2. Generate band.yaml in THz, then run --pam-bands in cm^-1 with -p -s
+            args_band = PhonopyMockArgs(
+                filename=[NACL_YAML],
+                band_paths="0 0 0 0.5 0 0.5",
+                band_points=11,
+                is_eigenvectors=True,
+                log_level=0,
+            )
+            with pytest.raises(SystemExit) as excinfo:
+                main(args=args_band, load_phonopy_yaml=True)
+            assert excinfo.value.code == 0
+
+            band_yaml_path = pathlib.Path("band.yaml")
+            assert band_yaml_path.exists()
+            band_meta = yaml.safe_load(band_yaml_path.read_text())
+            assert "frequency_unit_conversion_factor" in band_meta
+
+            args_pam_bands = PhonopyMockArgs(
+                filename=[NACL_YAML],
+                pam_bands=True,
+                is_graph_plot=True,
+                is_graph_save=True,
+                frequency_conversion_factor=vasp_cm,
+                log_level=0,
+            )
+            with pytest.raises(SystemExit) as excinfo:
+                main(args=args_pam_bands, load_phonopy_yaml=True)
+            assert excinfo.value.code == 0
+
+            pam_bands_dat = pathlib.Path("pam_data.txt")
+            assert pam_bands_dat.exists()
+            header_block = "\n".join(pam_bands_dat.read_text().splitlines()[:5])
+            assert "cm⁻¹" in header_block
+            assert pathlib.Path("pam.png").exists()
+            plt.close("all")
+        finally:
+            os.chdir(original_cwd)
+
+
+def test_postprocessing_plot_phonon_dispersion_color_dynamic_units(
+    ph_nacl_nofcsym: Phonopy,
+    tmp_path: pathlib.Path,
+):
+    """Postprocessing script resolves THz/cm^-1/eV/meV dynamically and converts frequencies."""
+    script_path = REPO_ROOT / "Postprocessing_scripts" / "plot_phonon_dispersion_color.py"
+    spec = importlib.util.spec_from_file_location("plot_phonon_dispersion_color", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    pu = get_physical_units()
+    vasp_thz = get_calculator_physical_units("vasp").factor
+    vasp_cm = vasp_thz * pu.THzToCm
+
+    # Generate a real band.yaml in THz
+    ph_nacl_nofcsym.unit_conversion_factor = vasp_thz
+    ph_nacl_nofcsym.run_band_structure(
+        [[[0.0, 0.0, 0.0], [0.5, 0.0, 0.5]]],
+        with_eigenvectors=True,
+        labels=["G", "X"],
+    )
+    band_yaml = tmp_path / "band.yaml"
+    ph_nacl_nofcsym.write_yaml_band_structure(
+        filename=band_yaml,
+        comment={"frequency_unit_conversion_factor": float(vasp_thz)},
+    )
+    band_data = mod.read_band_yaml(str(band_yaml))
+
+    # Default (THz)
+    scale, unit, ylabel = mod.resolve_frequency_conversion(band_data)
+    assert np.isclose(scale, 1.0)
+    assert unit == "THz"
+    assert ylabel == "Frequency (THz)"
+
+    # Request cm^-1 via --frequency-unit
+    scale_cm, unit_cm, ylabel_cm = mod.resolve_frequency_conversion(
+        band_data, frequency_unit="cm-1"
+    )
+    assert np.isclose(scale_cm, pu.THzToCm)
+    assert unit_cm == "cm⁻¹"
+    assert ylabel_cm == r"Frequency (cm$^{-1}$)"
+
+    # Request cm^-1 via --factor
+    scale_fac, unit_fac, ylabel_fac = mod.resolve_frequency_conversion(
+        band_data, factor=pu.THzToCm
+    )
+    assert np.isclose(scale_fac, pu.THzToCm)
+    assert unit_fac == "cm⁻¹"
+    assert ylabel_fac == r"Frequency (cm$^{-1}$)"
+
+    # Band data already in cm^-1 -> converting back to THz
+    band_data_cm = dict(band_data)
+    band_data_cm["frequency_unit_conversion_factor"] = float(vasp_cm)
+    scale_back, unit_back, ylabel_back = mod.resolve_frequency_conversion(
+        band_data_cm, frequency_unit="THz"
+    )
+    assert np.isclose(scale_back, 1.0 / pu.THzToCm)
+    assert unit_back == "THz"
+    assert ylabel_back == "Frequency (THz)"
+
+    # Plot in cm^-1 and check y-axis label and dynamic y-limit (not clamped to 18)
+    colors_path = REPO_ROOT / "Postprocessing_scripts" / "elements-VESTA.ini.txt"
+    element_colors = mod.read_vesta_colors(str(colors_path))
+    q_dist, freqs_cm, weights = mod.get_band_structure(
+        band_data, frequency_scale_factor=scale_cm
+    )
+    fig = mod.plot_phonon_bands(
+        q_dist,
+        freqs_cm,
+        weights,
+        element_colors,
+        method="mixed",
+        band_data=band_data,
+        ylabel=ylabel_cm,
+    )
+    ax = fig.axes[0]
+    assert ax.get_ylabel() == r"Frequency (cm$^{-1}$)"
+    assert ax.get_ylim()[1] > np.max(freqs_cm)
+    plt.close("all")

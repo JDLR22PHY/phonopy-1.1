@@ -28,11 +28,18 @@ python plot_phonon_dispersion_color.py [OPTIONS]
 ### Basic Arguments
 
 - `--band`: Path to the band.yaml file (default: band.yaml)
-- `--colors`: Path to the VESTA colors file (default: elements-VESTA.ini.txt)
+- `--colors`: Path to the VESTA colors file (default: elements-VESTA.ini.txt; automatically falls back to the copy bundled next to the script)
 - `--method`: Coloring method to use:
   - `mixed`: Mix RGB values based on elemental contributions (default)
   - `scatter`: Use scatter points with varying sizes and intensities
 - `--output`: Output filename for the generated plot (default: phonon_dispersion_colored.png)
+
+### Frequency Units and Axis Options
+
+- `--factor`: Multiplicative factor applied to frequencies in `band.yaml` (just like `phonopy-bandplot --factor`, e.g., `33.35641` to convert THz to cm⁻¹). The y-axis label is automatically inferred from `band.yaml` metadata and `--factor`.
+- `--frequency-unit`: Target frequency unit (`THz`, `cm-1`, `meV`, or `eV`). Automatically converts frequencies using `frequency_unit_conversion_factor` from `band.yaml` (assuming THz if absent) and sets the matching y-axis label.
+- `--ylabel`: Custom y-axis label (overrides automatic unit detection).
+- `--fmin` / `--fmax`: Minimum and maximum frequency limits for the y-axis.
 
 ### Performance and Debugging Options
 
@@ -45,8 +52,14 @@ python plot_phonon_dispersion_color.py [OPTIONS]
 ### Examples
 
 ```bash
-# Using default parameters
+# Using default parameters (auto-detects frequency units from band.yaml)
 python plot_phonon_dispersion_color.py
+
+# Convert frequencies automatically to cm^-1 with dynamic y-axis label
+python plot_phonon_dispersion_color.py --frequency-unit cm-1 --no-display
+
+# Or apply an explicit scaling factor (THz -> cm^-1)
+python plot_phonon_dispersion_color.py --factor 33.35641 --no-display
 
 # Specify custom files and method
 python plot_phonon_dispersion_color.py --band my_bands.yaml --colors my_colors.txt --method scatter --output my_phonon_plot.png

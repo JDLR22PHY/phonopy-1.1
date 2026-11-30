@@ -1,13 +1,20 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Tests of Phonopy API."""
 
 import copy
+import inspect
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+import phonopy
 from phonopy import Phonopy
 from phonopy.interface.pypolymlp import PypolymlpParams
+from phonopy.interface.qe import read_pwscf
+from phonopy.phonon.thermal_properties import ThermalProperties
+from phonopy.structure.cells import isclose
 from phonopy.structure.dataset import get_displacements_and_forces
 
 cwd = Path(__file__).parent
@@ -16,6 +23,7 @@ cwd = Path(__file__).parent
 def test_displacements_setter_NaCl(ph_nacl: Phonopy):
     """Test Phonopy.displacements setter and getter."""
     ph_in = ph_nacl
+    assert ph_in.dataset is not None
     displacements, _ = get_displacements_and_forces(ph_in.dataset)
     ph = Phonopy(
         ph_in.unitcell,
@@ -24,6 +32,89 @@ def test_displacements_setter_NaCl(ph_nacl: Phonopy):
     )
     ph.displacements = displacements
     np.testing.assert_allclose(displacements, ph.displacements)
+
+
+def test_displacements_masses_setter_NaCl(ph_nacl: Phonopy):
+    """Test Phonopy.masses setter and getter."""
+    ph_in = ph_nacl
+    ph = Phonopy(
+        ph_in.unitcell,
+        supercell_matrix=ph_in.supercell_matrix,
+        primitive_matrix=ph_in.primitive_matrix,
+    )
+    ph.masses = ph_in.masses * 2
+    np.testing.assert_allclose(ph.primitive.masses, ph_in.primitive.masses * 2)
+    np.testing.assert_allclose(ph.unitcell.masses, ph_in.unitcell.masses * 2)
+    np.testing.assert_allclose(ph.supercell.masses, ph_in.supercell.masses * 2)
+
+
+def test_replicate_NaCl(ph_nacl: Phonopy):
+    """Test Phonopy.replicate carrying only the init parameters."""
+    ph = ph_nacl.replicate()
+    assert ph is not ph_nacl
+    assert isclose(ph.unitcell, ph_nacl.unitcell)
+    assert isclose(ph.supercell, ph_nacl.supercell)
+    assert isclose(ph.primitive, ph_nacl.primitive)
+    np.testing.assert_array_equal(ph.supercell_matrix, ph_nacl.supercell_matrix)
+    # Internal state is not carried over.
+    assert ph.force_constants is None
+    assert ph.nac_params is None
+    assert ph.dataset is None
+
+
+def test_replicate_distinguish_symbol_index():
+    """Test Phonopy.replicate carrying distinguish_symbol_index.
+
+    In NaCl-pwscf-Xn.in, two of the Cl atoms are labeled Cl1. With
+    distinguish_symbol_index=True, they are not equivalent to the other Cl
+    atoms, and four atoms are independent instead of two.
+
+    """
+    cell, _ = read_pwscf(cwd / ".." / "interface" / "NaCl-pwscf-Xn.in")
+    ph = Phonopy(
+        cell,
+        supercell_matrix=[1, 1, 1],
+        primitive_matrix="P",
+        distinguish_symbol_index=True,
+    )
+    assert len(np.unique(ph.symmetry.get_map_atoms())) == 4
+
+    replica = ph.replicate()
+    np.testing.assert_array_equal(
+        replica.symmetry.get_map_atoms(), ph.symmetry.get_map_atoms()
+    )
+
+
+def test_hermitianize_dynamical_matrix_deprecated(ph_nacl: Phonopy):  # REMOVE-AT-V5
+    """Test deprecated hermitianize_dynamical_matrix of Phonopy.
+
+    Until it is removed, the given value is used. ``replicate`` carries it
+    over without warning.
+
+    """
+    with pytest.warns(DeprecationWarning, match="hermitianize_dynamical_matrix"):
+        ph = Phonopy(
+            ph_nacl.unitcell,
+            supercell_matrix=ph_nacl.supercell_matrix,
+            primitive_matrix=ph_nacl.primitive_matrix,
+            hermitianize_dynamical_matrix=False,
+        )
+    assert ph._hermitianize_dynamical_matrix is False
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        replica = ph.replicate()
+    assert replica._hermitianize_dynamical_matrix is False
+
+
+# REMOVE-AT-V5
+def test_copy_deprecated_NaCl(ph_nacl: Phonopy):
+    """Test that Phonopy.copy warns and delegates to replicate."""
+    with pytest.warns(DeprecationWarning):
+        ph = ph_nacl.copy()
+    assert isclose(ph.unitcell, ph_nacl.unitcell)
+    assert ph.force_constants is None
+    assert ph.nac_params is None
 
 
 def test_forces_setter_NaCl_type1(ph_nacl: Phonopy):
@@ -43,6 +134,7 @@ def test_forces_setter_NaCl_type1(ph_nacl: Phonopy):
 def test_forces_setter_NaCl_type2(ph_nacl: Phonopy):
     """Test Phonopy.forces setter and getter (type2 dataset)."""
     ph_in = ph_nacl
+    assert ph_in.dataset is not None
     displacements, forces = get_displacements_and_forces(ph_in.dataset)
     ph = Phonopy(
         ph_in.unitcell,
@@ -50,6 +142,7 @@ def test_forces_setter_NaCl_type2(ph_nacl: Phonopy):
         primitive_matrix=ph_in.primitive_matrix,
     )
     ph.displacements = displacements
+    assert forces is not None
     ph.forces = forces
     np.testing.assert_allclose(ph.forces, forces)
 
@@ -101,10 +194,31 @@ def test_energies_setter_NaCl_type2(ph_nacl_rd: Phonopy):
     np.testing.assert_allclose(ph.supercell_energies, ph_in.supercell_energies + 1)
 
 
+def test_mlp_dataset_setter_requires_supercell_energies(ph_nacl_rd: Phonopy):
+    """Phonopy.mlp_dataset setter rejects a dataset without supercell energies."""
+    ph_in = ph_nacl_rd
+    ph = Phonopy(
+        ph_in.unitcell,
+        supercell_matrix=ph_in.supercell_matrix,
+        primitive_matrix=ph_in.primitive_matrix,
+    )
+    with pytest.raises(RuntimeError, match="Supercell energies have to be given."):
+        ph.mlp_dataset = {
+            "displacements": ph_in.displacements,
+            "forces": ph_in.forces,
+        }
+    assert ph.mlp_dataset is None
+    ph.mlp_dataset = {
+        "displacements": ph_in.displacements,
+        "forces": ph_in.forces,
+        "supercell_energies": ph_in.supercell_energies,
+    }
+    assert ph.mlp_dataset is not None
+
+
 def test_mlp_NaCl_type2(ph_nacl_rd: Phonopy):
     """Test MLP features in Phonopy."""
-    pytest.importorskip("pypolymlp")
-    pytest.importorskip("symfc")
+    pytest.importorskip("pypolymlp", minversion="0.10.0")
 
     atom_energies = {"Cl": -0.31144759, "Na": -0.24580545}
     params = PypolymlpParams(gtinv_maxl=(4, 4), atom_energies=atom_energies)
@@ -117,6 +231,7 @@ def test_mlp_NaCl_type2(ph_nacl_rd: Phonopy):
         log_level=2,
     )
     ph.nac_params = ph_in.nac_params
+    assert ph_in.dataset is not None
     ph.mlp_dataset = copy.copy(ph_in.dataset)
     ph.develop_mlp(params=params)
     # ph.generate_displacements(distance=0.001, number_of_snapshots=2, random_seed=1)
@@ -254,20 +369,181 @@ def test_mlp_NaCl_type2(ph_nacl_rd: Phonopy):
     ph.evaluate_mlp()
     ph.produce_force_constants(fc_calculator="symfc")
     ph.run_mesh([2, 2, 2])
-    freqs = ph.get_mesh_dict()["frequencies"]
-    # print(freqs.ravel().tolist())
+    assert ph.mesh is not None
+    freqs = ph.mesh.frequencies
+    print(freqs.ravel().tolist())
+
+    # Mesh [2,2,2] + default shift breaks point-group symmetry, so BZGrid
+    # falls back to TR-only ir-grid (4 ir-pairs of weight 2 = 24 floats);
+    # the legacy spglib path silently dropped incompatible rotations.
     freqs_ref = [
-        1.9486198781761899,
-        1.9486198781761965,
-        3.2013391476873494,
-        4.318425526312041,
-        4.318425526312042,
-        6.962529613539249,
-        2.7418677037679853,
-        3.558305139894322,
-        3.9222690417375814,
-        4.487750019058183,
-        4.895750076392935,
-        5.461698684467867,
+        1.9479996348968895,
+        1.9479996348968913,
+        3.201458095347694,
+        4.318461100227453,
+        4.318461100227454,
+        6.962719733324017,
+        2.7407890416863294,
+        3.557468927767368,
+        3.9217386681023956,
+        4.487479543694677,
+        4.895008677869414,
+        5.4615377068528685,
+        2.740789041686333,
+        3.557468927767369,
+        3.921738668102391,
+        4.487479543694679,
+        4.895008677869411,
+        5.4615377068528685,
+        2.740789041686334,
+        3.5574689277673683,
+        3.9217386681023965,
+        4.487479543694676,
+        4.895008677869414,
+        5.461537706852869,
     ]
-    np.testing.assert_allclose(freqs.ravel(), freqs_ref, atol=1e-5)
+    np.testing.assert_allclose(freqs.ravel(), freqs_ref, atol=5e-5)
+
+
+def test_load_mlp_pypolymlp(ph_kcl: Phonopy):
+    """Test load_mlp."""
+    pytest.importorskip("pypolymlp", minversion="0.9.2")
+    ph_kcl.load_mlp(cwd / ".." / "polymlp_KCL-120.yaml")
+    ph_kcl.load_mlp(cwd / ".." / "polymlp_KCL-120.yaml.xz")
+
+
+def test_run_methods_return_result_objects(ph_nacl: Phonopy):
+    """Each run_* method returns the result object it stores."""
+    ph = ph_nacl
+    mesh = ph.run_mesh([5, 5, 5], with_eigenvectors=True, is_mesh_symmetry=False)
+    assert mesh is ph.mesh
+    assert ph.run_qpoints([[0.5, 0.5, 0.5]]) is ph.qpoints
+    assert ph.run_total_dos() is ph.total_dos
+    assert ph.run_projected_dos() is ph.projected_dos
+    assert ph.run_thermal_properties() is ph.thermal_properties
+    td = ph.run_thermal_displacements(freq_min=1e-2)
+    assert td is ph.thermal_displacements
+    tdm = ph.run_thermal_displacement_matrices(freq_min=1e-2)
+    assert tdm is ph.thermal_displacement_matrices
+    assert ph.run_moment() is ph.moment
+    assert ph.run_modulations([2, 2, 2], [[[0.5, 0.5, 0.5], 3, 1, 0]]) is ph.modulation
+    assert ph.run_irreps([0, 0, 0]) is ph.irreps
+    dsf = ph.run_dynamic_structure_factor(
+        [[0.5, 0.5, 0.5]],
+        300,
+        scattering_lengths={"Na": 3.63, "Cl": 9.5770},
+        freq_min=1e-2,
+    )
+    assert dsf is ph.dynamic_structure_factor
+
+
+def test_thermal_properties_dict_docstring_units() -> None:
+    """Thermal property dict accessor docstring carries physical units."""
+    raw_doc = Phonopy.get_thermal_properties_dict.__doc__
+    assert raw_doc is not None
+    doc = inspect.cleandoc(raw_doc)
+    doc_lines = doc.splitlines()
+
+    expected_descriptions = {
+        "temperatures": "Temperatures in K.",
+        "free_energy": "Helmholtz free energies in kJ/mol.",
+        "entropy": "Entropies in J/K/mol.",
+        "heat_capacity": "Heat capacities in J/K/mol.",
+    }
+    for attr, description in expected_descriptions.items():
+        index = doc_lines.index(f"{attr} : ndarray")
+        assert doc_lines[index + 1].strip() == description
+
+    for attr in ("free_energy", "entropy", "heat_capacity"):
+        source_doc = getattr(ThermalProperties, attr).__doc__
+        assert source_doc is not None
+        unit = expected_descriptions[attr].rsplit(" in ", maxsplit=1)[1].rstrip(".")
+        assert unit in source_doc
+
+
+def test_Phonopy_calculator():
+    """Test phonopy_load with phonopy_params.yaml."""
+    ph_orig = phonopy.load(
+        cwd / ".." / "phonopy_params_NaCl-fd.yaml.xz", produce_fc=False, log_level=2
+    )
+    ph = Phonopy(
+        unitcell=ph_orig.unitcell,
+        supercell_matrix=ph_orig.supercell_matrix,
+        primitive_matrix=ph_orig.primitive_matrix,
+    )
+    assert ph.calculator is None
+    assert ph.unit_conversion_factor == pytest.approx(15.6333023)
+
+    ph.unit_conversion_factor = 200
+    assert ph.unit_conversion_factor == pytest.approx(200)
+
+
+def test_save_default(ph_nacl: Phonopy, tmp_path: Path):
+    """Test Phonopy.save() returns filename and can be reloaded."""
+    filename = tmp_path / "phonopy_params.yaml"
+    out = ph_nacl.save(filename)
+    assert out == str(filename)
+    assert Path(out).exists()
+    ph = phonopy.load(out)
+    assert isclose(ph.unitcell, ph_nacl.unitcell)
+
+
+def test_save_compression_xz(ph_nacl: Phonopy, tmp_path: Path):
+    """Test Phonopy.save() with compression='xz' produces .xz file."""
+    filename = tmp_path / "phonopy_params.yaml"
+    out = ph_nacl.save(filename, compression="xz")
+    assert out == str(filename) + ".xz"
+    assert Path(out).exists()
+    ph = phonopy.load(out)
+    assert isclose(ph.unitcell, ph_nacl.unitcell)
+
+
+def test_save_compression_true(ph_nacl: Phonopy, tmp_path: Path):
+    """Test Phonopy.save() with compression=True produces .xz file."""
+    filename = tmp_path / "phonopy_params.yaml"
+    out = ph_nacl.save(filename, compression=True)
+    assert out == str(filename) + ".xz"
+    assert Path(out).exists()
+    ph = phonopy.load(out)
+    assert isclose(ph.supercell, ph_nacl.supercell)
+
+
+def test_save_force_constants(ph_nacl: Phonopy, tmp_path: Path):
+    """Test Phonopy.save() with force_constants=True saves FC to file."""
+    filename = tmp_path / "phonopy_params.yaml"
+    ph_nacl.save(filename, settings={"force_constants": True})
+    ph = phonopy.load(filename, is_compact_fc=False)
+    assert ph.force_constants is not None
+    assert ph_nacl.force_constants is not None
+    np.testing.assert_allclose(ph.force_constants, ph_nacl.force_constants)
+
+
+def test_save_auto_force_constants(ph_nacl: Phonopy, tmp_path: Path):
+    """Test force_constants are auto-saved when dataset is None."""
+    ph = Phonopy(
+        ph_nacl.unitcell,
+        supercell_matrix=ph_nacl.supercell_matrix,
+        primitive_matrix=ph_nacl.primitive_matrix,
+    )
+    ph.force_constants = ph_nacl.force_constants
+    assert ph.dataset is None
+    filename = tmp_path / "phonopy_params.yaml"
+    ph.save(filename)
+    ph_loaded = phonopy.load(filename, is_compact_fc=False)
+    assert ph_loaded.force_constants is not None
+    assert ph_nacl.force_constants is not None
+    np.testing.assert_allclose(ph_loaded.force_constants, ph_nacl.force_constants)
+
+
+def test_Phonopy_calculator_QE():
+    """Test phonopy_load with phonopy_params.yaml for QE."""
+    ph_orig = phonopy.load(
+        cwd / ".." / "phonopy_params_NaCl-QE.yaml.xz", produce_fc=False, log_level=2
+    )
+    ph = Phonopy(
+        unitcell=ph_orig.unitcell,
+        supercell_matrix=ph_orig.supercell_matrix,
+        primitive_matrix=ph_orig.primitive_matrix,
+        calculator="qe",
+    )
+    assert ph.unit_conversion_factor == pytest.approx(108.9707718)

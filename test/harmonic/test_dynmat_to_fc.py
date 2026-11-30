@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Tests for dynmat_to_fc, inverse phonon transformation."""
 
 import os
@@ -13,7 +14,8 @@ from phonopy.harmonic.dynmat_to_fc import (
     get_commensurate_points_in_integers,
     ph2ph,
 )
-from phonopy.units import VaspToTHz
+from phonopy.harmonic.force_constants import distribute_force_constants_by_translations
+from phonopy.physical_units import get_physical_units
 
 data_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -119,9 +121,11 @@ def _phonons_allclose(ph: Phonopy, fc333):
     comm_points = _get_comm_points(ph)
     ph.run_qpoints(comm_points)
     ph333.run_qpoints(comm_points)
+    assert ph.qpoints is not None
+    assert ph333.qpoints is not None
     np.testing.assert_allclose(
-        ph.get_qpoints_dict()["frequencies"],
-        ph333.get_qpoints_dict()["frequencies"],
+        ph.qpoints.frequencies,
+        ph333.qpoints.frequencies,
         atol=1e-5,
     )
 
@@ -142,21 +146,21 @@ def test_with_eigenvalues(ph_nacl, ph_nacl_nonac):
             with_eigenvectors=True,
             with_dynamical_matrices=True,
         )
-        ph_dict = ph.get_qpoints_dict()
-        eigenvalues = (ph_dict["frequencies"] / VaspToTHz) ** 2 * np.sign(
-            ph_dict["frequencies"]
-        )
+        assert ph.qpoints is not None
+        eigenvalues = (
+            ph.qpoints.frequencies / get_physical_units().DefaultToTHz
+        ) ** 2 * np.sign(ph.qpoints.frequencies)
         d2f.create_dynamical_matrices(
-            eigenvalues=eigenvalues, eigenvectors=ph_dict["eigenvectors"]
+            eigenvalues=eigenvalues, eigenvectors=ph.qpoints.eigenvectors
         )
         d2f.run()
         np.testing.assert_allclose(ph.force_constants, d2f.force_constants, atol=1e-5)
 
 
 @pytest.mark.parametrize(
-    "is_nac,lang", [(False, "C"), (True, "C"), (False, "Py"), (True, "Py")]
+    "is_nac,use_python", [(False, False), (True, False), (False, True), (True, True)]
 )
-def test_with_dynamical_matrices(ph_nacl, ph_nacl_nonac, is_nac, lang):
+def test_with_dynamical_matrices(ph_nacl, ph_nacl_nonac, is_nac, use_python):
     """Test transformation from dynamical matrix to force constants."""
     if is_nac:
         ph = ph_nacl
@@ -165,7 +169,13 @@ def test_with_dynamical_matrices(ph_nacl, ph_nacl_nonac, is_nac, lang):
 
     d2f = DynmatToForceConstants(ph.primitive, ph.supercell)
     ph.run_qpoints(d2f.commensurate_points, with_dynamical_matrices=True)
-    ph_dict = ph.get_qpoints_dict()
-    d2f.dynamical_matrices = ph_dict["dynamical_matrices"]
-    d2f.run(lang=lang)
+    assert ph.qpoints is not None
+    d2f.dynamical_matrices = ph.qpoints.dynamical_matrices
+    if use_python:
+        d2f._fc = np.zeros(d2f._fc_shape, dtype="double", order="C")
+        d2f._inverse_transformation_py()
+        if d2f._fc.shape[0] == d2f._fc.shape[1]:
+            distribute_force_constants_by_translations(d2f._fc, d2f._pcell)
+    else:
+        d2f.run()
     np.testing.assert_allclose(ph.force_constants, d2f.force_constants, atol=1e-5)

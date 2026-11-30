@@ -1,107 +1,193 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Show symmetry information invoked by --symmetry command option."""
-
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
 
 import numpy as np
 import spglib
+from numpy.typing import NDArray
+
+try:
+    spglib.error.OLD_ERROR_HANDLING = False
+except AttributeError:
+    pass
 
 from phonopy import Phonopy
+from phonopy.cui.collect_cell_info import PhonopyCellInfoResult
 from phonopy.interface.calculator import (
     get_default_cell_filename,
     write_crystal_structure,
 )
-from phonopy.structure.atoms import PhonopyAtoms, atom_data
-from phonopy.structure.cells import get_primitive, guess_primitive_matrix
+from phonopy.interface.phonopy_yaml import PhonopyYaml
+from phonopy.structure.atoms import PhonopyAtoms
+from phonopy.structure.cells import (
+    argsort_by_key,
+    determinant,
+    guess_primitive_matrix,
+    raise_if_suffixed_symbols,
+)
 from phonopy.structure.symmetry import Symmetry
 
 
-def check_symmetry(phonon: Phonopy, cell_info: dict):
-    """Show symmetry information and write refined crystals to files."""
-    # Assumed that primitive cell is the cell that user is interested in.
+def check_symmetry(phonon: Phonopy, cell_info: PhonopyCellInfoResult):
+    """Check symmetry of input cell.
+
+    This function first standardizes the input crystal structure based on
+    symmetry and determines the primitive cell and unit cell. If
+    `supercell_matrix` is not provided, it displays the symmetry information and
+    writes it to files. If `supercell_matrix` is specified, the function
+    generates a file named `phonopy_supercell.yaml`, which contains details
+    about the primitive cell, unit cell, and supercell.
+
+    """
+    base_fname = get_default_cell_filename(phonon.calculator)
+    symprec = phonon.primitive_symmetry.tolerance
+    _, primitive, _ = _get_cells_to_write(phonon)
+    spglib_cell = spglib.refine_cell(primitive.totuple(), symprec)
+    assert spglib_cell is not None
+    bravais_lattice, bravais_pos, bravais_numbers = spglib_cell
+    bravais = _rebuild_bravais_cell(
+        primitive,
+        np.array(bravais_lattice, dtype="double"),
+        np.array(bravais_pos, dtype="double"),
+        np.array(bravais_numbers, dtype="int64"),
+    )
+    trans_mat = guess_primitive_matrix(bravais, symprec=symprec)
+    ph = Phonopy(
+        bravais,
+        supercell_matrix=cell_info.supercell_matrix,
+        primitive_matrix=trans_mat,
+        calculator=phonon.calculator,
+        site_mixture_scheme=phonon.site_mixture_scheme,
+    )
+
+    if (
+        cell_info.phonopy_yaml is None
+        or cell_info.phonopy_yaml.supercell_matrix is None
+    ) and determinant(cell_info.supercell_matrix) > 1:
+        print(
+            f"Input crystal structure: "
+            f'"{cell_info.optional_structure_info.unitcell_filename}"'
+        )
+        _, primitive, supercell = _get_cells_to_write(ph)
+        phyml = PhonopyYaml()
+        phyml.supercell = supercell
+        phyml.supercell_matrix = ph.supercell_matrix
+        phyml.primitive = primitive
+        phyml.primitive_matrix = ph.primitive_matrix
+        if primitive.has_weighted_species:
+            phyml.site_mixture_scheme = ph.site_mixture_scheme
+        with open("phonopy_supercell.yaml", "w") as w:
+            print(phyml, file=w)
+
+        print(
+            "\n".join(
+                [
+                    "Standardized primitive cell, unit cell, and supercell have been "
+                    "written in ",
+                    '"phonopy_supercell.yaml". This file can be read by "phonopy-load" '
+                    "command.",
+                ]
+            )
+        )
+    else:
+        _show_symmetry_yaml(phonon, cell_info, base_fname, ph)
+
+
+def _get_cells_to_write(
+    ph: Phonopy,
+) -> tuple[PhonopyAtoms, PhonopyAtoms, PhonopyAtoms]:
+    """Return unit cell, primitive cell and supercell with the input atoms.
+
+    With the merge scheme of site mixture, these are the unmerged cells.
+
+    """
+    if ph.unmerged_unitcell is None:
+        return ph.unitcell, ph.primitive, ph.supercell
+    assert ph.unmerged_primitive is not None
+    assert ph.unmerged_supercell is not None
+    return ph.unmerged_unitcell, ph.unmerged_primitive, ph.unmerged_supercell
+
+
+def _rebuild_bravais_cell(
+    cell: PhonopyAtoms,
+    bravais_lattice: NDArray[np.double],
+    bravais_pos: NDArray[np.double],
+    bravais_numbers: NDArray[np.int64],
+) -> PhonopyAtoms:
+    """Rebuild the refined Bravais cell from a spglib ``refine_cell`` result.
+
+    For site-mixture cells ``totuple`` hands species ids (not atomic
+    numbers) to spglib, so ``bravais_numbers`` are species ids and the
+    species table of ``cell`` must be used to restore symbols, masses, and
+    mixture weights (both merged mixtures and weighted species). Ordinary
+    cells map the returned atomic numbers directly.
+
+    """
+    perm = argsort_by_key(bravais_numbers)
+    if cell.is_site_mixture:
+        return PhonopyAtoms(
+            species_table=cell.species_table,
+            species_ids=bravais_numbers[perm],
+            scaled_positions=bravais_pos[perm],
+            cell=bravais_lattice,
+        )
+    raise_if_suffixed_symbols(cell)
+    return PhonopyAtoms(
+        numbers=bravais_numbers[perm],
+        scaled_positions=bravais_pos[perm],
+        cell=bravais_lattice,
+    )
+
+
+def _show_symmetry_yaml(
+    phonon: Phonopy, cell_info: PhonopyCellInfoResult, base_fname: str, ph: Phonopy
+):
     print(
         _get_symmetry_yaml(phonon.primitive, phonon.primitive_symmetry, phonon.version)
     )
-
-    if phonon.unitcell.magnetic_moments is None:
-        base_fname = get_default_cell_filename(phonon.calculator)
-        symprec = phonon.primitive_symmetry.tolerance
-        (bravais_lattice, bravais_pos, bravais_numbers) = spglib.refine_cell(
-            phonon.primitive.totuple(), symprec
+    print(
+        f"# Input crystal structure: "
+        f'"{cell_info.optional_structure_info.unitcell_filename}"'
+    )
+    if cell_info.phonopy_yaml is None:
+        optional_structure_info = cell_info.optional_structure_info
+        filename = "B" + base_fname
+        print(f'# Symmetrized conventional unit cell is written into "{filename}" and')
+        write_crystal_structure(
+            filename,
+            _get_cells_to_write(ph)[0],
+            interface_mode=phonon.calculator,
+            optional_structure_info=optional_structure_info,
         )
-        bravais_symbols = [atom_data[n][1] for n in bravais_numbers]
-        bravais = PhonopyAtoms(
-            symbols=bravais_symbols, scaled_positions=bravais_pos, cell=bravais_lattice
+        filename = "P" + base_fname
+        print(f'# Symmetrized primitive is written into "{filename}" and ')
+        write_crystal_structure(
+            filename,
+            _get_cells_to_write(ph)[1],
+            interface_mode=phonon.calculator,
+            optional_structure_info=optional_structure_info,
         )
-        trans_mat = guess_primitive_matrix(bravais, symprec=symprec)
-        primitive = get_primitive(bravais, trans_mat, symprec=symprec)
+    _write_symcells_yaml(ph)
 
-        # Unless input cell is given as phonopy_yaml.
-        if cell_info["phonopy_yaml"] is None:
-            optional_structure_info = cell_info["optional_structure_info"]
-            filename = "B" + base_fname
-            print(
-                f'# Symmetrized conventional unit cell is written into "{filename}" and'
-            )
-            write_crystal_structure(
-                filename,
-                bravais,
-                interface_mode=phonon.calculator,
-                optional_structure_info=optional_structure_info,
-            )
-            filename = "P" + base_fname
-            print(f'# Symmetrized primitive is written into "{filename}" and ')
-            write_crystal_structure(
-                filename,
-                primitive,
-                interface_mode=phonon.calculator,
-                optional_structure_info=optional_structure_info,
-            )
-        with open("phonopy_symcells.yaml", "w") as w:
-            print("primitive_cell:", file=w)
-            print(
-                "\n".join(["  " + line for line in primitive.get_yaml_lines()]), file=w
-            )
-            print("unit_cell:", file=w)
-            print("\n".join(["  " + line for line in bravais.get_yaml_lines()]), file=w)
 
-        print('# Unit cell and primitive cell were written in "phonopy_symcells.yaml".')
-        print("# These structures can be read in a python script as follows:")
-        print("#")
-        print("# from phonopy.interface.phonopy_yaml import read_cell_yaml")
-        print('# unitcell = read_cell_yaml("phonopy_symcells.yaml", "unitcell")')
-        print('# primitive_cell = read_cell_yaml("phonopy_symcells.yaml", "primitive")')
+def _write_symcells_yaml(ph: Phonopy):
+    unitcell, primitive, _ = _get_cells_to_write(ph)
+    phyml = PhonopyYaml()
+    phyml.primitive = primitive
+    phyml.unitcell = unitcell
+    if unitcell.has_weighted_species:
+        phyml.site_mixture_scheme = ph.site_mixture_scheme
+    with open("phonopy_symcells.yaml", "w") as w:
+        print(phyml, file=w)
+
+    print(
+        '# Unit cell and primitive cell have been written in "phonopy_symcells.yaml".'
+    )
+    print("# These structures can be read in a python script as follows:")
+    print("#")
+    print("# import phonopy")
+    print('# ph = phonopy.load("phonopy_symcells.yaml")')
+    print("# unitcell = ph.unitcell")
+    print("# primitive_cell = ph.primitive")
 
 
 def _get_symmetry_yaml(cell: PhonopyAtoms, symmetry: Symmetry, phonopy_version=None):
@@ -124,7 +210,7 @@ def _get_symmetry_yaml(cell: PhonopyAtoms, symmetry: Symmetry, phonopy_version=N
         lines.append("space_group_number: %d" % spg_number)
         lines.append("point_group_type: '%s'" % symmetry.pointgroup_symbol)
     lines.append("space_group_operations:")
-    for i, (r, t) in enumerate(zip(rotations, translations)):
+    for i, (r, t) in enumerate(zip(rotations, translations, strict=True)):
         lines.append("- rotation: # %d" % (i + 1))
         for vec in r:
             lines.append("  - [%2d, %2d ,%2d]" % tuple(vec))

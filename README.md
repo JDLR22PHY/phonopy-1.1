@@ -1,139 +1,107 @@
-# Phonopy with PAM
+[![Version Badge](https://anaconda.org/conda-forge/phonopy/badges/version.svg)](https://anaconda.org/conda-forge/phonopy)
+[![Downloads Badge](https://anaconda.org/conda-forge/phonopy/badges/downloads.svg)](https://anaconda.org/conda-forge/phonopy)
+[![PyPI](https://img.shields.io/pypi/dm/phonopy.svg?maxAge=2592000)](https://pypi.python.org/pypi/phonopy)
+[![codecov](https://codecov.io/gh/phonopy/phonopy/branch/main/graph/badge.svg)](https://codecov.io/gh/phonopy/phonopy)
 
-This version incorporates capabilities to compute the phonon angular momentum (PAM) and the corresponding density of states (DOS) resolved by the sign of the angular momentum. In this version, you can compute not only the total phonon DOS but also a DOS that is resolved into contributions from positive or negative PAM. In addition, the integration of both the total DOS and the PAM-resolved DOS is now available.
+# Phonopy with PAM (based on Phonopy v4.12.0)
 
-> **Important:**  
-> The temperature-dependent calculations are now supported through the `--pam-temperature` option (default: 0). The frequency range for DOS integration can be controlled using `--fmin` and `--fmax` options. **The symmetry is turned off in this version.**
+Phonon code mainly written in Python, with the compute-intensive parts handled
+by the Rust backend (`phonors`). Upstream Phonopy user documentation is found at
+http://phonopy.github.io/phonopy/
 
-## New Features
+This fork extends Phonopy v4.12.0 with capabilities to compute the **phonon
+angular momentum (PAM)** along band paths and the **PAM-resolved density of
+states (PAMDOS)** split into positive and negative angular momentum
+contributions, along with PAMDOS integration and element-projected dispersion
+coloring.
 
-- **Phonon Angular Momentum Calculator:**  
-  A new calculator that computes the phonon angular momentum for a given q-mesh. This feature allows one to analyze the angular momentum content of phonon modes.
+> **Important notes:**
+> - Temperature-dependent PAM calculations are supported via `--pam-temperature` (default: `0`).
+> - Frequency units and axis labels are handled automatically via Phonopy's `--factor` option (e.g., default THz, or `--factor 521.47083` for cm⁻¹ with VASP, `--factor 33.35641` in post-processing, etc.). The Bose–Einstein distribution converts frequencies automatically to eV regardless of the active frequency unit.
+> - Mesh symmetry is turned off **only** when `--pamdos` is active; standard Phonopy calculations retain full symmetry.
 
-- **PAM-Resolved DOS:**  
-  In addition to the total DOS, you can now compute a density of states resolved by phonon angular momentum. That is, the integration can be performed separately for positive and negative phonon angular momentum contributions.
+## PAM & PAMDOS Features
 
-- **DOS Integration:**  
-  The integrated DOS is available both for the total phonon DOS and for the PAM-resolved DOS. The integration can be performed over a specified frequency range using `--fmin` and `--fmax` options.
-
-- **Band Structure PAM:**  
-  New capability to calculate PAM along band structure paths using the `--pam-bands` option. This requires a pre-existing `band.yaml` file.
-
-- **Colored Phonon Dispersion Plotting:**  
-  A new script `plot_phonon_dispersion_color.py` has been added to the Postprocessing_scripts directory. This script allows for visualization of phonon dispersion with PAM projections. See the script's README for detailed usage instructions.
+- **Phonon Angular Momentum (PAM) along Band Paths (`--pam-bands`):**
+  Computes $J_x, J_y, J_z$ along high-symmetry band paths from `band.yaml`, automatically adapting to the frequency unit stored in `band.yaml` or requested via `--factor`.
+- **PAM-Resolved DOS (`--pamdos`):**
+  Computes positive ($J_\alpha > 0$) and negative ($J_\alpha < 0$) PAM-resolved DOS channels ($J_x^\pm, J_y^\pm, J_z^\pm$) using either the linear tetrahedron method (including the v4 Rust `phonors` backend) or smearing.
+- **PAMDOS Integration (`--int-pamdos`):**
+  Integrates the positive and negative PAMDOS channels over `[--fmin, --fmax]` and writes the net difference (`int_pamdos_results.dat`).
+- **Combined Band + PAMDOS Plot (`--with-pam-bands`):**
+  Plots PAM-colored phonon band structure alongside the PAM-resolved DOS with shared dynamic frequency units and custom colormaps (`--pam-cmap`).
+- **Element-Projected Dispersion Coloring (`Postprocessing_scripts/plot_phonon_dispersion_color.py`):**
+  Visualizes element-weighted phonon dispersion curves with automatic frequency unit detection and conversion (`--factor`, `--frequency-unit`, `--ylabel`, `--fmin`, `--fmax`). See `Postprocessing_scripts/README_phonon_coloring.md`.
 
 ## Installation
 
-You can compile Phonopy from the source code as explained in the [official installation instructions](https://phonopy.github.io/phonopy/install.html#installation-from-source-code).
-
-Here are the commands:
-```bash
-#These commands are for creating an environment
-python -m venv phonopy_test
-source phonopy_test/bin/activate
-git clone https://github.com/brayanb1701/phonopy-1.git
-cd phonopy-1
-git checkout pam_ldos_integration
-git tag -a v2.28.1 -m "version 2.28.1"
-python -m pip install --upgrade pip
-pip install numpy wheel setuptools
-sudo apt-get install build-essential python3-dev
-sudo apt-get update
-rm -rf build/ dist/ *.egg-info/
-pip install . -vvv || true
-pip install . -vvv
-```
-
-> **Disclaimer:**  
-> A less recommended (but possible) approach for testing these new features is to copy the `phonopy` folder (the folder inside the repository that bears the same name) directly into the installation directory of the Phonopy library in your environment. **Warning:** This method is risky since it bypasses a full reinstallation/compilation of Phonopy and may lead to unexpected behavior if there are mismatches between the modified code and other installed modules.
-
-## Usage
-
-Once installed, you can run the new features using the `phonopy-load` command. For example, the following command initializes a mesh sampling calculation and then computes and plots the PAM-resolved DOS:
+Phonopy v4 is pure Python with prebuilt Rust wheels (`phonors>=0.9.0`) and
+`symfc>=1.8` — no C compiler is required for normal installation:
 
 ```bash
-phonopy-load --mesh 31 31 31 -p --pamdos --fmin 0 -s
+pip install -e .
 ```
 
-To calculate PAM along band structure paths:
+Or to install runtime dependencies explicitly first:
+
 ```bash
-phonopy-load --pam-bands -p -s
+pip install "phonors>=0.9.0" "symfc>=1.8"
+pip install -e . --no-build-isolation
 ```
 
-### Explanation of the Command Options
+See also the upstream installation guide: https://phonopy.github.io/phonopy/install.html.
 
-- `--mesh 61 61 61`  
-  Specifies the q-mesh grid. In this example, a 61×61×61 mesh is used for sampling the phonon dispersion and DOS.
+## PAM Usage Examples
 
-- `-p`  
-  Tells Phonopy to plot the results. This flag enables the graphical output.
+In Phonopy v4, `phonopy` directly runs calculations from `phonopy_params.yaml` /
+`phonopy_disp.yaml` (and `phonopy-load` remains available as an alias):
 
-- `--pamdos`  
-  Activates the feature for calculating the **phonon angular momentum–resolved DOS (PAM-DOS)**. When this flag is set, Phonopy will run the PAM DOS routines.
-
-- `--pam-bands`  
-  Calculates PAM along band structure paths. Requires a pre-existing `band.yaml` file.
-
-- `--pam-temperature`  
-  Sets the temperature for PAM calculations (default: 0).
-
-- `--fmin` and `--fmax`  
-  Sets the frequency range for DOS integration.
-
-- `--int-pamdos`  
-  Integrates the PAM-resolved DOS and calculates the difference between positive and negative states.
-
-- `-s`  
-  Instructs Phonopy to save the plotted graph. This is recommended for better graph proportions.
-
-- `--pam-cmap`: Specify a custom colormap for PAM bands plotting (e.g., 'viridis', 'plasma', 'inferno')
-
-- `--with-pam-bands`: When used with PAMDOS calculation, plots the PAMDOS alongside the PAM projected phonon dispersion. Note that the frequency range is automatically scaled to match the PAMDOS range.
-
-## Example Workflow
-
-1. **Standard PAM DOS Calculation:**  
-   Run the command below to calculate the PAM-resolved DOS on a 61×61×61 mesh:
+1. **PAM-resolved DOS (THz, default):**
    ```bash
-   phonopy-load --mesh 31 31 31 -p --pamdos --fmin 0 -s
-   ```
-   In this case, Phonopy will:
-   - Initialize a 31×31×31 q-mesh.
-   - Run the phonon angular momentum calculations.
-   - Compute and integrate the PAM-resolved DOS.
-   - Plot and save the PAM DOS.
-
-2. **PAM DOS with Custom Colormap and Bands:**  
-   To calculate PAM DOS with a custom colormap and display the bands:
-   ```bash
-   phonopy-load --mesh 31 31 31 -p --pamdos --pam-cmap viridis --with-pam-bands -s
-   ```
-   This will:
-   - Calculate the PAM DOS as before
-   - Use the 'viridis' colormap for visualization
-   - Display the PAM projected phonon dispersion alongside the DOS
-   - Save the plot with proper proportions
-
-3. **Band Structure PAM Calculation:**  
-   To calculate PAM along band structure paths:
-   ```bash
-   phonopy-load --pam-bands -p -s
-   ```
-   This will:
-   - Read the existing band structure from `band.yaml`
-   - Calculate PAM along the band structure paths
-   - Plot and save the results
-
-4. **PAM DOS Integration:**  
-   To integrate the PAM-resolved DOS and calculate the difference between positive and negative states:
-   ```bash
-   phonopy-load --mesh 61 61 61 --pamdos --int-pamdos --fmin 0 --fmax 10
+   phonopy --mesh 31 31 31 -p --pamdos --fmin 0 -s
    ```
 
-## Notes
+2. **PAM-resolved DOS in $\text{cm}^{-1}$ (VASP factor):**
+   ```bash
+   phonopy --mesh 31 31 31 -p --pamdos --factor 521.47083 --fmin 0 -s
+   ```
 
-- The integration of the DOS is currently performed with 600 frequency points (fixed resolution).
-- Temperature-dependent calculations are supported through the `--pam-temperature` option.
-- The frequency range for DOS integration can be controlled using `--fmin` and `--fmax`.
-- For best visualization results, always use the `-s` flag to save the plots rather than displaying them interactively.
-- When using `--pam-bands`, ensure you have a valid `band.yaml` file in your working directory.
+3. **PAMDOS with PAM-colored bands and custom colormap:**
+   ```bash
+   phonopy --mesh 31 31 31 -p --pamdos --pam-cmap viridis --with-pam-bands -s
+   ```
+
+4. **PAM along band structure paths (from `band.yaml`):**
+   ```bash
+   phonopy --band auto --eigenvectors
+   phonopy --pam-bands -p -s
+   # Or convert frequencies automatically to cm^-1:
+   phonopy --pam-bands --factor 521.47083 -p -s
+   ```
+
+5. **PAMDOS integration over a frequency window:**
+   ```bash
+   phonopy --mesh 61 61 61 --pamdos --int-pamdos --fmin 0 --fmax 10
+   ```
+
+### PAM Command Options
+
+- `--pamdos`: Calculate PAM-resolved DOS (`pam_dos.dat`).
+- `--pam-bands`: Calculate PAM along band structure paths from `band.yaml` (`pam_data.txt`).
+- `--pam-temperature FLOAT`: Temperature in K for Bose–Einstein factor (default: `0`).
+- `--pam-threshold FLOAT`: Minimum $|J|$ threshold for plotting PAM points (default: `1e-5`).
+- `--pam-cmap STR`: Matplotlib colormap name for PAM band plots (default: `seismic`).
+- `--with-pam-bands`: Plot PAM-projected bands alongside PAMDOS.
+- `--int-pamdos`: Integrate positive and negative PAMDOS over `[--fmin, --fmax]`.
+- `--factor FLOAT`: Standard Phonopy frequency unit conversion factor; dynamically sets units and axis labels for all PAM/PAMDOS plots and outputs.
+
+## Upstream Phonopy Development & Tests
+
+Tests are written using `pytest`:
+
+```bash
+pytest
+```
+
+Upstream architecture principles and the migration plan toward v5/v6 are
+documented at https://phonopy.github.io/phonopy/development.html.

@@ -1,4 +1,4 @@
-"""Calculation of Phonon Angular Momentum (PAM)"""
+"""Calculation of Phonon Angular Momentum (PAM)."""
 
 # Copyright (C) 2011 Atsushi Togo
 # All rights reserved.
@@ -20,89 +20,205 @@
 # THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
 # "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
 # THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
-# IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
-# INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES.
+# IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+# PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-import warnings
+from __future__ import annotations
+
+import os
+from typing import Any
+
 import numpy as np
 
-# --- Existing Function ---
+from phonopy.physical_units import (
+    get_calculator_physical_units,
+    get_physical_units,
+)
 
-def phonon_angular_momentum(freq: np.ndarray, 
-                           polar_vec: np.ndarray, 
-                           temp: float = 0.0) -> np.ndarray:
+
+def resolve_frequency_unit(
+    unit_conversion_factor: float | None = None,
+    calculator: str | None = None,
+    default_factor: float | None = None,
+) -> tuple[str, str, float]:
+    """Infer frequency unit string, plot axis label, and conversion factor to THz.
+
+    Parameters
+    ----------
+    unit_conversion_factor : float, optional
+        Phonopy frequency unit conversion factor (e.g.
+        ``phonon.unit_conversion_factor``). When ``None``, assumes the default
+        THz unit.
+    calculator : str, optional
+        Calculator interface name (e.g. ``"vasp"``, ``"qe"``) used to look up
+        the default THz conversion factor if ``default_factor`` is ``None``.
+    default_factor : float, optional
+        Reference conversion factor to THz for the calculator.
+
+    Returns
+    -------
+    tuple[str, str, float]
+        ``(unit_str, axis_label, to_THz)`` where:
+        - ``unit_str`` is ``"THz"``, ``"cm⁻¹"``, ``"eV"``, ``"meV"``, or ``""``
+        - ``axis_label`` is ``"Frequency (THz)"``, ``r"Frequency (cm$^{-1}$)"``,
+          ``"Frequency (eV)"``, ``"Frequency (meV)"``, or ``"Frequency"``
+        - ``to_THz`` multiplies frequencies in the active unit to obtain THz.
+
     """
-    Calculate phonon angular momentum (PAM) in units of ℏ.
-    
+    physical_units = get_physical_units()
+    if default_factor is None:
+        default_factor = get_calculator_physical_units(calculator).factor
+
+    if unit_conversion_factor is None:
+        return "THz", "Frequency (THz)", 1.0
+
+    ratio = float(unit_conversion_factor) / float(default_factor)
+    to_THz = float(default_factor) / float(unit_conversion_factor)
+
+    if np.isclose(ratio, 1.0, rtol=1e-3):
+        return "THz", "Frequency (THz)", 1.0
+    if np.isclose(ratio, physical_units.THzToCm, rtol=1e-3):
+        return "cm⁻¹", r"Frequency (cm$^{-1}$)", 1.0 / physical_units.THzToCm
+    if np.isclose(ratio, physical_units.THzToEv, rtol=1e-3):
+        return "eV", "Frequency (eV)", 1.0 / physical_units.THzToEv
+    if np.isclose(ratio, physical_units.THzToEv * 1000.0, rtol=1e-3):
+        return "meV", "Frequency (meV)", 1.0 / (physical_units.THzToEv * 1000.0)
+    return "", "Frequency", to_THz
+
+
+def resolve_frequency_unit_from_scale(
+    scale_factor: float = 1.0,
+    base_unit_conversion_factor: float | None = None,
+    calculator: str | None = None,
+) -> tuple[str, str, float]:
+    """Infer frequency unit from a post-processing frequency multiplier.
+
+    Parameters
+    ----------
+    scale_factor : float, optional
+        Multiplier applied to frequencies already stored in a file (e.g.
+        ``1.0`` for unchanged THz, ``33.35641`` for THz -> cm⁻¹).
+    base_unit_conversion_factor : float, optional
+        The Phonopy ``unit_conversion_factor`` originally used when the file
+        was written. When ``None``, the file is assumed to be in THz.
+    calculator : str, optional
+        Calculator interface name used to obtain the default THz factor.
+
+    Returns
+    -------
+    tuple[str, str, float]
+        ``(unit_str, axis_label, to_THz)``.
+
+    """
+    default_factor = get_calculator_physical_units(calculator).factor
+    base_factor = (
+        float(base_unit_conversion_factor)
+        if base_unit_conversion_factor is not None
+        else default_factor
+    )
+    effective_factor = base_factor * float(scale_factor)
+    return resolve_frequency_unit(
+        unit_conversion_factor=effective_factor,
+        calculator=calculator,
+        default_factor=default_factor,
+    )
+
+
+def phonon_angular_momentum(
+    freq: np.ndarray,
+    polar_vec: np.ndarray,
+    temp: float = 0.0,
+    freq_to_THz: float = 1.0,
+) -> np.ndarray:
+    """Calculate phonon angular momentum (PAM) in units of ℏ.
+
     Parameters
     ----------
     freq : np.ndarray
-        Phonon frequencies in THz.
+        Phonon frequencies (in THz by default, or in another unit when
+        ``freq_to_THz`` is provided). Shape ``(nqpts, nbnds)``.
     polar_vec : np.ndarray
         Phonon eigenvectors. Can be:
-        - shape=(nqpts, nbnds, natoms, 3) for directly using components
-        - shape=(nqpts, nbnds, 3*natoms) which will be reshaped 
+        - shape ``(nqpts, nbnds, natoms, 3)`` for directly using components
+        - shape ``(nqpts, nbnds, 3*natoms)`` which will be reshaped
     temp : float, optional
         Temperature in Kelvin (default: 0.0).
-        
+    freq_to_THz : float, optional
+        Multiplicative factor converting ``freq`` into THz for the
+        Bose-Einstein distribution (default: 1.0).
+
     Returns
     -------
     np.ndarray
-        Phonon angular momentum in units of ℏ; shape=(3, nqpts, nbnds).
-    """
-    KB = 8.617330337217213e-05  # eV/K
-    THZ_TO_EV = 0.00413566733   # Conversion factor from THz to eV
+        Phonon angular momentum in units of ℏ; shape ``(3, nqpts, nbnds)``.
 
-    # Handle temperature effects
+    """
+    physical_units = get_physical_units()
+    kb = physical_units.KB  # eV/K
+    thz_to_ev = physical_units.THzToEv  # eV/THz
+
+    freq_arr = np.asarray(freq, dtype=np.float64)
+
+    # Handle temperature effects with numerically stable Bose-Einstein factor.
     if np.isclose(temp, 0.0):
-        nbose = 0.5
+        nbose: float | np.ndarray = 0.5
     else:
-        nbose = 0.5 + 1.0 / (np.exp(freq * THZ_TO_EV / (KB * temp)) - 1.0)
+        freq_ev = freq_arr * freq_to_THz * thz_to_ev
+        positive = freq_ev > 1e-12
+        x = np.clip(np.where(positive, freq_ev / (kb * temp), 1.0), 1e-12, 700.0)
+        nbose = np.where(positive, 0.5 + np.exp(-x) / (-np.expm1(-x)), 0.5)
 
     # Determine if we need to reshape the eigenvectors
     if len(polar_vec.shape) == 3:  # shape=(nqpts, nbnds, 3*natoms)
-        # Determine number of atoms
         num_atoms = polar_vec.shape[2] // 3
         if polar_vec.shape[2] != 3 * num_atoms:
-            raise ValueError(f"Eigenvectors third dimension size {polar_vec.shape[2]} is not divisible by 3.")
-        # Reshape to separate atomic and Cartesian components
+            raise ValueError(
+                f"Eigenvectors third dimension size {polar_vec.shape[2]} "
+                "is not divisible by 3."
+            )
         E = polar_vec.reshape(polar_vec.shape[0], polar_vec.shape[1], num_atoms, 3)
     else:  # Already shape=(nqpts, nbnds, natoms, 3)
         E = polar_vec
 
-    # Define the component pairs for angular momentum calculation (Jx, Jy, Jz)
-    ixyz = [[1, 2], [2, 0], [0, 1]]  # For Jx, Jy, Jz respectively
+    # Component pairs for angular momentum calculation (Jx, Jy, Jz)
+    ixyz = [[1, 2], [2, 0], [0, 1]]
 
-    # Initialize Jxyz array
-    Jxyz = np.zeros((3, freq.shape[0], freq.shape[1]), dtype=np.float64)
+    Jxyz = np.zeros((3, freq_arr.shape[0], freq_arr.shape[1]), dtype=np.float64)
 
     for ii in range(3):
-        e1 = E[:, :, :, ixyz[ii][0]]  # e_y or e_z for Jx, etc.
-        e2 = E[:, :, :, ixyz[ii][1]]  # e_z or e_x for Jx, etc.
-        # 2 * sum_over_atoms(Im(e1 * conj(e2)))
-        Jxyz[ii] = 2.0 * np.sum(e1.conj() * e2 - e1 * e2.conj(), axis=2).imag 
+        e1 = E[:, :, :, ixyz[ii][0]]
+        e2 = E[:, :, :, ixyz[ii][1]]
+        Jxyz[ii] = 2.0 * np.sum(e1.conj() * e2 - e1 * e2.conj(), axis=2).imag
 
     return Jxyz * nbose  # shape=(3, nqpts, nbnds)
 
-# --- Helper Function to Read YAML Data ---
 
-def read_band_yaml(filename: str):
-    """
-    Read phonon data from a YAML file.
+def read_band_yaml(
+    filename: str | os.PathLike,
+    return_metadata: bool = False,
+):
+    """Read phonon data from a YAML file.
 
     Parameters
     ----------
-    filename : str
-        Path to the YAML file (e.g. band.yaml).
+    filename : str or os.PathLike
+        Path to the YAML file (e.g. ``band.yaml``).
+    return_metadata : bool, optional
+        When True, append a metadata dictionary (``calculator``,
+        ``length_unit``, ``frequency_unit_conversion_factor``) as an 8th
+        element of the returned tuple. Default is False.
 
     Returns
     -------
     tuple
-        (Bcell, distances, frequencies, qpoints, segment_nqpoint, labels, eigenvectors)
-        where 'eigenvectors' is an array with shape (nqpts, nbnds, 2, 3*num_atoms)
-        and the last axis contains the real and imaginary parts.
+        ``(Bcell, distances, frequencies, qpoints, segment_nqpoint, labels,
+        eigenvectors)`` (plus ``metadata`` when ``return_metadata=True``).
+
     """
-    import os
     try:
         from yaml import CLoader as Loader
     except ImportError:
@@ -110,315 +226,433 @@ def read_band_yaml(filename: str):
     import yaml
 
     def open_file(file_path):
-        _, ext = os.path.splitext(file_path)
-        if ext in ('.xz', '.lzma'):
+        _, ext = os.path.splitext(str(file_path))
+        if ext in (".xz", ".lzma"):
             import lzma
+
             return lzma.open(file_path)
-        elif ext == '.gz':
+        elif ext == ".gz":
             import gzip
+
             return gzip.open(file_path)
         else:
-            return open(file_path, 'r')
+            return open(file_path)
 
     with open_file(filename) as f:
         data = yaml.load(f, Loader=Loader)
 
     freqs, dists, qpoints, labels, eigvec = [], [], [], [], []
-    Bcell = np.array(data['reciprocal_lattice'])
-    for v in data['phonon']:
-        labels.append(v.get('label', None))
-        freqs.append([f['frequency'] for f in v['band']])
-        if 'eigenvector' in v['band'][0]:
-            eigvec.append([np.array(f['eigenvector']) for f in v['band']])
-        qpoints.append(v['q-position'])
-        dists.append(v['distance'])
-    # If all labels are None, try to use top-level "labels".
+    Bcell = np.array(data["reciprocal_lattice"])
+    for v in data["phonon"]:
+        labels.append(v.get("label", None))
+        freqs.append([f["frequency"] for f in v["band"]])
+        if "eigenvector" in v["band"][0]:
+            eigvec.append([np.array(f["eigenvector"]) for f in v["band"]])
+        qpoints.append(v["q-position"])
+        dists.append(v["distance"])
+
     if all(x is None for x in labels):
-        if 'labels' in data:
-            ss = np.array(data['labels'])
+        if "labels" in data:
+            ss = np.array(data["labels"])
             labels = list(ss[0])
             for ii, f in enumerate(ss[:-1, 1] == ss[1:, 0]):
                 if not f:
-                    labels[-1] += r'|' + ss[ii+1, 0]
-                labels.append(ss[ii+1, 1])
+                    labels[-1] += r"|" + ss[ii + 1, 0]
+                labels.append(ss[ii + 1, 1])
         else:
             labels = []
-    segment_nqpoint = data.get('segment_nqpoint', [])
-    return (Bcell, np.array(dists), np.array(freqs),
-            np.array(qpoints), segment_nqpoint, labels, np.array(eigvec))
 
-# --- New Function: Calculate PAM (with Optional YAML Input) ---
+    segment_nqpoint = data.get("segment_nqpoint", [])
+    result = (
+        Bcell,
+        np.array(dists),
+        np.array(freqs),
+        np.array(qpoints),
+        segment_nqpoint,
+        labels,
+        np.array(eigvec),
+    )
+    if return_metadata:
+        metadata = {
+            "calculator": data.get("calculator"),
+            "length_unit": data.get("length_unit"),
+            "frequency_unit_conversion_factor": data.get(
+                "frequency_unit_conversion_factor"
+            ),
+        }
+        return (*result, metadata)
+    return result
 
-def calculate_pam(yaml_file: str = None,
-                  freq: np.ndarray = None,
-                  polar_vec: np.ndarray = None,
-                  temp: float = 0.0):
-    """
-    Calculate phonon angular momentum (PAM) either by reading data from a YAML file
-    or by using the provided frequency and eigenvector arrays.
+
+def calculate_pam(
+    yaml_file: str | os.PathLike | None = None,
+    freq: np.ndarray | None = None,
+    polar_vec: np.ndarray | None = None,
+    temp: float = 0.0,
+    unit_conversion_factor: float | None = None,
+    calculator: str | None = None,
+    frequency_scale_factor: float | None = None,
+):
+    """Calculate phonon angular momentum (PAM) from a YAML file or arrays.
 
     Parameters
     ----------
-    yaml_file : str, optional
-        Path to the YAML file containing phonon data (e.g., "band.yaml").
+    yaml_file : str or os.PathLike, optional
+        Path to the YAML file containing phonon data (e.g. ``"band.yaml"``).
     freq : np.ndarray, optional
-        Phonon frequencies in THz; shape=(nqpts, nbnds). Used if yaml_file is None.
+        Phonon frequencies; shape ``(nqpts, nbnds)``. Used if ``yaml_file`` is
+        ``None``.
     polar_vec : np.ndarray, optional
-        Eigenvector data; shape=(nqpts, nbnds, 3*num_atoms). Used if yaml_file is None.
-        (If the eigenvectors are stored as separate real and imaginary parts,
-         they must be combined prior to calling this function.)
+        Eigenvector data; shape ``(nqpts, nbnds, 3*num_atoms)`` or
+        ``(nqpts, nbnds, num_atoms, 3)``. Used if ``yaml_file`` is ``None``.
     temp : float, optional
         Temperature in Kelvin (default: 0.0).
+    unit_conversion_factor : float, optional
+        Target Phonopy frequency unit conversion factor. When ``yaml_file``
+        contains ``frequency_unit_conversion_factor`` (or defaults to THz),
+        frequencies are automatically converted to match
+        ``unit_conversion_factor``.
+    calculator : str, optional
+        Calculator interface name used to resolve the default THz factor.
+    frequency_scale_factor : float, optional
+        Explicit multiplicative frequency scale factor applied on top of the
+        YAML frequencies (e.g. ``33.35641`` for THz -> cm⁻¹).
 
     Returns
     -------
-    If yaml_file is provided:
-        tuple: (Jxyz, distances, frequencies, segment_nqpoint, labels)
-    Otherwise:
-        np.ndarray: Jxyz (angular momentum array with shape (3, nqpts, nbnds))
+    tuple or np.ndarray
+        If ``yaml_file`` is provided:
+        ``(Jxyz, distances, frequencies, segment_nqpoint, labels)``.
+        Otherwise: ``Jxyz`` with shape ``(3, nqpts, nbnds)``.
+
     """
     if yaml_file is not None:
-        # Read phonon data from YAML
-        Bcell, distances, frequencies, qpoints, segment_nqpoint, labels, eigvec = read_band_yaml(yaml_file)
+        (
+            Bcell,
+            distances,
+            frequencies,
+            qpoints,
+            segment_nqpoint,
+            labels,
+            eigvec,
+            metadata,
+        ) = read_band_yaml(yaml_file, return_metadata=True)
         if eigvec.size == 0:
             raise ValueError("PHONON EIGENVECTORS MUST NOT BE EMPTY!")
-        # Combine real and imaginary parts: assume eigvec shape is (nqpts, nbnds, 2, 3*num_atoms)
+
+        calc = calculator if calculator is not None else metadata.get("calculator")
+        default_factor = get_calculator_physical_units(calc).factor
+        yaml_factor = metadata.get("frequency_unit_conversion_factor")
+
+        effective_factor = yaml_factor if yaml_factor is not None else default_factor
+        if frequency_scale_factor is not None:
+            frequencies = frequencies * float(frequency_scale_factor)
+            effective_factor = effective_factor * float(frequency_scale_factor)
+        elif unit_conversion_factor is not None:
+            scale = float(unit_conversion_factor) / float(effective_factor)
+            if not np.isclose(scale, 1.0, rtol=1e-6):
+                frequencies = frequencies * scale
+            effective_factor = float(unit_conversion_factor)
+
+        _, _, freq_to_THz = resolve_frequency_unit(
+            unit_conversion_factor=effective_factor,
+            calculator=calc,
+            default_factor=default_factor,
+        )
+
+        # Combine real and imaginary parts: eigvec shape is (nqpts, nbnds, natoms, 3, 2)
         E_complex = eigvec[..., 0] + 1j * eigvec[..., 1]
-        Jxyz = phonon_angular_momentum(frequencies, E_complex, temp=temp)
+        Jxyz = phonon_angular_momentum(
+            frequencies, E_complex, temp=temp, freq_to_THz=freq_to_THz
+        )
         return Jxyz, distances, frequencies, segment_nqpoint, labels
     else:
         if freq is None or polar_vec is None:
-            raise ValueError("Either yaml_file or both freq and polar_vec must be provided.")
-        Jxyz = phonon_angular_momentum(freq, polar_vec, temp=temp)
+            raise ValueError(
+                "Either yaml_file or both freq and polar_vec must be provided."
+            )
+        _, _, freq_to_THz = resolve_frequency_unit(
+            unit_conversion_factor=unit_conversion_factor,
+            calculator=calculator,
+        )
+        Jxyz = phonon_angular_momentum(
+            freq, polar_vec, temp=temp, freq_to_THz=freq_to_THz
+        )
         return Jxyz
 
-# --- Existing Functions for Writing and Plotting (as provided earlier) ---
 
-def write_pam_data(output_file: str,
-                   distances: np.ndarray,
-                   frequencies: np.ndarray,
-                   Jxyz: np.ndarray,
-                   segment_nqpoint) -> None:
-    """
-    Write phonon angular momentum data to a file.
-    
-    The file will contain data organized by band with columns:
+def write_pam_data(
+    output_file: str | os.PathLike,
+    distances: np.ndarray,
+    frequencies: np.ndarray,
+    Jxyz: np.ndarray,
+    segment_nqpoint,
+    frequency_unit: str | None = None,
+) -> None:
+    """Write phonon angular momentum data to a text file.
+
+    The file contains data organized by band with columns:
     Distance, Frequency, Jx, Jy, Jz.
-    
+
     Parameters
     ----------
-    output_file : str
+    output_file : str or os.PathLike
         Path to the output file.
     distances : np.ndarray
         1D array of distances along the phonon path.
     frequencies : np.ndarray
-        2D array of phonon frequencies with shape (nqpts, nbnds).
+        2D array of phonon frequencies with shape ``(nqpts, nbnds)``.
     Jxyz : np.ndarray
-        3D array of angular momentum components with shape (3, nqpts, nbnds).
+        3D array of angular momentum components with shape ``(3, nqpts, nbnds)``.
     segment_nqpoint : list or array
         List of numbers of q-points in each segment.
+    frequency_unit : str, optional
+        Frequency unit label for the file header (e.g. ``"THz"`` or ``"cm⁻¹"``).
+
     """
-    with open(output_file, 'w') as f:
+    freq_col = f"Frequency ({frequency_unit})" if frequency_unit else "Frequency"
+    with open(output_file, "w") as f:
         f.write("# Data organized by band\n")
         f.write("# Each band is separated by a blank line\n")
-        f.write("# Columns: Distance\tFrequency\tJx\tJy\tJz\n\n")
-        nqpts, nbnds = frequencies.shape
+        f.write(f"# Columns: Distance\t{freq_col}\tJx\tJy\tJz\n\n")
+        _, nbnds = frequencies.shape
         for band in range(nbnds):
-            f.write(f"# Band {band+1}\n")
-            data = np.column_stack((distances,
-                                    frequencies[:, band],
-                                    Jxyz[0, :, band],
-                                    Jxyz[1, :, band],
-                                    Jxyz[2, :, band]))
-            np.savetxt(f, data, fmt='%.8f', delimiter='\t')
+            f.write(f"# Band {band + 1}\n")
+            data = np.column_stack(
+                (
+                    distances,
+                    frequencies[:, band],
+                    Jxyz[0, :, band],
+                    Jxyz[1, :, band],
+                    Jxyz[2, :, band],
+                )
+            )
+            np.savetxt(f, data, fmt="%.8f", delimiter="\t")
             f.write("\n")
+
 
 def plot_pam_bands_from_data(
     Jxyz: np.ndarray,
     distances: np.ndarray,
     frequencies: np.ndarray,
     segment_nqpoint: list,
-    labels: list = None,
-    direction: str = 'x',
-    plt_type: str = 'scatter',
-    normalization: str = 'per_direction',
-    ax = None,
-    figsize: tuple = None, 
-    cmap: str = 'seismic'
+    labels: list | None = None,
+    direction: str = "x",
+    plt_type: str = "scatter",
+    normalization: str = "per_direction",
+    ax: Any = None,
+    figsize: tuple | None = None,
+    cmap: str = "seismic",
+    ylabel: str | None = None,
+    unit_conversion_factor: float | None = None,
+    calculator: str | None = None,
 ):
-    """
-    Plot phonon angular momentum (PAM) projection on band structure using pre-calculated data.
-    
+    """Plot phonon angular momentum (PAM) projection on band structure.
+
     Parameters
     ----------
     Jxyz : np.ndarray
-        3D array of angular momentum components; shape=(3, nqpts, nbnds).
+        3D array of angular momentum components; shape ``(3, nqpts, nbnds)``.
     distances : np.ndarray
         1D array of distances along the phonon path.
     frequencies : np.ndarray
-        2D array of phonon frequencies; shape=(nqpts, nbnds).
+        2D array of phonon frequencies; shape ``(nqpts, nbnds)``.
     segment_nqpoint : list
         List of q-point counts per segment.
     labels : list, optional
         High-symmetry point labels for x-axis ticks.
     direction : str, optional
-        Direction to plot: 'x', 'y', or 'z' (default: 'x').
+        Direction to plot: ``'x'``, ``'y'``, or ``'z'`` (default: ``'x'``).
     plt_type : str, optional
-        Plot type: 'scatter' (default) or 'colormap'.
+        Plot type: ``'scatter'`` (default) or ``'colormap'``.
     normalization : str, optional
-        Color normalization method: 'per_direction' (default) or 'all'.
+        Color normalization method: ``'per_direction'`` (default) or ``'all'``.
     ax : matplotlib.axes.Axes, optional
         Axes to plot on. If None, a new figure and axes are created.
     figsize : tuple, optional
         Figure size when creating a new figure.
-        
+    cmap : str, optional
+        Matplotlib colormap name (default: ``'seismic'``).
+    ylabel : str, optional
+        Custom y-axis label. When None, inferred from
+        ``unit_conversion_factor`` (e.g. ``"Frequency (THz)"``,
+        ``r"Frequency (cm$^{-1}$)"``, or ``"Frequency"``).
+    unit_conversion_factor : float, optional
+        Phonopy frequency unit conversion factor used to build the default
+        y-axis label.
+    calculator : str, optional
+        Calculator interface name used when resolving ``unit_conversion_factor``.
+
     Returns
     -------
     tuple
-        (fig, ax, color_mapper) - The figure, axes, and color mapper (for colorbar creation)
+        ``(fig, ax, color_mapper)``
+
     """
-    import matplotlib.pyplot as plt
     import matplotlib as mpl
+    import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
-    
-    # Dictionary to map direction strings to indices
-    dir_to_idx = {'x': 0, 'y': 1, 'z': 2}
+
+    dir_to_idx = {"x": 0, "y": 1, "z": 2}
     if direction not in dir_to_idx:
         raise ValueError(f"Direction must be one of 'x', 'y', 'z', got {direction}")
-    
+
     comp = dir_to_idx[direction]
-    
-    # Create figure if needed
+
     if ax is None:
         if figsize is None:
             figsize = (8, 6)
         fig, ax = plt.subplots(figsize=figsize)
     else:
         fig = ax.figure
-    
-    # Set up normalization
-    '''if normalization == 'per_direction':
-        norm = mpl.colors.Normalize(vmin=Jxyz[comp, :, :].min(), vmax=Jxyz[comp, :, :].max())
-    else:
-        norm = mpl.colors.Normalize(vmin=Jxyz.min(), vmax=Jxyz.max())'''
+
     norm = mpl.colors.Normalize(vmin=-1, vmax=1)
-    # Create scalar mappable for colorbar
     s_m = mpl.cm.ScalarMappable(cmap=cmap, norm=norm)
     s_m.set_array([])
-    
-    # Plot each band
+
     for band in range(frequencies.shape[1]):
-        # Plot in segments
         start = 0
         for nseg in segment_nqpoint:
-            x = distances[start:start+nseg]
-            y = frequencies[start:start+nseg, band]
-            z = Jxyz[comp, start:start+nseg, band]
-            
-            # Plot gray line first
-            line_width = 2.0 if plt_type == 'colormap' else 0.5
-            ax.plot(x, y, lw=line_width, color='gray')
-            
-            # For colormap, add colored line on top
-            if plt_type == 'colormap':
+            x = distances[start : start + nseg]
+            y = frequencies[start : start + nseg, band]
+            z = Jxyz[comp, start : start + nseg, band]
+
+            line_width = 2.0 if plt_type == "colormap" else 0.5
+            ax.plot(x, y, lw=line_width, color="gray")
+
+            if plt_type == "colormap":
                 points = np.array([x, y]).T.reshape(-1, 1, 2)
                 segments = np.concatenate([points[:-1], points[1:]], axis=1)
-                lc = LineCollection(segments,
-                                   colors=[s_m.to_rgba(ww)
-                                          for ww in (z[1:] + z[:-1])/2.])
+                lc = LineCollection(
+                    segments,
+                    colors=[s_m.to_rgba(ww) for ww in (z[1:] + z[:-1]) / 2.0],
+                )
                 lc.set_linewidth(2.0)
                 lc.set_alpha(0.8)
                 ax.add_collection(lc)
-            
+
             start += nseg
-    
-    # Add scatter points if using scatter plot type
-    if plt_type == 'scatter':
+
+    if plt_type == "scatter":
         for band in range(frequencies.shape[1]):
-            ax.scatter(distances, frequencies[:, band],
-                       s=np.abs(Jxyz[comp, :, band]) * 20,
-                       c=Jxyz[comp, :, band],
-                       cmap=cmap,
-                       norm=norm)
-    
-    # Add vertical lines at segment boundaries
+            ax.scatter(
+                distances,
+                frequencies[:, band],
+                s=np.abs(Jxyz[comp, :, band]) * 20,
+                c=Jxyz[comp, :, band],
+                cmap=cmap,
+                norm=norm,
+            )
+
     for bnd in np.cumsum(segment_nqpoint)[:-1]:
-        ax.axvline(x=distances[int(bnd)], ls='--', color='gray', alpha=0.8, lw=0.5)
-    
-    # Add grid and set axis properties
-    ax.axhline(y=0, ls='-', lw=0.5, color='k', alpha=0.6)
-    ax.grid(True, ls='--', lw=0.5, color='gray', alpha=0.5)
+        ax.axvline(x=distances[int(bnd)], ls="--", color="gray", alpha=0.8, lw=0.5)
+
+    ax.axhline(y=0, ls="-", lw=0.5, color="k", alpha=0.6)
+    ax.grid(True, ls="--", lw=0.5, color="gray", alpha=0.5)
     ax.set_xlim(distances.min(), distances.max())
-    
-    # Set x-ticks at high-symmetry points
+
     tick_indices = np.r_[[0], np.cumsum(segment_nqpoint) - 1]
     ax.set_xticks(distances[tick_indices])
     if labels:
         ax.set_xticklabels(labels)
-    
-    ax.set_ylabel('Frequency (cm⁻1)')
-    ax.set_title(f'J{direction} Band Structure')
-    
+
+    if ylabel is None:
+        _, ylabel, _ = resolve_frequency_unit(
+            unit_conversion_factor=unit_conversion_factor,
+            calculator=calculator,
+        )
+    ax.set_ylabel(ylabel)
+    ax.set_title(f"J{direction} Band Structure")
+
     return fig, ax, s_m
 
-def plot_pam_data(distances: np.ndarray,
-                 frequencies: np.ndarray,
-                 Jxyz: np.ndarray,
-                 segment_nqpoint,
-                 labels=None,
-                 direction: str = 'a',
-                 plt_type: str = 'scatter',
-                 normalization: str = 'per_direction',
-                 layout: str = 'v',
-                 figsize=None,
-                 ax = None,
-                 band_index: int = None,
-                 cmap: str = 'seismic'):
-    """
-    Plot phonon angular momentum (PAM) along the phonon dispersion.
+
+def plot_pam_data(
+    distances: np.ndarray,
+    frequencies: np.ndarray,
+    Jxyz: np.ndarray,
+    segment_nqpoint,
+    labels=None,
+    direction: str = "a",
+    plt_type: str = "scatter",
+    normalization: str = "per_direction",
+    layout: str = "v",
+    figsize=None,
+    ax=None,
+    band_index: int | None = None,
+    cmap: str = "seismic",
+    ylabel: str | None = None,
+    unit_conversion_factor: float | None = None,
+    calculator: str | None = None,
+):
+    """Plot phonon angular momentum (PAM) along the phonon dispersion.
 
     Parameters
     ----------
     distances : np.ndarray
         1D array of distances along the phonon path.
     frequencies : np.ndarray
-        2D array of phonon frequencies; shape=(nqpts, nbnds).
+        2D array of phonon frequencies; shape ``(nqpts, nbnds)``.
     Jxyz : np.ndarray
-        3D array of angular momentum components; shape=(3, nqpts, nbnds).
+        3D array of angular momentum components; shape ``(3, nqpts, nbnds)``.
     segment_nqpoint : list or array
         List of q-point counts per segment.
     labels : list, optional
         High-symmetry point labels for x-axis ticks.
     direction : str, optional
-        'a' to plot all three components, or 'x', 'y', 'z' for a single component (default: 'a').
+        ``'a'`` to plot all three components, or ``'x'``, ``'y'``, ``'z'`` for
+        a single component (default: ``'a'``).
     plt_type : str, optional
-        Plot type: 'scatter' (default) or 'colormap'.
+        Plot type: ``'scatter'`` (default) or ``'colormap'``.
     normalization : str, optional
-        Color normalization method: 'per_direction' (default) or 'all'.
+        Color normalization method: ``'per_direction'`` (default) or ``'all'``.
     layout : str, optional
-        Layout of subplots: 'v' (vertical, default) or 'h' (horizontal).
+        Layout of subplots: ``'v'`` (vertical, default) or ``'h'`` (horizontal).
     figsize : tuple, optional
-        Figure size; if None, defaults will be chosen based on layout.
-    figname : str, optional
-        Filename to save the figure.
+        Figure size; if None, defaults are chosen based on layout.
+    ax : matplotlib.axes.Axes, optional
+        Unused placeholder kept for API compatibility.
     band_index : int, optional
-        If provided, only the specified band (index) is plotted.
+        If provided, only the specified band index is plotted.
+    cmap : str, optional
+        Matplotlib colormap name (default: ``'seismic'``).
+    ylabel : str, optional
+        Custom y-axis label. When None, inferred from
+        ``unit_conversion_factor``.
+    unit_conversion_factor : float, optional
+        Phonopy frequency unit conversion factor used to infer the default
+        y-axis label.
+    calculator : str, optional
+        Calculator interface name used when resolving ``unit_conversion_factor``.
 
     Returns
     -------
     matplotlib.figure.Figure
         The figure object containing the plot.
+
     """
-    import matplotlib.pyplot as plt
     import matplotlib as mpl
-    from mpl_toolkits.axes_grid1 import make_axes_locatable
+    import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
+    from mpl_toolkits.axes_grid1 import make_axes_locatable
 
-    nsub = 3 if direction == 'a' else 1
+    if ylabel is None:
+        _, ylabel, _ = resolve_frequency_unit(
+            unit_conversion_factor=unit_conversion_factor,
+            calculator=calculator,
+        )
+
+    nsub = 3 if direction == "a" else 1
     if figsize is None:
-        figsize = (6.4, 9.0) if layout == 'v' and nsub == 3 else (6.4, 4.8) if nsub == 1 else (12.0, 4.8)
+        figsize = (
+            (6.4, 9.0)
+            if layout == "v" and nsub == 3
+            else (6.4, 4.8)
+            if nsub == 1
+            else (12.0, 4.8)
+        )
 
-    if layout == 'v':
+    if layout == "v":
         fig, axes = plt.subplots(nsub, 1, figsize=figsize, dpi=300)
     else:
         fig, axes = plt.subplots(1, nsub, figsize=figsize, dpi=300)
@@ -426,95 +660,98 @@ def plot_pam_data(distances: np.ndarray,
         axes = [axes]
     else:
         axes = list(axes)
-    '''
-    if normalization == 'per_direction':
-        norm_all = {comp: mpl.colors.Normalize(vmin=Jxyz[comp, :, :].min(), vmax=Jxyz[comp, :, :].max())
-                    for comp in range(3)}
-    else:
-        overall_norm = mpl.colors.Normalize(vmin=Jxyz.min(), vmax=Jxyz.max())'''
+
     norm = mpl.colors.Normalize(vmin=-1, vmax=1)
-    bands_to_plot = [band_index] if band_index is not None else range(frequencies.shape[1])
-    for i, ax in enumerate(axes):
-        comp = i if direction == 'a' else 'xyz'.index(direction)
-        
-        # Set up scalarmappable for colorbar
-        #norm_val = norm_all[comp] if normalization == 'per_direction' else overall_norm
-        norm_val = norm
-        s_m = mpl.cm.ScalarMappable(cmap=cmap, norm=norm_val)
+    bands_to_plot = (
+        [band_index] if band_index is not None else range(frequencies.shape[1])
+    )
+    for i, ax_cur in enumerate(axes):
+        comp = i if direction == "a" else "xyz".index(direction)
+        s_m = mpl.cm.ScalarMappable(cmap=cmap, norm=norm)
         s_m.set_array([Jxyz[comp]])
-        
-        # Always plot gray lines for each band segment
+
         for band in bands_to_plot:
             start = 0
             for nseg in segment_nqpoint:
-                x = distances[start:start+nseg]
-                y = frequencies[start:start+nseg, band]
-                z = Jxyz[comp, start:start+nseg, band]
-                
-                # Plot gray line first (thickness depends on plot type)
-                line_width = 2.0 if plt_type == 'colormap' else 0.5
-                ax.plot(x, y, lw=line_width, color='gray')
-                
-                # For colormap, add colored line on top
-                if plt_type == 'colormap':
+                x = distances[start : start + nseg]
+                y = frequencies[start : start + nseg, band]
+                z = Jxyz[comp, start : start + nseg, band]
+
+                line_width = 2.0 if plt_type == "colormap" else 0.5
+                ax_cur.plot(x, y, lw=line_width, color="gray")
+
+                if plt_type == "colormap":
                     points = np.array([x, y]).T.reshape(-1, 1, 2)
                     segments = np.concatenate([points[:-1], points[1:]], axis=1)
-                    lc = LineCollection(segments,
-                                       colors=[s_m.to_rgba(ww)
-                                              for ww in (z[1:] + z[:-1])/2.])
+                    lc = LineCollection(
+                        segments,
+                        colors=[s_m.to_rgba(ww) for ww in (z[1:] + z[:-1]) / 2.0],
+                    )
                     lc.set_linewidth(2.0)
                     lc.set_alpha(0.8)
-                    ax.add_collection(lc)
-                
+                    ax_cur.add_collection(lc)
+
                 start += nseg
-                
-        # Add scatter points if using scatter plot type
-        if plt_type == 'scatter':
+
+        if plt_type == "scatter":
             for band in bands_to_plot:
-                sc = ax.scatter(distances, frequencies[:, band],
-                                s=np.abs(Jxyz[comp, :, band]) * 20,
-                                c=Jxyz[comp, :, band],
-                                cmap=cmap,
-                                norm=norm_val)
-        
-        # Add vertical lines at segment boundaries
+                ax_cur.scatter(
+                    distances,
+                    frequencies[:, band],
+                    s=np.abs(Jxyz[comp, :, band]) * 20,
+                    c=Jxyz[comp, :, band],
+                    cmap=cmap,
+                    norm=norm,
+                )
+
         for bnd in np.cumsum(segment_nqpoint)[:-1]:
-            ax.axvline(x=distances[int(bnd)], ls='--', color='gray', alpha=0.8, lw=0.5)
-        
-        ax.axhline(y=0, ls='-', lw=0.5, color='k', alpha=0.6)
-        ax.grid(True, ls='--', lw=0.5, color='gray', alpha=0.5)
-        ax.set_xlim(distances.min(), distances.max())
-        
+            ax_cur.axvline(
+                x=distances[int(bnd)], ls="--", color="gray", alpha=0.8, lw=0.5
+            )
+
+        ax_cur.axhline(y=0, ls="-", lw=0.5, color="k", alpha=0.6)
+        ax_cur.grid(True, ls="--", lw=0.5, color="gray", alpha=0.5)
+        ax_cur.set_xlim(distances.min(), distances.max())
+
         segment_nqpoint_np = np.array(segment_nqpoint)
-        # Create indices array: first point (0) and last point of each segment
         tick_indices = np.r_[[0], np.cumsum(segment_nqpoint_np) - 1]
-        # Set the ticks at these distance positions
-        ax.set_xticks(distances[tick_indices])
+        ax_cur.set_xticks(distances[tick_indices])
         if labels:
-            ax.set_xticklabels(labels)
-        
-        ax.set_ylabel('Frequency (cm⁻1)')
-        
-        # Add colorbar
-        divider = make_axes_locatable(ax)
-        cax = divider.append_axes('right' if layout == 'v' else 'top',
-                                  size='2%' if layout == 'v' else '4%',
-                                  pad=0.04 if layout == 'v' else 0.03)
-        
-        cbar = plt.colorbar(s_m, cax=cax, extend='both', shrink=0.5,
-                            orientation='vertical' if layout == 'v' else 'horizontal')
-        cbar.ax.tick_params(which='both', labelsize='small')
-        
-        if layout == 'h':
-            cbar.ax.xaxis.set_ticks_position('top')
-            cbar.ax.xaxis.set_label_position('top')
-            cbar.ax.set_xlabel(r'$J_{}\,/\,\hbar$'.format('xyz'[comp]))
+            ax_cur.set_xticklabels(labels)
+
+        ax_cur.set_ylabel(ylabel)
+
+        divider = make_axes_locatable(ax_cur)
+        cax = divider.append_axes(
+            "right" if layout == "v" else "top",
+            size="2%" if layout == "v" else "4%",
+            pad=0.04 if layout == "v" else 0.03,
+        )
+
+        cbar = plt.colorbar(
+            s_m,
+            cax=cax,
+            extend="both",
+            shrink=0.5,
+            orientation="vertical" if layout == "v" else "horizontal",
+        )
+        cbar.ax.tick_params(which="both", labelsize="small")
+
+        if layout == "h":
+            cbar.ax.xaxis.set_ticks_position("top")
+            cbar.ax.xaxis.set_label_position("top")
+            cbar.ax.set_xlabel(r"$J_{}\,/\,\hbar$".format("xyz"[comp]))
         else:
-            cbar.ax.text(1.60, 1.02, r'$J_{}\,/\,\hbar$'.format('xyz'[comp]),
-                         ha="left", va="bottom", fontweight='bold',
-                         transform=cbar.ax.transAxes,
-                         bbox=dict(boxstyle='round', facecolor='white', alpha=0.5, lw=0.5))
-    
+            cbar.ax.text(
+                1.60,
+                1.02,
+                r"$J_{}\,/\,\hbar$".format("xyz"[comp]),
+                ha="left",
+                va="bottom",
+                fontweight="bold",
+                transform=cbar.ax.transAxes,
+                bbox=dict(boxstyle="round", facecolor="white", alpha=0.5, lw=0.5),
+            )
+
     plt.tight_layout(pad=1.0)
     return fig
-        

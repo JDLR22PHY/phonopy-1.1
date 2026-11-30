@@ -10,7 +10,7 @@ at {ref}`setting_tags`. This file is passed to phonopy as the argument of
 `--conf` option, e.g.,
 
 ```bash
-% phonopy-load --config phonopy.conf [OPTIONS]
+% phonopy --config phonopy.conf [OPTIONS]
 ```
 
 where the configuration filename is arbitrary.
@@ -25,25 +25,25 @@ to specify those crystal structure related tags when running phonopy.
 current directory. Therefore, phonopy can be used as
 
 ```
-% phonopy-load [OPTIONS]
+% phonopy [OPTIONS]
 ```
 
-and `FORCE_SETS` and `BORN` are also searched automatically in the current
-directory. `FORCE_CONSTANTS` can be read `--readfc` option.
+and `FORCE_SETS`, `BORN`, and `FORCE_CONSTANTS` (if present) are searched
+automatically in the current directory.
 
 Other information such as forces (in `FORCE_SETS`), parameters for
 non-analytical term correction (in `BORN`) can be also stored in
 `phonopy_*.yaml` like file. If `phonopy_params.yaml` contains necessary
 information to run expected phonon calculation, it is unnecessary to have
 `FORCE_SETS` and `BORN` in the current directory when `phonopy_params.yaml` is
-passed as the first argument of `phonopy-load`
+passed as the first argument of `phonopy`
 
 ```
-% phonopy-load phonopy_params.yaml [OPTIONS]
+% phonopy phonopy_params.yaml [OPTIONS]
 ```
 
 can perform the phonon calculation. See more details in
-{ref}`phonopy_load_command`.
+{ref}`phonopy_command`.
 
 ## Structure file
 
@@ -194,6 +194,70 @@ option). All the data are used for calculating force constants in the fitting
  0.00496785    -0.00596540    -0.00630352    -0.01882121    -0.00100787     0.01681980
 ...
 ```
+
+<!-- VCA / mixed-species documentation is hidden until the feature is
+officially published. The content is preserved here for future reuse.
+
+(file_forces_site_mixture)=
+
+### FORCE_SETS for mixed-species (site-mixture) cells
+
+```{warning}
+**Experimental.** The `FORCE_SETS` format described in this section,
+together with the underlying mixed-species / Virtual Crystal Approximation
+support, is experimental. The layout and the companion CLI / API may change
+in upcoming releases. Currently only the VASP calculator interface writes
+supercells for VCA.
+```
+
+With the merge scheme of {ref}`mixed-species sites <mixed_species_sites>`,
+the co-located atoms of a site are treated as one site in phonopy, but the
+calculator (e.g. VASP) calculates the supercell with the atoms of the input
+structure. The forces from the calculator are therefore those on the atoms,
+and there are more atoms than sites. Phonopy keeps these forces as they are
+and sums them to the forces on the sites just before the force constants are
+calculated.
+
+A `FORCE_SETS` file of the merge scheme has to be read together with the
+`phonopy_disp.yaml` that has the weighted atoms and
+`site_mixture_scheme: merge`. Without that file, the site of each atom is not
+known.
+
+Let `n_sites` be the number of sites of the supercell and `n_atoms` be the
+number of atoms of the supercell with the atoms of the input structure. For
+a GeSn 50/50 2x2x2 supercell, `n_sites = 16` and `n_atoms = 32`.
+
+#### Type 1
+
+- The first line is `n_atoms`.
+- The atom number above each displacement vector is the index of the
+  displaced site (1-based, in `1..n_sites`).
+- The force block under each displacement has `n_atoms` rows, in the order
+  of the atoms of the supercell written for the calculator (`SPOSCAR`).
+
+The number on the first line is larger than the largest site index. The
+site index is used because a displacement moves all the atoms of a site by
+the same amount.
+
+#### Type 2
+
+The type-2 format has one displacement and one force of an atom on each
+line, and has no number of atoms. With the merge scheme, the displacements
+are generated for the sites, and each displacement of a site is written for
+every atom of the site, as in the supercells written for the calculator
+(`POSCAR-001`, ...).
+
+- Each supercell has `n_atoms` lines, in the order of the atoms of
+  `SPOSCAR`.
+- The atoms of one site have the same displacement.
+- The forces are those from the calculator, one per atom.
+
+When this file is read with the `phonopy_disp.yaml` of the merge scheme, its
+lines are grouped by `n_atoms` into the supercells. The displacements of the
+atoms of each site have to be the same, and they are used as the
+displacement of the site.
+
+-->
 
 (file_force_constants)=
 

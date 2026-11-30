@@ -1,56 +1,69 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Dynamical matrix classes."""
 
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+from __future__ import annotations
 
+import dataclasses
 import itertools
-import sys
 import warnings
-from typing import Optional, Type, Union
+from collections.abc import Sequence
+from typing import Literal, TypedDict
 
 import numpy as np
+from numpy.typing import NDArray
 
+from phonopy._lang import have_phonors, log_dispatch, resolve_lang
 from phonopy.harmonic.dynmat_to_fc import DynmatToForceConstants
 from phonopy.structure.atoms import PhonopyAtoms
 from phonopy.structure.brillouin_zone import BrillouinZone
 from phonopy.structure.cells import Primitive, sparse_to_dense_svecs
 
 
+class _NacParamsBase(TypedDict):
+    """Required keys of NacParams."""
+
+    born: NDArray[np.double]
+    dielectric: NDArray[np.double]
+
+
+class NacParams(_NacParamsBase, total=False):
+    """Parameters of non-analytical term correction.
+
+    Keys
+    ----
+    born : ndarray
+        Born effective charge tensors in Cartesian coordinates, in the
+        order of atoms of the primitive cell.
+        shape=(primitive cell atoms, 3, 3), dtype='double'
+    dielectric : ndarray
+        High-frequency dielectric constant tensor in Cartesian
+        coordinates. shape=(3, 3), dtype='double'
+    factor : float, optional
+        Unit conversion factor of the non-analytical term. When
+        omitted, the value for the calculator interface is used.
+    method : str, optional
+        NAC method, either 'gonze' (Gonze-Lee, default) or 'wang'.
+    G_cutoff : float, optional
+        Cutoff distance of reciprocal-space sampling used by the
+        Gonze-Lee method. When omitted, determined from the number of
+        G-points and the primitive cell volume.
+    Lambda : float, optional
+        Smearing parameter of the Ewald-like sum of the Gonze-Lee
+        method. When omitted, determined from G_cutoff and the
+        dielectric constant.
+
+    """
+
+    factor: float
+    method: Literal["gonze", "wang"]
+    G_cutoff: float
+    Lambda: float
+
+
 class DynamicalMatrix:
     """Dynamical matrix base class.
 
-    When prmitive and supercell lattices are L_p and L_s, respectively,
+    When primitive and supercell lattices are L_p and L_s, respectively,
     frame F is defined by
     L_p = dot(F, L_s), then L_s = dot(F^-1, L_p).
     where lattice matrix is defined by axies a,b,c in Cartesian:
@@ -78,7 +91,7 @@ class DynamicalMatrix:
         shape=(primitive atoms, supercell atoms, 3, 3) for compact array
     dynatmical_matrix: ndarray
         Dynamical matrix at specified q.
-        dtype=complex of "c%d" % (np.dtype('double').itemsize * 2)
+        dtype="cdouble"
         shape=(primitive atoms * 3, primitive atoms * 3)
 
     """
@@ -90,10 +103,12 @@ class DynamicalMatrix:
         self,
         supercell: PhonopyAtoms,
         primitive: Primitive,
-        force_constants,
-        decimals=None,
-        use_openmp=False,
-    ):
+        force_constants: Sequence[Sequence[float]] | NDArray[np.double],
+        decimals: int | None = None,
+        hermitianize: bool = True,
+        use_openmp: bool = False,
+        lang: Literal["C", "Rust"] = "Rust",
+    ) -> None:
         """Init method.
 
         Parameters
@@ -102,33 +117,38 @@ class DynamicalMatrix:
             Supercell.
         primitive : Primitive
             Primitive cell.
-        force_constants : array_like
+        force_constants : np.ndarray
             Supercell force constants. Full and compact shapes of arrays are
-            supported.
-            shape=(supercell atoms, supercell atoms, 3, 3) for full FC.
-            shape=(primitive atoms, supercell atoms, 3, 3) for compact FC.
+            supported. shape=(supercell atoms, supercell atoms, 3, 3) for full
+            FC. shape=(primitive atoms, supercell atoms, 3, 3) for compact FC.
             dtype='double'
         decimals : int, optional, default=None
             Number of decimals. Use like dm.round(decimals).
+        hermitianize : bool, optional, default=True
+            Hermitianize dynamical matrix if True, i.e., applying DM = (DM +
+            DM^H) / 2.
         use_openmp : bool, optional, default=False
             Use OpenMP in calculate dynamical matrix.
+        lang : Literal["C", "Rust"], optional, default="Rust"
+            Backend implementation for compute-heavy kernels. "Rust" selects
+            the phonors backend and "C" the C extension.
 
         """
         self._scell = supercell
         self._pcell = primitive
         self._decimals = decimals
+        self._hermitianize = hermitianize
         self._use_openmp = use_openmp
-        self._dynamical_matrix = None
-        self._force_constants = None
-        self._set_force_constants(force_constants)
+        self._lang: Literal["C", "Rust"] = resolve_lang(lang)
+        self._dynamical_matrix: NDArray[np.cdouble] | None = None
+        self._force_constants = np.asarray(force_constants, dtype="double", order="C")
 
-        self._dtype_complex = "c%d" % (np.dtype("double").itemsize * 2)
-
-        self._p2s_map = np.array(self._pcell.p2s_map, dtype="int_")
-        self._s2p_map = np.array(self._pcell.s2p_map, dtype="int_")
+        self._p2s_map = np.array(self._pcell.p2s_map, dtype="int64")
+        self._s2p_map = np.array(self._pcell.s2p_map, dtype="int64")
         p2p_map = self._pcell.p2p_map
         self._s2pp_map = np.array(
-            [p2p_map[self._s2p_map[i]] for i in range(len(self._s2p_map))], dtype="int_"
+            [p2p_map[self._s2p_map[i]] for i in range(len(self._s2p_map))],
+            dtype="int64",
         )
         svecs, multi = self._pcell.get_smallest_vectors()
         if self._pcell.store_dense_svecs:
@@ -139,115 +159,96 @@ class DynamicalMatrix:
 
     def is_nac(self) -> bool:
         """Return bool if NAC is considered or not."""
-        return self._nac
-
-    def get_dimension(self):
-        """Return number of bands."""
+        # REMOVE-AT-V5
         warnings.warn(
-            "DynamicalMatrix.get_dimension() is deprecated.",
+            "is_nac() is deprecated. Use isinstance(dm, DynamicalMatrixNAC) instead.",
             DeprecationWarning,
             stacklevel=2,
         )
-        return len(self._pcell) * 3
+        return self._nac
 
     @property
-    def decimals(self):
+    def decimals(self) -> int | None:
         """Return number of decimals of dynamical matrix values."""
         return self._decimals
 
-    def get_decimals(self):
-        """Return number of decimals of dynamical matrix values."""
-        warnings.warn(
-            "DynamicalMatrix.get_decimals() is deprecated."
-            "Use DynamicalMatrix.decimals attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.decimals
-
     @property
-    def supercell(self):
+    def supercell(self) -> PhonopyAtoms:
         """Return supercell."""
         return self._scell
-
-    def get_supercell(self):
-        """Return supercell."""
-        warnings.warn(
-            "DynamicalMatrix.get_supercell() is deprecated."
-            "Use DynamicalMatrix.supercell attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.supercell
 
     @property
     def primitive(self) -> Primitive:
         """Return primitive cell."""
         return self._pcell
 
-    def get_primitive(self):
-        """Return primitive cell."""
-        warnings.warn(
-            "DynamicalMatrix.get_primitive() is deprecated."
-            "Use DynamicalMatrix.primitive attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.primitive
+    @property
+    def normalization_masses(self) -> NDArray[np.double]:
+        """Atomic masses used to mass-normalize the dynamical matrix.
+
+        For ordinary and merge-style mixture cells this equals
+        ``primitive.masses``. For non-merge site-mixture cells (built by
+        ``apply_site_mixture``) each mass M_i is scaled by its per-atom
+        concentration weight x_i in (0, 1], giving the effective mass
+        x_i * M_i. The dynamical matrix block between atoms i and j is then
+        normalized by 1 / sqrt(x_i M_i * x_j M_j) instead of
+        1 / sqrt(M_i M_j). The reported masses (``primitive.masses``) and
+        the force constants stay unchanged; only the dynamical matrix and
+        its derivative see the scaled mass.
+        shape=(natom,), dtype='double'.
+
+        Note that this concentration-weighted mass scaling is only one
+        possible modeling choice for site mixtures; other conventions
+        (e.g. unscaled masses, or a different effective-mass definition)
+        are equally defensible. Because the scaling changes the
+        eigenvectors, it couples to every eigenvector-derived quantity,
+        e.g. the projected (atom-projected) DOS and group velocities, not
+        just the eigenfrequencies. Changing the convention here therefore
+        changes those downstream results as well.
+
+        """
+        weights = self._pcell.mixture_weights
+        if weights is None:
+            return self._pcell.masses
+        return self._pcell.masses * weights
 
     @property
-    def force_constants(self):
+    def force_constants(self) -> NDArray[np.double]:
         """Return supercell force constants."""
         return self._force_constants
 
-    def get_force_constants(self):
-        """Return supercell force constants."""
-        warnings.warn(
-            "DynamicalMatrix.get_force_constants() is deprecated."
-            "Use DynamicalMatrix.force_constants attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.force_constants
-
     @property
-    def dynamical_matrix(self) -> Optional[np.ndarray]:
+    def dynamical_matrix(self) -> NDArray[np.cdouble] | None:
         """Return dynamcial matrix calculated at q.
 
         Returns
         -------
         ndarray
             shape=(natom * 3, natom *3)
-            dtype=complex of "c%d" % (np.dtype('double').itemsize * 2)
+            dtype="cdouble"
 
         """
-        dm = self._dynamical_matrix
-
         if self._dynamical_matrix is None:
             return None
-
         if self._decimals is None:
-            return dm
+            return self._dynamical_matrix
         else:
-            return dm.round(decimals=self._decimals)
-
-    def get_dynamical_matrix(self):
-        """Return dynamcial matrix calculated at q."""
-        warnings.warn(
-            "DynamicalMatrix.get_get_dynamical_matrix() is "
-            "deprecated."
-            "Use DynamicalMatrix.dynamical_matrix attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.dynamical_matrix
+            return self._dynamical_matrix.round(decimals=self._decimals)
 
     @property
     def use_openmp(self) -> bool:
         """Return activate OpenMP or not."""
         return self._use_openmp
 
-    def run(self, q, lang="C"):
+    @property
+    def lang(self) -> Literal["C", "Rust"]:
+        """Return the selected backend implementation."""
+        return self._lang
+
+    def run(
+        self,
+        q: Sequence[float] | NDArray[np.double],
+    ) -> None:
         """Run dynamical matrix calculation at a q-point.
 
         q : array_like
@@ -255,52 +256,34 @@ class DynamicalMatrix:
             shape=(3,), dtype='double'
 
         """
-        self._run(q, lang=lang)
+        self._run_without_NAC(np.array(q, dtype="double"))
 
-    def set_dynamical_matrix(self, q):
-        """Run dynamical matrix calculation at a q-point."""
-        warnings.warn(
-            "DynamicalMatrix.set_dynamical_matrix() is deprecated."
-            "Use DynamicalMatrix.run().",
-            DeprecationWarning,
-            stacklevel=2,
+    def _run_without_NAC(self, q: NDArray[np.double]) -> None:
+        """Run dynamical matrix calculation at a q-point without NAC."""
+        self._dynamical_matrix = get_dynamical_matrices_at_qpoints(
+            self,
+            q,
+            is_nac=False,
+            hermitianize=self._hermitianize,
+            lang=self._lang,
         )
-        self.run(q)
 
-    def _run(self, q, lang="C"):
-        if lang == "C":
-            self._run_c_dynamical_matrix(q)
-        else:
-            self._run_py_dynamical_matrix(q)
+    def _run_py_dynamical_matrix(
+        self, q: NDArray[np.double], hermitianize: bool = True
+    ) -> NDArray[np.cdouble]:
+        """Python implementation of building dynamical matrix at one q-point.
 
-    def _set_force_constants(self, fc):
-        if (
-            isinstance(fc, np.ndarray)
-            and fc.dtype == np.dtype("double")
-            and fc.flags.aligned
-            and fc.flags.owndata
-            and fc.flags.c_contiguous
-        ):
-            self._force_constants = fc
-        else:
-            self._force_constants = np.array(fc, dtype="double", order="C")
-
-    def _run_c_dynamical_matrix(self, q):
-        self._dynamical_matrix = run_dynamical_matrix_solver_c(self, q, is_nac=False)
-
-    def _run_py_dynamical_matrix(self, q):
-        """Python implementation of building dynamical matrix.
-
-        This is not used in production.
-        This works only with full-fc.
+        This works with both full and compact force constants, but only
+        for the non-NAC case. It is the per-q reference kernel reused by
+        the batched ``get_dynamical_matrices_at_qpoints_py`` backend.
 
         """
         fc = self._force_constants
         svecs = self._svecs
         multi = self._multi
         num_atom = len(self._pcell)
-        dm = np.zeros((3 * num_atom, 3 * num_atom), dtype=self._dtype_complex)
-        mass = self._pcell.masses
+        dm = np.zeros((3 * num_atom, 3 * num_atom), dtype="cdouble", order="C")
+        mass = self.normalization_masses
         if fc.shape[0] == fc.shape[1]:
             is_compact_fc = False
         else:
@@ -313,7 +296,7 @@ class DynamicalMatrix:
                 fc_elem = fc[s_i]
             for j, s_j in enumerate(self._pcell.p2s_map):
                 sqrt_mm = np.sqrt(mass[i] * mass[j])
-                dm_local = np.zeros((3, 3), dtype=self._dtype_complex)
+                dm_local = np.zeros((3, 3), dtype="cdouble", order="C")
                 # Sum in lattice points
                 for k in range(len(self._scell)):
                     if s_j == self._s2p_map[k]:
@@ -328,13 +311,16 @@ class DynamicalMatrix:
 
                 dm[(i * 3) : (i * 3 + 3), (j * 3) : (j * 3 + 3)] += dm_local
 
-        # Impose Hermisian condition
-        self._dynamical_matrix = (dm + dm.conj().transpose()) / 2
+        if hermitianize:
+            # Impose Hermitian condition
+            return (dm + dm.conj().transpose()) / 2  # type: ignore
+        return dm
 
 
 class DynamicalMatrixNAC(DynamicalMatrix):
     """Dynamical matrix with NAC base class."""
 
+    _method = None
     _nac = True
     Q_DIRECTION_TOLERANCE = 1e-5
 
@@ -342,11 +328,13 @@ class DynamicalMatrixNAC(DynamicalMatrix):
         self,
         supercell: PhonopyAtoms,
         primitive: Primitive,
-        force_constants,
-        decimals=None,
-        log_level=0,
-        use_openmp=False,
-    ):
+        force_constants: Sequence[Sequence[float]] | NDArray[np.double],
+        decimals: int | None = None,
+        hermitianize: bool = True,
+        log_level: int = 0,
+        use_openmp: bool = False,
+        lang: Literal["C", "Rust"] = "Rust",
+    ) -> None:
         """Init method.
 
         Parameters
@@ -355,7 +343,7 @@ class DynamicalMatrixNAC(DynamicalMatrix):
             Supercell.
         primitive : Primitive
             Primitive cell.
-        force_constants : array_like
+        force_constants : NDArray[np.double]
             Supercell force constants. Full and compact shapes of arrays are
             supported.
             shape=(supercell atoms, supercell atoms, 3, 3) for full FC.
@@ -363,10 +351,12 @@ class DynamicalMatrixNAC(DynamicalMatrix):
             dtype='double'
         decimals : int, optional, default=None
             Number of decimals. Use like dm.round(decimals).
-        log_levelc : int, optional, defualt=0
+        log_level : int, optional, default=0
             Log level.
         use_openmp : bool, optional, default=False
             Use OpenMP in calculate dynamical matrix.
+        lang : Literal["C", "Rust"], optional, default="Rust"
+            Backend implementation for compute-heavy kernels.
 
         """
         super().__init__(
@@ -374,12 +364,20 @@ class DynamicalMatrixNAC(DynamicalMatrix):
             primitive,
             force_constants,
             decimals=decimals,
+            hermitianize=hermitianize,
             use_openmp=use_openmp,
+            lang=lang,
         )
         self._log_level = log_level
-        self._rec_lat = np.linalg.inv(self._pcell.cell)  # column vectors
+        self._rec_lat = np.array(
+            np.linalg.inv(self._pcell.cell), dtype="double", order="C"
+        )  # column vectors
 
-    def run(self, q, q_direction=None):
+    def run(
+        self,
+        q: Sequence[float] | NDArray[np.double],
+        q_direction: Sequence[float] | NDArray[np.double] | None = None,
+    ):
         """Calculate dynamical matrix at q-point.
 
         q : array_like
@@ -392,79 +390,43 @@ class DynamicalMatrixNAC(DynamicalMatrix):
             shape=(3,), dtype='double'
 
         """
+        _q = np.array(q, dtype="double")
         if q_direction is None:
-            q_norm = np.linalg.norm(self._rec_lat @ q)
+            _q_direction = None
+            q_norm = np.linalg.norm(self._rec_lat @ _q)
         else:
-            q_norm = np.linalg.norm(self._rec_lat @ q_direction)
+            _q_direction = np.array(q_direction, dtype="double")
+            q_norm = np.linalg.norm(self._rec_lat @ _q_direction)
 
         if q_norm < self.Q_DIRECTION_TOLERANCE:
-            self._run(q)
+            self._run_without_NAC(_q)
             return False
 
-        self._compute_dynamical_matrix(q, q_direction)
+        self._compute_dynamical_matrix(_q, _q_direction)
 
     @property
-    def born(self):
+    def born(self) -> NDArray[np.double]:
         """Return Born effective charge."""
         return self._born
 
-    def get_born_effective_charges(self):
-        """Return Born effective charge."""
-        warnings.warn(
-            "DynamicalMatrixNAC.get_born_effective_charges() is deprecated."
-            "Use DynamicalMatrixNAC.born attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.born
-
     @property
-    def nac_factor(self):
+    def nac_factor(self) -> float:
         """Return NAC unit conversion factor."""
         return self._unit_conversion * 4.0 * np.pi / self._pcell.volume
 
-    def get_nac_factor(self):
-        """Return NAC unit conversion factor."""
-        warnings.warn(
-            "DynamicalMatrixNAC.get_nac_factor() is deprecated."
-            "Use DynamicalMatrixNAC.nac_factor attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.nac_factor
-
     @property
-    def dielectric_constant(self):
+    def dielectric_constant(self) -> NDArray[np.double]:
         """Return dielectric constant."""
         return self._dielectric
 
-    def get_dielectric_constant(self):
-        """Return dielectric constant."""
-        warnings.warn(
-            "DynamicalMatrixNAC.get_dielectric_constant() is deprecated."
-            "Use DynamicalMatrixNAC.dielectric_constant attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.dielectric_constant
-
     @property
-    def nac_method(self):
+    def nac_method(self) -> str:
         """Return NAC method name."""
+        assert self._method is not None
         return self._method
 
-    def get_nac_method(self):
-        """Return NAC method name."""
-        warnings.warn(
-            "DynamicalMatrixNAC.get_nac_method() is deprecated."
-            "Use DynamicalMatrixNAC.nac_method attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.nac_method
-
     @property
-    def nac_params(self):
+    def nac_params(self) -> NacParams:
         """Return NAC basic parameters."""
         return {
             "born": self.born,
@@ -473,45 +435,37 @@ class DynamicalMatrixNAC(DynamicalMatrix):
         }
 
     @nac_params.setter
-    def nac_params(self, nac_params):
+    def nac_params(self, nac_params: NacParams) -> None:
         """Set NAC parameters."""
         self._set_nac_params(nac_params)
 
-    def set_nac_params(self, nac_params):
-        """Set NAC parameters."""
-        warnings.warn(
-            "DynamicalMatrixNAC.set_nac_params() is deprecated."
-            "Use DynamicalMatrixNAC.nac_params attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.nac_params = nac_params
-
     @property
-    def log_level(self):
+    def log_level(self) -> int:
         """Return log level."""
         return self._log_level
 
-    def _set_nac_params(self, nac_params):
+    def show_nac_message(self) -> None:
+        """Show NAC message.
+
+        This must be implemented in derived classes.
+
+        """
         raise NotImplementedError()
 
-    def _set_basic_nac_params(self, nac_params):
+    def _set_nac_params(self, nac_params: NacParams) -> None:
+        raise NotImplementedError()
+
+    def _set_basic_nac_params(self, nac_params: NacParams) -> None:
         """Set basic NAC parameters."""
         self._born = np.array(nac_params["born"], dtype="double", order="C")
         self._unit_conversion = nac_params["factor"]
         self._dielectric = np.array(nac_params["dielectric"], dtype="double", order="C")
 
-    def set_dynamical_matrix(self, q, q_direction=None):
-        """Run dynamical matrix calculation at q-point."""
-        warnings.warn(
-            "DynamicalMatrixNAC.set_dynamical_matrix() is deprecated."
-            "Use DynamicalMatrixNAC.run().",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.run(q, q_direction=q_direction)
-
-    def _compute_dynamical_matrix(self, q_red, q_direction):
+    def _compute_dynamical_matrix(
+        self,
+        q_red: NDArray[np.double],
+        q_direction: NDArray[np.double] | None,
+    ) -> None:
         raise NotImplementedError()
 
 
@@ -524,14 +478,16 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
         self,
         supercell: PhonopyAtoms,
         primitive: Primitive,
-        force_constants,
-        nac_params=None,
-        num_G_points=None,  # For Gonze NAC
-        with_full_terms=False,
-        decimals=None,
-        log_level=0,
-        use_openmp=False,
-    ):
+        force_constants: NDArray[np.double],
+        nac_params: NacParams | None = None,
+        num_G_points: int | None = None,  # For Gonze NAC
+        with_full_terms: bool = False,
+        decimals: int | None = None,
+        hermitianize: bool = True,
+        log_level: int = 0,
+        use_openmp: bool = False,
+        lang: Literal["C", "Rust"] = "Rust",
+    ) -> None:
         """Init method.
 
         Parameters
@@ -540,7 +496,7 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
             Supercell.
         primitive : Primitive
             Primitive cell.
-        force_constants : array_like
+        force_constants : NDArray[np.double]
             Supercell force constants. Full and compact shapes of arrays are
             supported.
             shape=(supercell atoms, supercell atoms, 3, 3) for full FC.
@@ -551,10 +507,12 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
             default and the reasonable choice.
         decimals : int, optional, default=None
             Number of decimals. Use like dm.round(decimals).
-        log_levelc : int, optional, defualt=0
+        log_levelc : int, optional, default=0
             Log level.
         use_openmp : bool, optional, default=False
             Use OpenMP in calculate dynamical matrix.
+        lang : Literal["C", "Rust"], optional, default="Rust"
+            Backend implementation for compute-heavy kernels.
 
         """
         super().__init__(
@@ -562,8 +520,10 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
             primitive,
             force_constants,
             decimals=decimals,
+            hermitianize=hermitianize,
             log_level=log_level,
             use_openmp=use_openmp,
+            lang=lang,
         )
 
         # For the method by Gonze et al.
@@ -573,21 +533,34 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
             self._num_G_points = 300
         else:
             self._num_G_points = num_G_points
-        self._G_list = None
-        self._G_cutoff = None
-        self._Lambda = None  # 4*Lambda**2 is stored.
-        self._dd_q0 = None
-        self._dd_real_q0 = None
-        self._dd_limiting = None
-        self._H = None
+        self._G_list: NDArray[np.double]
+        self._G_cutoff: float
+        self._Lambda: float  # 4*Lambda**2 is stored.
+        self._dd_q0: NDArray[np.cdouble]
+        self._dd_real_q0: NDArray[np.cdouble]
+        self._dd_limiting: NDArray[np.double]
+        self._H: NDArray[np.double]
         self._bz = BrillouinZone(self._rec_lat)
 
         if nac_params is not None:
             self.nac_params = nac_params
 
     @property
-    def Gonze_nac_dataset(self):
+    def Gonze_nac_dataset(
+        self,
+    ) -> tuple[
+        NDArray[np.double],
+        NDArray[np.cdouble],
+        float,
+        NDArray[np.double],
+        float,
+    ]:
         """Return Gonze-Lee NAC dataset."""
+        if self._Gonze_force_constants is None:
+            raise ValueError(
+                "Gonze-Lee NAC dataset is not prepared. "
+                "Run make_Gonze_nac_dataset() first."
+            )
         return (
             self._Gonze_force_constants,
             self._dd_q0,
@@ -597,7 +570,7 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
         )
 
     @property
-    def short_range_force_constants(self):
+    def short_range_force_constants(self) -> NDArray[np.double] | None:
         """Getter and setter of short-range force constants.
 
         Initial short range force constants are computed at
@@ -607,21 +580,70 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
         return self._Gonze_force_constants
 
     @short_range_force_constants.setter
-    def short_range_force_constants(self, short_range_force_constants):
+    def short_range_force_constants(
+        self, short_range_force_constants: NDArray[np.double]
+    ) -> None:
         """Set short-range force constants."""
         self._Gonze_force_constants = short_range_force_constants
 
-    def get_Gonze_nac_dataset(self):
-        """Return Gonze-Lee NAC dataset."""
-        warnings.warn(
-            "DynamicalMatrixGL.get_Gonze_nac_dataset() is deprecated."
-            "Use DynamicalMatrixGL.Gonze_nac_dataset attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.Gonze_nac_dataset
+    def make_Gonze_nac_dataset(self) -> None:
+        """Prepare Gonze-Lee force constants.
 
-    def _set_nac_params(self, nac_params):
+        Dipole-dipole interaction contribution is subtracted from
+        supercell force constants.
+
+        """
+        self._run_recip_dipole_dipole_q0()
+
+        if self._with_full_terms:
+            self._dd_limiting = self._run_limiting_dipole_dipole()
+            self._H = self._get_H()
+            self._run_real_dipole_dipole_q0()
+
+        fc_shape = self._force_constants.shape
+        d2f = DynmatToForceConstants(
+            self._pcell,
+            self._scell,
+            is_full_fc=(fc_shape[0] == fc_shape[1]),
+            use_openmp=self._use_openmp,
+            lang=self._lang,
+        )
+
+        # Bring commensurate points into first-BZ because
+        # Gonze-dipole-dipole is not, strictly speaking, periodict over G.
+        self._bz.run(d2f.commensurate_points)
+        comm_points_in_BZ = np.array(
+            [pts[0] for pts in self._bz.shortest_qpoints], dtype="double", order="C"
+        )
+        d2f.commensurate_points = comm_points_in_BZ
+
+        dynmat = []
+        num_q = len(d2f.commensurate_points)
+        for i, q_red in enumerate(comm_points_in_BZ):
+            if self._log_level > 2:
+                print("%d/%d %s" % (i + 1, num_q, q_red))
+            self._run_without_NAC(q_red)
+            assert self._dynamical_matrix is not None
+            dm_dd = self._get_Gonze_dipole_dipole(q_red, None)
+            self._dynamical_matrix -= dm_dd
+            dynmat.append(self._dynamical_matrix)
+        d2f.dynamical_matrices = dynmat
+        d2f.run()
+
+        self._Gonze_force_constants = d2f.force_constants
+        self._Gonze_count = 0
+
+    def show_nac_message(self) -> None:
+        """Show message on Gonze-Lee NAC method."""
+        assert self._G_list is not None
+        print("Use NAC by Gonze et al. (no real space sum in current implementation)")
+        print("  PRB 50, 13035(R) (1994), PRB 55, 10355 (1997)")
+        print(
+            "  G-cutoff distance: %4.2f, Number of G-points: %d, "
+            "Lambda: %4.2f" % (self._G_cutoff, len(self._G_list), self._Lambda)
+        )
+
+    def _set_nac_params(self, nac_params: NacParams) -> None:
         """Set and prepare NAC parameters.
 
         This is called via DynamicalMatrixNAC.nac_params.
@@ -642,118 +664,47 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
             GeG = self._G_cutoff**2 * np.trace(self._dielectric) / 3
             self._Lambda = np.sqrt(-GeG / 4 / np.log(exp_cutoff))
 
-    def make_Gonze_nac_dataset(self):
-        """Prepare Gonze-Lee force constants.
-
-        Dipole-dipole interaction contribution is subtracted from
-        supercell force constants.
-
-        """
-        try:
-            import phonopy._phonopy as phonoc  # noqa F401
-
-            self._run_c_recip_dipole_dipole_q0()
-        except ImportError:
-            print(
-                "Python version of dipole-dipole calculation is not well "
-                "implemented."
-            )
-            sys.exit(1)
-
-        if self._with_full_terms:
-            self._run_limiting_dipole_dipole()
-            self._H = self._get_H()
-            self._run_real_dipole_dipole_q0()
-
-        fc_shape = self._force_constants.shape
-        d2f = DynmatToForceConstants(
-            self._pcell,
-            self._scell,
-            is_full_fc=(fc_shape[0] == fc_shape[1]),
-            use_openmp=self._use_openmp,
-        )
-
-        # Bring commensurate points into first-BZ because
-        # Gonze-dipole-dipole is not, strictly speaking, periodict over G.
-        self._bz.run(d2f.commensurate_points)
-        comm_points_in_BZ = np.array(
-            [pts[0] for pts in self._bz.shortest_qpoints], dtype="double", order="C"
-        )
-        d2f.commensurate_points = comm_points_in_BZ
-
-        dynmat = []
-        num_q = len(d2f.commensurate_points)
-        for i, q_red in enumerate(comm_points_in_BZ):
-            if self._log_level > 2:
-                print("%d/%d %s" % (i + 1, num_q, q_red))
-            self._run(q_red)
-            dm_dd = self._get_Gonze_dipole_dipole(q_red, None)
-            self._dynamical_matrix -= dm_dd
-            dynmat.append(self._dynamical_matrix)
-        d2f.dynamical_matrices = dynmat
-        d2f.run()
-
-        self._Gonze_force_constants = d2f.force_constants
-        self._Gonze_count = 0
-
-    def show_nac_message(self):
-        """Show message on Gonze-Lee NAC method."""
-        print(
-            "Use NAC by Gonze et al. (no real space sum in current " "implementation)"
-        )
-        print("  PRB 50, 13035(R) (1994), PRB 55, 10355 (1997)")
-        print(
-            "  G-cutoff distance: %4.2f, Number of G-points: %d, "
-            "Lambda: %4.2f" % (self._G_cutoff, len(self._G_list), self._Lambda)
-        )
-
-    def show_Gonze_nac_message(self):
-        """Show message on Gonze-Lee NAC method."""
-        warnings.warn(
-            "DynamicalMatrixGL.show_Gonze_nac_message() is deprecated."
-            "Use DynamicalMatrixGL.show_nac_message instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.show_nac_message()
-
-    def _compute_dynamical_matrix(self, q_red, q_direction):
+    def _compute_dynamical_matrix(
+        self,
+        q_red: NDArray[np.double],
+        q_direction: NDArray[np.double] | None,
+    ) -> None:
         if self._with_full_terms:
             if self._Gonze_force_constants is None:
                 self.make_Gonze_nac_dataset()
+            assert self._Gonze_force_constants is not None
 
             if self._log_level > 2:
                 print("%d %s" % (self._Gonze_count + 1, q_red))
             self._Gonze_count += 1
             fc = self._force_constants
             self._force_constants = self._Gonze_force_constants
-            self._run(q_red)
+            self._run_without_NAC(q_red)
+            assert self._dynamical_matrix is not None
             self._force_constants = fc
             dm_dd = self._get_Gonze_dipole_dipole(q_red, q_direction)
             self._dynamical_matrix += dm_dd
         else:
-            self._dynamical_matrix = run_dynamical_matrix_solver_c(
-                self, q_red, q_direction
+            self._dynamical_matrix = get_dynamical_matrices_at_qpoints(
+                self,
+                q_red,
+                q_direction,
+                hermitianize=self._hermitianize,
+                lang=self._lang,
             )
 
-    def _get_Gonze_dipole_dipole(self, q_red, q_direction):
+    def _get_Gonze_dipole_dipole(
+        self,
+        q_red: NDArray[np.double],
+        q_direction: NDArray[np.double] | None,
+    ) -> NDArray[np.cdouble]:
         num_atom = len(self._pcell)
-        q_cart = np.array(np.dot(q_red, self._rec_lat.T), dtype="double")
         if q_direction is None:
             q_dir_cart = None
         else:
             q_dir_cart = np.array(np.dot(q_direction, self._rec_lat.T), dtype="double")
 
-        try:
-            import phonopy._phonopy as phonoc  # noqa F401
-
-            C_recip = self._get_c_recip_dipole_dipole(q_cart, q_dir_cart)
-        except ImportError:
-            print(
-                "Python version of dipole-dipole calculation is not well "
-                "implemented."
-            )
-            sys.exit(1)
+        C_recip = self._get_recip_dipole_dipole(q_red, q_dir_cart)
 
         if self._with_full_terms:
             for i in range(num_atom):
@@ -764,7 +715,7 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
                 C_recip[i, :, i, :] -= drift[i]
 
         # Mass weighted
-        mass = self._pcell.masses
+        mass = self.normalization_masses
         for i in range(num_atom):
             for j in range(num_atom):
                 C_recip[i, :, j, :] *= 1.0 / np.sqrt(mass[i] * mass[j])
@@ -773,9 +724,11 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
 
         return C_dd
 
-    def _get_c_recip_dipole_dipole(
-        self, q_cart: np.ndarray, q_dir_cart: Optional[np.ndarray]
-    ) -> np.ndarray:
+    def _get_recip_dipole_dipole(
+        self,
+        q_red: NDArray[np.double],
+        q_dir_cart: NDArray[np.double] | None,
+    ) -> NDArray[np.cdouble]:
         """Reciprocal part of Eq.(71) on the right hand side.
 
         This is subtracted from supercell force constants to create
@@ -786,71 +739,106 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
 
         Returns
         -------
-        shape=(num_atom, 3, num_atom, 3), dtype=complex
+        shape=(num_atom, 3, num_atom, 3), dtype="cdouble"
 
         """
-        import phonopy._phonopy as phonoc
-
+        q_cart = np.array(np.dot(q_red, self._rec_lat.T), dtype="double")
         pos = self._pcell.positions
         num_atom = len(pos)
         volume = self._pcell.volume
-        dd = np.zeros((num_atom, 3, num_atom, 3), dtype=self._dtype_complex, order="C")
+        dd = np.zeros((num_atom, 3, num_atom, 3), dtype="cdouble", order="C")
 
         if self._with_full_terms:
-            dd_q0 = np.zeros((len(pos), 3, 3), dtype=self._dtype_complex, order="C")
+            dd_q0 = np.zeros((len(pos), 3, 3), dtype="cdouble", order="C")
         else:
             dd_q0 = self._dd_q0
 
-        if q_dir_cart is None:
-            is_nac_q_zero = True
-            _q_dir_cart = np.zeros(3, dtype="double")
-        else:
-            is_nac_q_zero = False
-            _q_dir_cart = q_dir_cart
+        factor = self._unit_conversion * 4.0 * np.pi / volume
 
-        phonoc.recip_dipole_dipole(
-            dd.view(dtype="double"),
-            dd_q0.view(dtype="double"),
-            self._G_list,
-            q_cart,
-            _q_dir_cart,
-            self._born,
-            self._dielectric,
-            np.array(pos, dtype="double", order="C"),
-            is_nac_q_zero * 1,
-            self._unit_conversion * 4.0 * np.pi / volume,
-            self._Lambda,
-            self.Q_DIRECTION_TOLERANCE,
-            self._use_openmp * 1,
-        )
+        if self._lang == "Rust":
+            log_dispatch("Rust", "DynamicalMatrixGL._get_recip_dipole_dipole")
+            import phonors  # type: ignore[import-untyped]
+
+            phonors.recip_dipole_dipole(
+                dd,
+                dd_q0,
+                self._G_list,
+                q_cart,
+                self._born,
+                self._dielectric,
+                pos,
+                factor,
+                self._Lambda,
+                q_dir_cart,
+            )
+        else:
+            log_dispatch("C", "DynamicalMatrixGL._get_recip_dipole_dipole")
+            import phonopy._phonopy as phonoc  # type: ignore
+
+            if q_dir_cart is None:
+                is_nac_q_zero = True
+                _q_dir_cart = np.zeros(3, dtype="double")
+            else:
+                is_nac_q_zero = False
+                _q_dir_cart = q_dir_cart
+
+            phonoc.recip_dipole_dipole(
+                dd.view(dtype="double"),
+                dd_q0.view(dtype="double"),
+                self._G_list,
+                q_cart,
+                _q_dir_cart,
+                self._born,
+                self._dielectric,
+                pos,
+                is_nac_q_zero * 1,
+                factor,
+                self._Lambda,
+                self.Q_DIRECTION_TOLERANCE,
+                self._use_openmp * 1,
+            )
         return dd
 
-    def _run_c_recip_dipole_dipole_q0(self):
+    def _run_recip_dipole_dipole_q0(self) -> None:
         """Reciprocal part of Eq.(71) second term on the right hand side.
 
         Computed only once.
 
         """
-        import phonopy._phonopy as phonoc
-
         pos = self._pcell.positions
-        self._dd_q0 = np.zeros((len(pos), 3, 3), dtype=self._dtype_complex, order="C")
+        self._dd_q0 = np.zeros((len(pos), 3, 3), dtype="cdouble", order="C")
 
-        phonoc.recip_dipole_dipole_q0(
-            self._dd_q0.view(dtype="double"),
-            self._G_list,
-            self._born,
-            self._dielectric,
-            np.array(pos, dtype="double", order="C"),
-            self._Lambda,
-            self.Q_DIRECTION_TOLERANCE,
-            self._use_openmp * 1,
-        )
+        if self._lang == "Rust":
+            log_dispatch("Rust", "DynamicalMatrixGL._run_recip_dipole_dipole_q0")
+            import phonors  # type: ignore[import-untyped]
 
-    def _get_real_dipole_dipole(self, q_red):
+            phonors.recip_dipole_dipole_q0(
+                self._dd_q0,
+                self._G_list,
+                self._born,
+                self._dielectric,
+                pos,
+                self._Lambda,
+            )
+        else:
+            log_dispatch("C", "DynamicalMatrixGL._run_recip_dipole_dipole_q0")
+            import phonopy._phonopy as phonoc  # type: ignore
+
+            phonoc.recip_dipole_dipole_q0(
+                self._dd_q0.view(dtype="double"),
+                self._G_list,
+                self._born,
+                self._dielectric,
+                pos,
+                self._Lambda,
+                self.Q_DIRECTION_TOLERANCE,
+                self._use_openmp * 1,
+            )
+
+    def _get_real_dipole_dipole(self, q_red: NDArray[np.double]) -> NDArray[np.cdouble]:
         num_atom = len(self._pcell)
         phase_all = np.exp(2j * np.pi * np.dot(self._svecs, q_red))
-        C_real = np.zeros((num_atom, 3, num_atom, 3), dtype=self._dtype_complex)
+        C_real = np.zeros((num_atom, 3, num_atom, 3), dtype="cdouble", order="C")
         vals = (
             -(self._Lambda**3)
             * self._H
@@ -865,8 +853,10 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
                 )
         return C_real
 
-    def _run_real_dipole_dipole_q0(self):
-        self._dd_real_q0 = np.zeros((len(self._pcell), 3, 3), dtype=self._dtype_complex)
+    def _run_real_dipole_dipole_q0(self) -> None:
+        self._dd_real_q0 = np.zeros(
+            (len(self._pcell), 3, 3), dtype="cdouble", order="C"
+        )
         vals = -(self._Lambda**3) * self._H * np.linalg.det(self._dielectric) ** (-0.5)
         for i_s in range(self._multi.shape[0]):
             for i_p in range(self._multi.shape[1]):
@@ -875,7 +865,7 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
                     (vals[:, :, m[1]] + vals[:, :, m[1]].conj().T) / 2 / m[0]
                 )
 
-    def _run_limiting_dipole_dipole(self):
+    def _run_limiting_dipole_dipole(self) -> NDArray[np.double]:
         """Calculate limiting contribution.
 
         Calculated only once.
@@ -885,11 +875,9 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
         """
         inv_eps = np.linalg.inv(self._dielectric)
         sqrt_det_eps = np.sqrt(np.linalg.det(self._dielectric))
-        self._dd_limiting = (
-            -4.0 / 3 / np.sqrt(np.pi) * inv_eps / sqrt_det_eps * self._Lambda**3
-        )
+        return -4.0 / 3 / np.sqrt(np.pi) * inv_eps / sqrt_det_eps * self._Lambda**3
 
-    def _get_G_list(self, G_cutoff: float, g_rad: int = 100) -> np.ndarray:
+    def _get_G_list(self, G_cutoff: float, g_rad: int = 100) -> NDArray[np.double]:
         """Return list of G vectors at which the values are summed.
 
         Note
@@ -913,8 +901,8 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
                     return _g_rad + 1
         return g_rad
 
-    def _get_G_vec_list(self, g_rad: int):
-        """Return reciprocal lattice point vectors withing g_rad cutoff.
+    def _get_G_vec_list(self, g_rad: int) -> NDArray[np.double]:
+        """Return reciprocal lattice point vectors within g_rad cutoff.
 
         With g_rad = 2,
         grid.T = [[-2, -2, -2],
@@ -926,18 +914,18 @@ class DynamicalMatrixGL(DynamicalMatrixNAC):
                   [-1, -2, -1],
                   ...]
 
-        The implmentation using meshgrid may be unstable at numpy 2.0.
+        The implementation using meshgrid may be unstable at numpy 2.0.
         Therefore, another way is used although it can be slower.
 
         """
-        # pts = np.arange(-g_rad, g_rad + 1, dtype="int_")
+        # pts = np.arange(-g_rad, g_rad + 1, dtype="int64")
         # grid = np.r_["-1,2,0", np.meshgrid(pts, pts, pts)].reshape(3, -1)
         # return (self._rec_lat @ grid).T
         npts = g_rad * 2 + 1
         grid = np.array(list(np.ndindex((npts, npts, npts)))) - g_rad
         return grid @ self._rec_lat.T
 
-    def _get_H(self):
+    def _get_H(self) -> NDArray[np.double]:
         lat = self._scell.cell
         cart_vecs = np.dot(self._svecs, lat)
         eps_inv = np.linalg.inv(self._dielectric)
@@ -984,12 +972,14 @@ class DynamicalMatrixWang(DynamicalMatrixNAC):
         self,
         supercell: PhonopyAtoms,
         primitive: Primitive,
-        force_constants,
-        nac_params=None,
-        decimals=None,
-        log_level=0,
-        use_openmp=False,
-    ):
+        force_constants: NDArray[np.double],
+        nac_params: NacParams | None = None,
+        decimals: int | None = None,
+        hermitianize: bool = True,
+        log_level: int = 0,
+        use_openmp: bool = False,
+        lang: Literal["C", "Rust"] = "Rust",
+    ) -> None:
         """Init method.
 
         Parameters
@@ -998,7 +988,7 @@ class DynamicalMatrixWang(DynamicalMatrixNAC):
             Supercell.
         primitive : Primitive
             Primitive cell.
-        force_constants : array_like
+        force_constants : NDArray[np.double]
             Supercell force constants. Full and compact shapes of arrays are
             supported.
             shape=(supercell atoms, supercell atoms, 3, 3) for full FC.
@@ -1006,10 +996,12 @@ class DynamicalMatrixWang(DynamicalMatrixNAC):
             dtype='double'
         decimals : int, optional, default=None
             Number of decimals. Use like dm.round(decimals).
-        log_levelc : int, optional, defualt=0
+        log_levelc : int, optional, default=0
             Log level.
         use_openmp : bool, optional, default=False
             Use OpenMP in calculate dynamical matrix.
+        lang : Literal["C", "Rust"], optional, default="Rust"
+            Backend implementation for compute-heavy kernels.
 
         """
         super().__init__(
@@ -1017,19 +1009,21 @@ class DynamicalMatrixWang(DynamicalMatrixNAC):
             primitive,
             force_constants,
             decimals=decimals,
+            hermitianize=hermitianize,
             log_level=log_level,
             use_openmp=use_openmp,
+            lang=lang,
         )
 
         if nac_params is not None:
             self.nac_params = nac_params
 
-    def show_nac_message(self):
+    def show_nac_message(self) -> None:
         """Show Wang et al.'s paper reference."""
         if self._log_level:
-            print("NAC by Wang et al., J. Phys. Condens. Matter 22, " "202201 (2010)")
+            print("NAC by Wang et al., J. Phys. Condens. Matter 22, 202201 (2010)")
 
-    def _set_nac_params(self, nac_params):
+    def _set_nac_params(self, nac_params: NacParams) -> None:
         """Set NAC parameters.
 
         This is called via DynamicalMatrixNAC.nac_params.
@@ -1037,49 +1031,87 @@ class DynamicalMatrixWang(DynamicalMatrixNAC):
         """
         self._set_basic_nac_params(nac_params)
 
-    def _compute_dynamical_matrix(self, q_red, q_direction):
+    def _compute_dynamical_matrix(
+        self,
+        q_red: NDArray[np.double],
+        q_direction: NDArray[np.double] | None,
+    ) -> None:
         # Wang method (J. Phys.: Condens. Matter 22 (2010) 202201)
-        try:
-            import phonopy._phonopy as phonoc  # noqa F401
+        self._dynamical_matrix = get_dynamical_matrices_at_qpoints(
+            self,
+            q_red,
+            q_direction,
+            hermitianize=self._hermitianize,
+            lang=self._lang,
+        )
 
-            self._dynamical_matrix = run_dynamical_matrix_solver_c(
-                self, q_red, q_direction
-            )
-            # self._run_c_Wang_dynamical_matrix(q_red, q_cart, constant)
-        except ImportError:
-            if q_direction is None:
-                q_cart = np.dot(q_red, self._rec_lat.T)
-            else:
-                q_cart = np.dot(q_direction, self._rec_lat.T)
+    def _run_py_compute_dynamical_matrix(
+        self,
+        q_red: NDArray[np.double],
+        q_direction: NDArray[np.double] | None,
+    ) -> None:
+        """Pure-numpy reference Wang-NAC builder.
 
-            constant = self._get_constant_factor(
-                q_cart, self._dielectric, self._pcell.volume, self._unit_conversion
-            )
-            num_atom = len(self._pcell)
-            fc_backup = self._force_constants.copy()
-            nac_q = self._get_charge_sum(num_atom, q_cart, self._born) * constant
-            self._run_py_Wang_force_constants(self._force_constants, nac_q)
-            self._run(q_red)
-            self._force_constants = fc_backup
+        Kept as the readable counterpart to the C / Rust kernels.  Not on
+        the production path -- ``_compute_dynamical_matrix`` always
+        dispatches through ``get_dynamical_matrices_at_qpoints``.
 
-    def _get_charge_sum(self, num_atom, q, born):
+        """
+        if q_direction is None:
+            q_cart = np.dot(q_red, self._rec_lat.T)
+        else:
+            q_cart = np.dot(q_direction, self._rec_lat.T)
+
+        constant = self._get_constant_factor(
+            q_cart, self._dielectric, self._pcell.volume, self._unit_conversion
+        )
+        num_atom = len(self._pcell)
+        fc_backup = self._force_constants.copy()
+        nac_q = self._get_charge_sum(num_atom, q_cart, self._born) * constant
+        self._run_py_Wang_force_constants(self._force_constants, nac_q)
+        self._run_without_NAC(q_red)
+        self._force_constants = fc_backup
+
+    def _get_charge_sum(
+        self,
+        num_atom: int,
+        q: NDArray[np.double],
+        born: NDArray[np.double],
+    ) -> NDArray[np.double]:
         nac_q = np.zeros((num_atom, num_atom, 3, 3), dtype="double", order="C")
-        A = np.dot(q, born)
-        for i in range(num_atom):
-            for j in range(num_atom):
-                nac_q[i, j] = np.outer(A[i], A[j])
+        if self._lang == "Rust":
+            log_dispatch("Rust", "DynamicalMatrixWang._get_charge_sum")
+            import phonors  # type: ignore[import-untyped]
+
+            phonors.charge_sum(
+                nac_q, 1.0, np.ascontiguousarray(q, dtype="double"), born
+            )
+        else:
+            log_dispatch("Python", "DynamicalMatrixWang._get_charge_sum")
+            A = np.dot(q, born)
+            for i in range(num_atom):
+                for j in range(num_atom):
+                    nac_q[i, j] = np.outer(A[i], A[j])
         return nac_q
 
-    def _get_constant_factor(self, q, dielectric, volume, unit_conversion):
+    def _get_constant_factor(
+        self,
+        q: NDArray[np.double],
+        dielectric: NDArray[np.double],
+        volume: float,
+        unit_conversion: float,
+    ) -> float:
         return (
             unit_conversion * 4.0 * np.pi / volume / np.dot(q.T, np.dot(dielectric, q))
         )
 
-    def _run_py_Wang_force_constants(self, fc, nac_q):
+    def _run_py_Wang_force_constants(
+        self, fc: NDArray[np.double], nac_q: NDArray[np.double]
+    ) -> None:
         N = len(self._scell) // len(self._pcell)
         for s1 in range(len(self._scell)):
             # This if-statement is the trick.
-            # In contructing dynamical matrix in phonopy
+            # In constructing dynamical matrix in phonopy
             # fc of left indices with s1 == self._s2p_map[ s1 ] are
             # only used.
             if s1 != self._s2p_map[s1]:
@@ -1091,19 +1123,21 @@ class DynamicalMatrixWang(DynamicalMatrixNAC):
 
 
 def get_dynamical_matrix(
-    fc2,
+    fc2: NDArray[np.double],
     supercell: PhonopyAtoms,
     primitive: Primitive,
-    nac_params=None,
-    frequency_scale_factor=None,
-    decimals=None,
-    log_level=0,
-    use_openmp=False,
-):
+    nac_params: NacParams | None = None,
+    frequency_scale_factor: float | None = None,
+    decimals: int | None = None,
+    hermitianize: bool = True,
+    log_level: int = 0,
+    use_openmp: bool = False,
+    lang: Literal["C", "Rust"] = "Rust",
+) -> DynamicalMatrix | DynamicalMatrixGL | DynamicalMatrixWang:
     """Return dynamical matrix.
 
     The instance of a class inherited from DynamicalMatrix will be returned
-    depending on paramters.
+    depending on parameters.
 
     """
     if frequency_scale_factor is None:
@@ -1117,7 +1151,9 @@ def get_dynamical_matrix(
             primitive,
             _fc2,
             decimals=decimals,
+            hermitianize=hermitianize,
             use_openmp=use_openmp,
+            lang=lang,
         )
     else:
         if "method" not in nac_params:
@@ -1125,7 +1161,7 @@ def get_dynamical_matrix(
         else:
             method = nac_params["method"]
 
-        DM_cls: Union[Type[DynamicalMatrixGL], Type[DynamicalMatrixWang]]
+        DM_cls: type[DynamicalMatrixGL] | type[DynamicalMatrixWang]
         if method == "wang":
             DM_cls = DynamicalMatrixWang
         else:
@@ -1135,44 +1171,356 @@ def get_dynamical_matrix(
             primitive,
             _fc2,
             decimals=decimals,
+            hermitianize=hermitianize,
             log_level=log_level,
             use_openmp=use_openmp,
+            lang=lang,
         )
         dm.nac_params = nac_params
     return dm
 
 
-def run_dynamical_matrix_solver_c(
-    dm: Union[DynamicalMatrix, DynamicalMatrixWang, DynamicalMatrixGL],
-    qpoints,
-    nac_q_direction: Optional[np.ndarray] = None,
-    is_nac: Optional[bool] = None,
-):
-    """Bulid and solve dynamical matrices on grid in C-API.
+def get_dynamical_matrices_at_qpoints(
+    dm: DynamicalMatrix | DynamicalMatrixWang | DynamicalMatrixGL,
+    qpoints: NDArray[np.double],
+    nac_q_direction: NDArray[np.double] | None = None,
+    is_nac: bool | None = None,
+    hermitianize: bool = True,
+    lang: Literal["C", "Rust", "Python"] | None = None,
+) -> NDArray[np.cdouble]:
+    """Build dynamical matrices at the given q-points.
 
-    If dynamical matrices at many qpoints are calculated, it is recommended not
-    to use this function one qpoint by one qpoint to avoid overhead in the
-    preparation steps.
+    Dispatches to the C or Rust backend based on ``dm.lang`` (or the
+    explicit ``lang`` override).  When many q-points need to be
+    processed, prefer this batched entry over one-q-at-a-time builds
+    so the preparation steps are amortized.
+
+    A pure-Python backend is available via ``lang="Python"`` for the
+    non-NAC case only.  It is a NumPy reference path that needs neither
+    the C extension nor ``phonors``; it is not selected by ``dm.lang``
+    and must be requested explicitly.
 
     Parameters
     ----------
     dm : DynamicalMatrix
         DynamicalMatrix instance.
-    qpoints : array_like,
-        q-points in crystallographic coordinates. shape=(n_qpoints, 3),
+    qpoints : array_like
+        q-points in crystallographic coordinates. shape=(n_qpoints, 3)
+        for batched build, or shape=(3,) for a single q-point (in which
+        case the leading axis is squeezed from the return value).
         dtype='double', order='C'
     nac_q_direction : array_like, optional
-        Direction of q from Gamma point given in reduced coordinates. This is
-        only activated when q-point->[0,0,0] case. For example, this is used for
-        q->[0,0,0] where approaching direction is known, e.g., band structure
-        calculation. Default is None.
+        Direction of q from Gamma point given in reduced coordinates.
+        This is only activated when q-point->[0,0,0] case. For example,
+        this is used for q->[0,0,0] where the approaching direction is
+        known, e.g., band-structure calculation. Default is None.
     is_nac : bool, optional
-        True if NAC is considered. Default is None. If None, it is determined
-        from dm.is_nac().
+        True if NAC is considered. Default is None. If None, it is
+        determined from ``isinstance(dm, DynamicalMatrixNAC)``.
+    hermitianize : bool, optional
+        Apply Hermitian symmetrization to each q-point block. Default
+        is True.
+    lang : {"C", "Rust", "Python"}, optional
+        Backend override.  When None (default), the value is inherited
+        from ``dm.lang``.  ``"Python"`` selects the pure-NumPy reference
+        backend (non-NAC only) and is never produced by ``dm.lang``.
+
+    Returns
+    -------
+    ndarray
+        Stacked dynamical matrices.  Shape ``(n_qpoints, num_band,
+        num_band)`` when ``qpoints`` is 2-D, or ``(num_band, num_band)``
+        when ``qpoints`` is 1-D.  ``dtype='cdouble'``.
 
     """
-    import phonopy._phonopy as phonoc
+    _lang = lang if lang is not None else dm.lang
+    if _lang == "Python":
+        return get_dynamical_matrices_at_qpoints_py(
+            dm,
+            qpoints,
+            nac_q_direction=nac_q_direction,
+            is_nac=is_nac,
+            hermitianize=hermitianize,
+        )
+    if _lang == "Rust":
+        return get_dynamical_matrices_at_qpoints_rust(
+            dm,
+            qpoints,
+            nac_q_direction=nac_q_direction,
+            is_nac=is_nac,
+            hermitianize=hermitianize,
+        )
+    return get_dynamical_matrices_at_qpoints_c(
+        dm,
+        qpoints,
+        nac_q_direction=nac_q_direction,
+        is_nac=is_nac,
+        hermitianize=hermitianize,
+    )
 
+
+def get_dynamical_matrices_at_qpoints_c(
+    dm: DynamicalMatrix | DynamicalMatrixWang | DynamicalMatrixGL,
+    qpoints: NDArray[np.double],
+    nac_q_direction: NDArray[np.double] | None = None,
+    is_nac: bool | None = None,
+    hermitianize: bool = True,
+) -> NDArray[np.cdouble]:
+    """C backend for ``get_dynamical_matrices_at_qpoints``."""
+    import phonopy._phonopy as phonoc  # type: ignore
+
+    log_dispatch("C", "get_dynamical_matrices_at_qpoints_c")
+
+    args = _prepare_dynmat_qpoints_args(dm, qpoints, nac_q_direction, is_nac)
+    dynmat = np.zeros(
+        (args.qpoints.shape[0], args.num_band, args.num_band),
+        dtype="cdouble",
+        order="C",
+    )
+    phonoc.dynamical_matrices_with_dd_openmp_over_qpoints(
+        dynmat.view(dtype="double"),
+        args.qpoints,
+        args.fc,
+        args.svecs,
+        args.multi,
+        args.positions,
+        args.masses,
+        args.s2p,
+        args.p2s,
+        args.nac_q_direction,
+        args.born,
+        args.dielectric,
+        args.rec_lattice,
+        args.nac_factor,
+        args.dd_q0,
+        args.G_list,
+        args.Lambda,
+        args.is_nac * 1,
+        args.is_nac_q_zero * 1,
+        args.use_Wang_NAC * 1,
+        hermitianize * 1,
+    )
+    return dynmat[0] if args.qpoints_ndim == 1 else dynmat
+
+
+def get_dynamical_matrices_at_qpoints_rust(
+    dm: DynamicalMatrix | DynamicalMatrixWang | DynamicalMatrixGL,
+    qpoints: NDArray[np.double],
+    nac_q_direction: NDArray[np.double] | None = None,
+    is_nac: bool | None = None,
+    hermitianize: bool = True,
+) -> NDArray[np.cdouble]:
+    """Rust backend for ``get_dynamical_matrices_at_qpoints``."""
+    import phonors  # type: ignore[import-untyped]
+
+    log_dispatch("Rust", "get_dynamical_matrices_at_qpoints_rust")
+
+    args = _prepare_dynmat_qpoints_args(dm, qpoints, nac_q_direction, is_nac)
+    dynmat = np.zeros(
+        (args.qpoints.shape[0], args.num_band, args.num_band),
+        dtype="cdouble",
+        order="C",
+    )
+    if args.is_nac and not args.use_Wang_NAC:
+        phonors.dynamical_matrices_at_qpoints_gonze(
+            dynmat,
+            args.qpoints,
+            args.fc,
+            args.svecs,
+            args.multi,
+            args.masses,
+            args.p2s,
+            args.s2p,
+            args.born,
+            args.dielectric,
+            args.rec_lattice,
+            args.positions,
+            args.dd_q0,
+            args.G_list,
+            args.nac_factor,
+            args.Lambda,
+            args.nac_q_direction if not args.is_nac_q_zero else None,
+            hermitianize,
+        )
+    else:
+        phonors.dynamical_matrices_at_qpoints(
+            dynmat,
+            args.qpoints,
+            args.fc,
+            args.svecs,
+            args.multi,
+            args.masses,
+            args.p2s,
+            args.s2p,
+            args.born if args.use_Wang_NAC else None,
+            args.dielectric if args.use_Wang_NAC else None,
+            args.rec_lattice if args.use_Wang_NAC else None,
+            args.nac_q_direction
+            if (args.use_Wang_NAC and not args.is_nac_q_zero)
+            else None,
+            args.nac_factor,
+            hermitianize,
+        )
+    return dynmat[0] if args.qpoints_ndim == 1 else dynmat
+
+
+def get_dynamical_matrices_at_qpoints_py(
+    dm: DynamicalMatrix | DynamicalMatrixWang | DynamicalMatrixGL,
+    qpoints: NDArray[np.double],
+    nac_q_direction: NDArray[np.double] | None = None,
+    is_nac: bool | None = None,
+    hermitianize: bool = True,
+) -> NDArray[np.cdouble]:
+    """Pure-Python (NumPy) backend for ``get_dynamical_matrices_at_qpoints``.
+
+    This reference path needs neither the C extension nor ``phonors``.
+    It supports the non-NAC case only; a NAC input raises
+    ``NotImplementedError``.  Each q-point is delegated to the per-q
+    kernel ``DynamicalMatrix._run_py_dynamical_matrix``, which handles
+    both full and compact force constants.
+
+    """
+    log_dispatch("Python", "get_dynamical_matrices_at_qpoints_py")
+
+    _is_nac = isinstance(dm, DynamicalMatrixNAC) if is_nac is None else is_nac
+    if _is_nac:
+        raise NotImplementedError(
+            "The Python backend of get_dynamical_matrices_at_qpoints supports "
+            "the non-NAC case only."
+        )
+
+    _qpoints = np.array(qpoints, dtype="double", order="C")
+    qpoints_ndim = _qpoints.ndim
+    _qpoints = _qpoints.reshape(-1, 3)
+
+    dynmat = np.array(
+        [dm._run_py_dynamical_matrix(q, hermitianize=hermitianize) for q in _qpoints]
+    )
+    return dynmat[0] if qpoints_ndim == 1 else dynmat
+
+
+def diagonalize_dynamical_matrices(
+    dynmat: NDArray[np.cdouble],
+    with_eigenvectors: bool = True,
+    lang: Literal["C", "Rust"] | None = None,
+) -> tuple[NDArray[np.double], NDArray[np.cdouble] | None]:
+    """Diagonalize a batch of Hermitian dynamical matrices.
+
+    Numerically a drop-in for ``numpy.linalg.eigh`` / ``numpy.linalg.eigvalsh``
+    over a stack of Hermitian matrices.  Returns raw eigenvalues (ascending
+    per q-point) and, when requested, eigenvectors stored as columns
+    (``eigenvectors[q, component, band]``), matching ``numpy.linalg.eigh``.
+    The ``sqrt`` / sign / unit conversion to phonon frequencies is left to
+    the caller.
+
+    When ``phonors`` is available the batched Rust kernel
+    ``phonors.eigvalsh_batch`` is used (single-threaded per matrix, parallel
+    over q-points); otherwise NumPy is used.
+
+    Parameters
+    ----------
+    dynmat : ndarray
+        Stacked Hermitian dynamical matrices.
+        shape=(n_qpoints, num_band, num_band), dtype='cdouble', order='C'
+    with_eigenvectors : bool, optional
+        Return eigenvectors in addition to eigenvalues. Default is True.
+    lang : {"C", "Rust"}, optional
+        Backend override.  ``"Rust"`` selects ``phonors.eigvalsh_batch``
+        (falling back to NumPy when ``phonors`` is absent); ``"C"`` forces
+        the NumPy path.  When None (default), the Rust kernel is used if
+        ``phonors`` is importable.
+
+    Returns
+    -------
+    eigenvalues : ndarray
+        shape=(n_qpoints, num_band), dtype='double'.  Ascending per q-point.
+    eigenvectors : ndarray or None
+        shape=(n_qpoints, num_band, num_band), dtype='cdouble', order='C'
+        when ``with_eigenvectors`` is True; otherwise None.
+
+    """
+    use_rust = have_phonors() if lang != "C" else False
+    if use_rust:
+        return _diagonalize_dynamical_matrices_rust(dynmat, with_eigenvectors)
+    return _diagonalize_dynamical_matrices_np(dynmat, with_eigenvectors)
+
+
+def _diagonalize_dynamical_matrices_rust(
+    dynmat: NDArray[np.cdouble],
+    with_eigenvectors: bool,
+) -> tuple[NDArray[np.double], NDArray[np.cdouble] | None]:
+    """Rust backend for ``diagonalize_dynamical_matrices``."""
+    import phonors  # type: ignore[import-untyped]
+
+    log_dispatch("Rust", "diagonalize_dynamical_matrices_rust")
+
+    dynmat = np.ascontiguousarray(dynmat, dtype="cdouble")
+    n_qpoints, num_band = dynmat.shape[0], dynmat.shape[1]
+    eigenvalues = np.zeros((n_qpoints, num_band), dtype="double", order="C")
+    if not with_eigenvectors:
+        # Values-only kernel skips the eigenvector computation and buffer.
+        phonors.eigvalsh_values_batch(dynmat, eigenvalues)
+        return eigenvalues, None
+    eigenvectors = np.zeros((n_qpoints, num_band, num_band), dtype="cdouble", order="C")
+    phonors.eigvalsh_batch(dynmat, eigenvalues, eigenvectors)
+    return eigenvalues, eigenvectors
+
+
+def _diagonalize_dynamical_matrices_np(
+    dynmat: NDArray[np.cdouble],
+    with_eigenvectors: bool,
+) -> tuple[NDArray[np.double], NDArray[np.cdouble] | None]:
+    """NumPy backend for ``diagonalize_dynamical_matrices``."""
+    log_dispatch("Python", "diagonalize_dynamical_matrices_np")
+
+    if with_eigenvectors:
+        eigenvalues, eigenvectors = np.linalg.eigh(dynmat)
+        return (
+            np.ascontiguousarray(eigenvalues.real, dtype="double"),
+            np.ascontiguousarray(eigenvectors, dtype="cdouble"),
+        )
+    eigenvalues = np.linalg.eigvalsh(dynmat)
+    return np.ascontiguousarray(eigenvalues.real, dtype="double"), None
+
+
+@dataclasses.dataclass
+class _DynmatQpointsArgs:
+    qpoints: NDArray[np.double]
+    qpoints_ndim: int
+    fc: NDArray[np.double]
+    svecs: NDArray[np.double]
+    multi: NDArray[np.int64]
+    masses: NDArray[np.double]
+    rec_lattice: NDArray[np.double]
+    positions: NDArray[np.double]
+    born: NDArray[np.double]
+    nac_factor: float
+    dielectric: NDArray[np.double]
+    nac_q_direction: NDArray[np.double]
+    is_nac_q_zero: bool
+    is_nac: bool
+    use_Wang_NAC: bool
+    dd_q0: NDArray[np.double]
+    G_list: NDArray[np.double]
+    Lambda: float
+    p2s: NDArray[np.int64]
+    s2p: NDArray[np.int64]
+    num_band: int
+
+
+def _prepare_dynmat_qpoints_args(
+    dm: DynamicalMatrix | DynamicalMatrixWang | DynamicalMatrixGL,
+    qpoints: NDArray[np.double],
+    nac_q_direction: NDArray[np.double] | None,
+    is_nac: bool | None,
+) -> _DynmatQpointsArgs:
+    """Build the shared argument bundle consumed by both backends.
+
+    Handles q-points reshaping, NAC mode detection (no NAC / Wang / Gonze),
+    Gonze short-range fc retrieval, p2s/s2p mapping, and the dummy
+    arrays that the C kernel signature requires when NAC is off.
+
+    """
     if (
         isinstance(qpoints, np.ndarray)
         and qpoints.dtype == np.dtype("double")
@@ -1187,7 +1535,7 @@ def run_dynamical_matrix_solver_c(
     _qpoints = _qpoints.reshape(-1, 3)
 
     if is_nac is None:
-        _is_nac = dm.is_nac()
+        _is_nac = isinstance(dm, DynamicalMatrixNAC)
     else:
         _is_nac = is_nac
 
@@ -1195,75 +1543,83 @@ def run_dynamical_matrix_solver_c(
         svecs,
         multi,
         masses,
-        rec_lattice,  # column vectors
-        positions,  # primitive cell positions
+        rec_lattice,
+        positions,
         born,
         nac_factor,
         dielectric,
     ) = _extract_params(dm)
 
     use_Wang_NAC = False
-    if _is_nac and dm.nac_method == "gonze":
-        gonze_nac_dataset = dm.Gonze_nac_dataset
-        if gonze_nac_dataset[0] is None:
-            dm.make_Gonze_nac_dataset()
-            gonze_nac_dataset = dm.Gonze_nac_dataset
-        (
-            gonze_fc,  # fc where the dipole-diple contribution is removed.
-            dd_q0,  # second term of dipole-dipole expression.
-            G_cutoff,  # Cutoff radius in reciprocal space. This will not be used.
-            G_list,  # List of G points where d-d interactions are integrated.
-            Lambda,
-        ) = gonze_nac_dataset  # Convergence parameter
-        fc = gonze_fc
+    if _is_nac:
+        if isinstance(dm, DynamicalMatrixGL):
+            if dm.short_range_force_constants is None:
+                dm.make_Gonze_nac_dataset()
+            (gonze_fc, dd_q0, _G_cutoff, G_list, Lambda) = dm.Gonze_nac_dataset
+            fc = gonze_fc
+        elif isinstance(dm, DynamicalMatrixWang):
+            use_Wang_NAC = True
+            dd_q0 = np.zeros((len(positions), 3, 3), dtype="double", order="C")
+            G_list = np.zeros((1, 3), dtype="double", order="C")
+            Lambda = 0.0
+            fc = dm.force_constants
+        else:  # pragma: no cover - DynamicalMatrixNAC base, never instantiated
+            dd_q0 = np.zeros((len(positions), 3, 3), dtype="double", order="C")
+            G_list = np.zeros((1, 3), dtype="double", order="C")
+            Lambda = 0.0
+            fc = dm.force_constants
     else:
-        dd_q0 = np.zeros(2)  # dummy value
-        G_list = np.zeros(3)  # dummy value
-        Lambda = 0.0  # dummy value
+        dd_q0 = np.zeros((len(positions), 3, 3), dtype="double", order="C")
+        G_list = np.zeros((1, 3), dtype="double", order="C")
+        Lambda = 0.0
         fc = dm.force_constants
-        use_Wang_NAC = _is_nac and dm.nac_method == "wang"
 
     if nac_q_direction is None:
         is_nac_q_zero = True
-        _nac_q_direction = np.zeros(3)  # dummy variable
+        _nac_q_direction = np.zeros(3, dtype="double")
     else:
         is_nac_q_zero = False
         _nac_q_direction = np.array(nac_q_direction, dtype="double")
 
     p2s, s2p = _get_fc_elements_mapping(dm, fc)
 
-    dtype_complex = "c%d" % (np.dtype("double").itemsize * 2)
-    dynmat = np.zeros((len(qpoints), len(p2s) * 3, len(p2s) * 3), dtype=dtype_complex)
-    phonoc.dynamical_matrices_with_dd_openmp_over_qpoints(
-        dynmat.view(dtype="double"),
-        _qpoints,
-        fc,
-        svecs,
-        multi,
-        positions,
-        masses,
-        s2p,
-        p2s,
-        _nac_q_direction,
-        born,
-        dielectric,
-        rec_lattice,
-        nac_factor,
-        dd_q0,
-        G_list,
-        Lambda,
-        _is_nac * 1,
-        is_nac_q_zero * 1,
-        use_Wang_NAC * 1,  # use_Wang_NAC
+    return _DynmatQpointsArgs(
+        qpoints=_qpoints,
+        qpoints_ndim=qpoints_ndim,
+        fc=fc,
+        svecs=svecs,
+        multi=multi,
+        masses=masses,
+        rec_lattice=rec_lattice,
+        positions=positions,
+        born=born,
+        nac_factor=nac_factor,
+        dielectric=dielectric,
+        nac_q_direction=_nac_q_direction,
+        is_nac_q_zero=is_nac_q_zero,
+        is_nac=_is_nac,
+        use_Wang_NAC=use_Wang_NAC,
+        dd_q0=dd_q0,
+        G_list=G_list,
+        Lambda=Lambda,
+        p2s=p2s,
+        s2p=s2p,
+        num_band=len(p2s) * 3,
     )
 
-    if qpoints_ndim == 1:
-        return dynmat[0]
-    else:
-        return dynmat
 
-
-def _extract_params(dm: Union[DynamicalMatrix, DynamicalMatrixNAC]):
+def _extract_params(
+    dm: DynamicalMatrix | DynamicalMatrixNAC,
+) -> tuple[
+    NDArray[np.double],
+    NDArray[np.int64],
+    NDArray[np.double],
+    NDArray[np.double],
+    NDArray[np.double],
+    NDArray[np.double],
+    float,
+    NDArray[np.double],
+]:
     svecs, multi = dm.primitive.get_smallest_vectors()
     if dm.primitive.store_dense_svecs:
         _svecs = svecs
@@ -1271,10 +1627,10 @@ def _extract_params(dm: Union[DynamicalMatrix, DynamicalMatrixNAC]):
     else:
         _svecs, _multi = sparse_to_dense_svecs(svecs, multi)
 
-    masses = dm.primitive.masses
+    masses = dm.normalization_masses
     rec_lattice = np.array(np.linalg.inv(dm.primitive.cell), dtype="double", order="C")
     positions = dm.primitive.positions
-    if dm.is_nac():
+    if isinstance(dm, DynamicalMatrixNAC):
         born = dm.born
         nac_factor = float(dm.nac_factor)
         dielectric = dm.dielectric_constant
@@ -1295,15 +1651,17 @@ def _extract_params(dm: Union[DynamicalMatrix, DynamicalMatrixNAC]):
     )
 
 
-def _get_fc_elements_mapping(dm: DynamicalMatrix, fc: np.ndarray):
+def _get_fc_elements_mapping(
+    dm: DynamicalMatrix, fc: NDArray[np.double]
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
     p2s_map = dm.primitive.p2s_map
     s2p_map = dm.primitive.s2p_map
     if fc.shape[0] == fc.shape[1]:  # full fc
-        return np.array(p2s_map, dtype="int_"), np.array(s2p_map, dtype="int_")
+        return np.array(p2s_map, dtype="int64"), np.array(s2p_map, dtype="int64")
     else:  # compact fc
         primitive = dm.primitive
         p2p_map = primitive.p2p_map
         s2pp_map = np.array(
-            [p2p_map[s2p_map[i]] for i in range(len(s2p_map))], dtype="int_"
+            [p2p_map[s2p_map[i]] for i in range(len(s2p_map))], dtype="int64"
         )
-        return np.arange(len(p2s_map), dtype="int_"), s2pp_map
+        return np.arange(len(p2s_map), dtype="int64"), s2pp_map

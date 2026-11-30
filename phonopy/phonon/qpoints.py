@@ -1,52 +1,33 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Phonon calculation at specific q-points."""
 
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+from __future__ import annotations
 
-import warnings
-from typing import Optional, Union
+import os
+from collections.abc import Sequence
+from typing import Literal, TypedDict
 
 import numpy as np
+from numpy.typing import NDArray
 
 from phonopy.harmonic.dynamical_matrix import (
     DynamicalMatrix,
     DynamicalMatrixNAC,
-    run_dynamical_matrix_solver_c,
+    diagonalize_dynamical_matrices,
+    get_dynamical_matrices_at_qpoints,
 )
 from phonopy.phonon.group_velocity import GroupVelocity
+from phonopy.physical_units import get_physical_units
 from phonopy.structure.cells import Primitive
-from phonopy.units import VaspToTHz
+
+
+class QpointsDict(TypedDict):
+    """Return type of Phonopy.get_qpoints_dict."""
+
+    frequencies: NDArray[np.double]
+    eigenvectors: NDArray[np.cdouble] | None
+    group_velocities: NDArray[np.double] | None
+    dynamical_matrices: NDArray[np.cdouble] | None
 
 
 class QpointsPhonon:
@@ -54,15 +35,18 @@ class QpointsPhonon:
 
     Attributes
     ----------
+    qpoints : ndarray
+        q-points in reduced coordinates of reciprocal lattice.
+        shape=(qpoints, 3), dtype='double'
     frequencies : ndarray
-        Phonon frequencies. Imaginary frequenies are represented by
-        negative real numbers. Unit conversion factor is multipled.
+        Phonon frequencies. Imaginary frequencies are represented by
+        negative real numbers. Unit conversion factor is multiplied.
         shape=(qpoints, bands), dtype='double'
     eigenvectors : ndarray
         Phonon eigenvectors. None when with_eigenvectors=False.
         shape=(qpoints, bands, bands), dtype='complex'
     eigenvalues : ndarray
-        Phonon eigenvvalues. Unit conversion factor is not multipled.
+        Phonon eigenvvalues. Unit conversion factor is not multiplied.
         shape=(qpoints, bands), dtype='double'
     group_velocities : ndarray
         Phonon group velocities. None if group velocities are not
@@ -76,15 +60,46 @@ class QpointsPhonon:
 
     def __init__(
         self,
-        qpoints,
-        dynamical_matrix: Union[DynamicalMatrix, DynamicalMatrixNAC],
-        nac_q_direction=None,
-        with_eigenvectors=False,
-        group_velocity=None,
-        with_dynamical_matrices=False,
-        factor=VaspToTHz,
-    ):
-        """Init method."""
+        qpoints: Sequence[Sequence[float]]
+        | Sequence[NDArray[np.double]]
+        | NDArray[np.double],
+        dynamical_matrix: DynamicalMatrix | DynamicalMatrixNAC,
+        nac_q_direction: Sequence[float] | NDArray[np.double] | None = None,
+        with_eigenvectors: bool = False,
+        group_velocity: GroupVelocity | None = None,
+        with_dynamical_matrices: bool = False,
+        factor: float | None = None,
+        lang: Literal["C", "Rust"] | None = None,
+    ) -> None:
+        """Init method.
+
+        Parameters
+        ----------
+        qpoints : ndarray
+            q-points in reduced coordinates of reciprocal lattice.
+            shape=(N, 3), dtype='double'
+        dynamical_matrix : DynamicalMatrix or DynamicalMatrixNAC
+            Dynamical matrix calculator.
+        nac_q_direction : ndarray, optional
+            Direction of q-vector approaching to Gamma point in reduced
+            coordinates of reciprocal lattice. Used for NAC correction.
+            shape=(3,), dtype='double'. Default is None.
+        with_eigenvectors : bool, optional
+            Flag whether eigenvectors are calculated or not. Default is False.
+        group_velocity : GroupVelocity, optional
+            Group velocity calculator. Default is None.
+        with_dynamical_matrices : bool, optional
+            Flag whether dynamical matrices are stored or not. Default is False.
+        factor : float, optional
+            Unit conversion factor for phonon frequencies. Default is
+            DefaultToTHz of the physical units.
+        lang : Literal["C", "Rust"], optional
+            Backend for the batched dynamical-matrix build.  When None
+            (default) the value is inherited from
+            ``dynamical_matrix.lang``; pass an explicit string to
+            override.
+
+        """
         primitive: Primitive = dynamical_matrix.primitive
         self._natom = len(primitive)
         self._masses = primitive.masses
@@ -92,103 +107,109 @@ class QpointsPhonon:
         self._positions = primitive.scaled_positions
         self._lattice = primitive.cell
 
-        self._qpoints = qpoints
+        self._qpoints = np.asarray(qpoints, dtype="double", order="C")
         self._dynamical_matrix = dynamical_matrix
-        self._nac_q_direction = nac_q_direction
+        self._lang: Literal["C", "Rust"] = (
+            lang if lang is not None else dynamical_matrix.lang
+        )
+        self._nac_q_direction = (
+            np.array(nac_q_direction, dtype="double")
+            if nac_q_direction is not None
+            else None
+        )
         self._with_eigenvectors = with_eigenvectors
-        self._gv_obj: Optional[GroupVelocity] = group_velocity
+        self._gv_obj: GroupVelocity | None = group_velocity
         self._with_dynamical_matrices = with_dynamical_matrices
-        self._factor = factor
+        if factor is None:
+            self._factor = get_physical_units().DefaultToTHz
+        else:
+            self._factor = factor
 
-        self._group_velocities = None
-        self._eigenvectors = None
-        self._eigenvalues = None
-        self._frequencies = None
-        self._dynamical_matrices = None
+        self._group_velocities: NDArray[np.double] | None = None
+        self._eigenvectors: NDArray[np.cdouble] | None = None
+        self._eigenvalues: NDArray[np.double]
+        self._frequencies: NDArray[np.double]
+        self._dynamical_matrices: NDArray[np.cdouble] | None = None
 
         self._run()
 
     @property
-    def frequencies(self):
+    def qpoints(self) -> NDArray[np.double]:
+        """Return q-points in reduced coordinates of reciprocal lattice."""
+        return self._qpoints
+
+    @property
+    def frequencies(self) -> NDArray[np.double]:
         """Return frequencies."""
         return self._frequencies
 
-    def get_frequencies(self):
-        """Return frequencies."""
-        warnings.warn(
-            "QpointsPhonon.get_frequencies() is deprecated. Use frequencies instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.frequencies
-
     @property
-    def eigenvalues(self):
+    def eigenvalues(self) -> NDArray[np.double]:
         """Return eigenvalues."""
         return self._eigenvalues
 
     @property
-    def eigenvectors(self):
+    def eigenvectors(self) -> NDArray[np.cdouble] | None:
         """Return eigenvectors."""
         return self._eigenvectors
 
-    def get_eigenvectors(self):
-        """Return eigenvectors."""
-        warnings.warn(
-            "QpointsPhonon.get_eigenvectors() is deprecated. Use eigenvectors instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.eigenvectors
-
     @property
-    def group_velocities(self):
+    def group_velocities(self) -> NDArray[np.double] | None:
         """Return group velocities."""
         return self._group_velocities
 
-    def get_group_velocities(self):
-        """Return group velocities."""
-        warnings.warn(
-            "QpointsPhonon.get_group_velocities() is deprecated. "
-            "Use group_velocities instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.group_velocities
-
     @property
-    def dynamical_matrices(self):
+    def dynamical_matrices(self) -> NDArray[np.cdouble] | None:
         """Return DynamicalMatrix class instance."""
         return self._dynamical_matrices
 
-    def write_hdf5(self, filename="qpoints.hdf5"):
+    def write_hdf5(
+        self,
+        filename: str | os.PathLike = "qpoints.hdf5",
+        compression: Literal["gzip", "lzf"] | int | None = None,
+    ) -> None:
         """Write results in hdf5."""
         import h5py
 
         with h5py.File(filename, "w") as w:
-            w.create_dataset("qpoint", data=self._qpoints)
-            w.create_dataset("frequency", data=self._frequencies)
+            w.create_dataset("reciprocal_lattice", data=np.linalg.inv(self._lattice.T))
+            w.create_dataset("masses", data=self._masses)
+            w.create_dataset("qpoint", data=self._qpoints, compression=compression)
+            w.create_dataset(
+                "frequency", data=self._frequencies, compression=compression
+            )
             if self._with_eigenvectors:
-                w.create_dataset("eigenvector", data=self._eigenvectors)
+                w.create_dataset(
+                    "eigenvector", data=self._eigenvectors, compression=compression
+                )
             if self._group_velocities is not None:
-                w.create_dataset("group_velocity", data=self._group_velocities)
+                w.create_dataset(
+                    "group_velocity",
+                    data=self._group_velocities,
+                    compression=compression,
+                )
             if self._with_dynamical_matrices:
-                w.create_dataset("dynamical_matrix", data=self._dynamical_matrices)
+                w.create_dataset(
+                    "dynamical_matrix",
+                    data=self._dynamical_matrices,
+                    compression=compression,
+                )
 
-    def write_yaml(self, filename="qpoints.yaml"):
+    def write_yaml(self, filename: str | os.PathLike = "qpoints.yaml") -> None:
         """Write results in yaml."""
         w = open(filename, "w")
         w.write("nqpoint: %-7d\n" % len(self._qpoints))
         w.write("natom:   %-7d\n" % self._natom)
         rec_lattice = np.linalg.inv(self._lattice)  # column vectors
         w.write("reciprocal_lattice:\n")
-        for vec, axis in zip(rec_lattice.T, ("a*", "b*", "c*")):
+        for vec, axis in zip(rec_lattice.T, ("a*", "b*", "c*"), strict=True):
             w.write("- [ %12.8f, %12.8f, %12.8f ] # %2s\n" % (tuple(vec) + (axis,)))
         w.write("phonon:\n")
 
         for i, q in enumerate(self._qpoints):
             w.write("- q-position: [ %12.7f, %12.7f, %12.7f ]\n" % tuple(q))
             if self._with_dynamical_matrices:
+                assert self._dynamical_matrices is not None
                 w.write("  dynamical_matrix:\n")
                 for row in self._dynamical_matrices[i]:
                     w.write("  - [ ")
@@ -211,6 +232,7 @@ class QpointsPhonon:
                     )
 
                 if self._with_eigenvectors:
+                    assert self._eigenvectors is not None
                     w.write("    eigenvector:\n")
                     for k in range(self._natom):
                         w.write("    - # atom %d\n" % (k + 1))
@@ -224,71 +246,32 @@ class QpointsPhonon:
                             )
             w.write("\n")
 
-    def _run(self):
-        import phonopy._phonopy as phonoc
-
+    def _run(self) -> None:
         if self._gv_obj is not None:
-            self._gv_obj.run(self._qpoints, perturbation=self._nac_q_direction)
+            self._gv_obj.run(
+                self._qpoints, degeneracy_lifting_direction=self._nac_q_direction
+            )
             self._group_velocities = self._gv_obj.group_velocities
 
-        if self._with_dynamical_matrices:
-            dynamical_matrices = []
-
-        num_band = self._natom * 3
-        num_qpoints = len(self._qpoints)
-        self._frequencies = np.zeros((num_qpoints, num_band), dtype="double")
-        self._eigenvalues = np.zeros((num_qpoints, num_band), dtype="double")
-        if phonoc.use_openmp():
-            dynmat = run_dynamical_matrix_solver_c(
-                self._dynamical_matrix, self._qpoints
-            )
-            eigenvectors = dynmat
-        elif self._with_eigenvectors:
-            dtype = "c%d" % (np.dtype("double").itemsize * 2)
-            eigenvectors = np.zeros(
-                (
-                    num_qpoints,
-                    num_band,
-                    num_band,
-                ),
-                dtype=dtype,
-                order="C",
-            )
-
-        for i, q in enumerate(self._qpoints):
-            if phonoc.use_openmp():
-                dm = dynmat[i]
-            else:
-                dm = self._get_dynamical_matrix(q)
-            if self._with_dynamical_matrices:
-                dynamical_matrices.append(dm)
-            if self._with_eigenvectors:
-                eigvals, eigvecs = np.linalg.eigh(dm)
-                eigenvectors[i] = eigvecs
-            else:
-                eigvals = np.linalg.eigvalsh(dm)
-            eigvals = eigvals.real
-            self._eigenvalues[i] = eigvals
-            self._frequencies[i] = (
-                np.sqrt(np.abs(eigvals)) * np.sign(eigvals) * self._factor
-            )
+        dynmat = get_dynamical_matrices_at_qpoints(
+            self._dynamical_matrix,
+            self._qpoints,
+            self._nac_q_direction,
+            lang=self._lang,
+        )
+        eigenvalues, eigenvectors = diagonalize_dynamical_matrices(
+            dynmat,
+            with_eigenvectors=self._with_eigenvectors,
+            lang=self._lang,
+        )
+        self._eigenvalues = eigenvalues
+        self._frequencies = np.ascontiguousarray(
+            np.sqrt(np.abs(eigenvalues)) * np.sign(eigenvalues) * self._factor,
+            dtype="double",
+        )
 
         if self._with_eigenvectors:
             self._eigenvectors = eigenvectors
 
-        dtype = "c%d" % (np.dtype("double").itemsize * 2)
         if self._with_dynamical_matrices:
-            self._dynamical_matrices = np.array(
-                dynamical_matrices, dtype=dtype, order="C"
-            )
-
-    def _get_dynamical_matrix(self, q):
-        if (
-            isinstance(self._dynamical_matrix, DynamicalMatrixNAC)
-            and self._nac_q_direction is not None
-            and (np.abs(q) < 1e-5).all()
-        ):
-            self._dynamical_matrix.run(q, q_direction=self._nac_q_direction)
-        else:
-            self._dynamical_matrix.run(q)
-        return self._dynamical_matrix.dynamical_matrix
+            self._dynamical_matrices = np.ascontiguousarray(dynmat, dtype="cdouble")

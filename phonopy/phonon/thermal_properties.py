@@ -1,146 +1,109 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Phonon thermal properties at constant volume."""
 
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+from __future__ import annotations
 
+import os
 import warnings
-from typing import Optional
+from collections.abc import Sequence
+from typing import Any, Literal, TypedDict
 
 import numpy as np
+from numpy.typing import NDArray
 
 from phonopy.phonon.mesh import Mesh
-from phonopy.units import EvTokJmol, Kb, THzToEv
+from phonopy.physical_units import get_physical_units
 
 
-def mode_cv(temp, freqs):  # freqs (eV)
-    """Return mode heat capacity.
+class ThermalPropertiesDict(TypedDict):
+    """Return type of Phonopy.get_thermal_properties_dict."""
 
-    Parameters
-    ----------
-    temp : float
-        Temperature in K.
-    freqs : float or ndarray
-        Phonon frequency in eV.
-
-    Returns
-    -------
-    float or ndarray
-        Mode heat capacity in eV/K.
-
-    """
-    x = freqs / Kb / temp
-    expVal = np.exp(x)
-    return Kb * x**2 * expVal / (expVal - 1.0) ** 2
+    temperatures: NDArray[np.double]
+    free_energy: NDArray[np.double]
+    entropy: NDArray[np.double]
+    heat_capacity: NDArray[np.double]
 
 
-def mode_F(temp, freqs):
-    """Return mode Helmholtz free energy.
+def bose_einstein_dist(
+    x: NDArray[np.double] | float, t: NDArray[np.double] | float
+) -> NDArray[np.double] | float:
+    """Return Bose-Einstein distribution.
 
     Parameters
     ----------
-    temp : float
-        Temperature in K.
-    freqs : float or ndarray
-        Phonon frequency in eV.
+    x : ndarray or float
+        Phonon frequencies in THz.
+    t : ndarray or float
+        Temperatures in K. The shapes of x and t have to be broadcastable.
 
     Returns
     -------
-    float or ndarray
-        Mode Helmholtz free energy in eV.
+    ndarray or float
+        Phonon occupation numbers. At t=0, the t -> 0 limit is returned, which
+        is zero for a positive frequency, -1 for a negative frequency, and nan
+        at zero frequency.
+
+    Raises
+    ------
+    ValueError
+        If t is negative.
 
     """
-    return Kb * temp * np.log(1.0 - np.exp((-freqs) / (Kb * temp))) + freqs / 2
-
-
-def mode_S(temp, freqs):
-    """Return mode entropy.
-
-    Parameters
-    ----------
-    temp : float
-        Temperature in K.
-    freqs : float or ndarray
-        Phonon frequency in eV.
-
-    Returns
-    -------
-    float or ndarray
-        Mode entropy in eV/K.
-
-    """
-    val = freqs / (2 * Kb * temp)
-    return 1 / (2 * temp) * freqs * np.cosh(val) / np.sinh(val) - Kb * np.log(
-        2 * np.sinh(val)
+    freqs, temps = np.broadcast_arrays(
+        np.asarray(x, dtype="double"), np.asarray(t, dtype="double")
     )
+    if (temps < 0).any():
+        raise ValueError(f"Temperature must not be negative, but {t} was given.")
+
+    n = np.where(freqs > 0, 0.0, np.where(freqs < 0, -1.0, np.nan))
+    is_finite_t = temps > 0
+    units = get_physical_units()
+    energy_ratio = (
+        np.abs(freqs[is_finite_t]) * units.THzToEv / (units.KB * temps[is_finite_t])
+    )
+    # exp(-y) / (1 - exp(-y)) equals 1 / (exp(y) - 1) for y >= 0, and exp(-y)
+    # does not overflow at low temperature. A negative frequency uses
+    # n(-y) = -1 - n(y), which keeps the argument of exp negative.
+    n_abs = np.exp(-energy_ratio) / -np.expm1(-energy_ratio)
+    n[is_finite_t] = np.where(freqs[is_finite_t] < 0, -1 - n_abs, n_abs)
+    return n[()]
 
 
-def mode_ZPE(temp, freqs):
-    """Return half of phonon frequency as mode zero point energy.
+class GammaAcousticWarning(UserWarning):
+    """Issued about the acoustic modes at Gamma in the thermal-property sums.
 
-    Parameters
-    ----------
-    temp :
-        Dummy parameter. This is not used.
-    freqs : float or ndarray
-        Phonon frequency in eV.
+    Also issued for the sums of the thermal displacements, for the second
+    case only.
 
-    Returns
-    -------
-    float or ndarray
-        Half of phonon frequency as mode zero point energy in eV.
-
-    """
-    return freqs / 2
-
-
-def mode_zero(temp, freqs):
-    """Return zero.
-
-    Parameters
-    ----------
-    temp :
-        Dummy parameter. This is not used.
-    freqs : float or ndarray
-        Dummy parameter. This is not used.
-
-    Returns
-    -------
-    float or ndarray
-        0 or an array of zero.
+    Two cases. The acoustic frequencies at Gamma are far from zero, which
+    means the force constants do not satisfy translational invariance. Or
+    ``exclude_gamma_acoustic`` is off and an acoustic mode at Gamma with a
+    frequency that should be zero is a small positive number, so it enters
+    the sums with a contribution that depends on that small value.
 
     """
-    return np.zeros_like(freqs)
+
+
+# Acoustic frequencies at Gamma above this, in THz, are reported as a sign
+# that the force constants break translational invariance.
+GAMMA_ACOUSTIC_LARGE_FREQUENCY = 0.1
+
+
+def gamma_acoustic_bands(mesh: Mesh) -> tuple[int | None, NDArray[np.int64] | None]:
+    """Return the index of Gamma in the mesh and the band indices of its acoustic modes.
+
+    The acoustic modes are the three modes at Gamma with the smallest
+    absolute frequencies. An imaginary mode is stored as a negative frequency,
+    so a large imaginary mode is not taken for an acoustic one. The pair is
+    ``(None, None)`` when the mesh does not contain Gamma.
+
+    """
+    index = mesh.gamma_index
+    if index is None:
+        return None, None
+    abs_frequencies = np.abs(mesh.frequencies[index])
+    acoustic_bands = np.sort(np.argsort(abs_frequencies)[:3])
+    return index, acoustic_bands
 
 
 class ThermalPropertiesBase:
@@ -149,56 +112,71 @@ class ThermalPropertiesBase:
     def __init__(
         self,
         mesh: Mesh,
-        cutoff_frequency=None,
-        pretend_real=False,
-        band_indices=None,
-        is_projection=False,
-    ):
+        cutoff_frequency: float | None = None,
+        pretend_real: bool = False,
+        band_indices: Sequence[Sequence[int]] | None = None,
+        classical: bool = False,
+        exclude_gamma_acoustic: bool = False,
+        lang: Literal["C", "Rust"] = "Rust",
+    ) -> None:
         """Init method.
 
         Note
         ----
         Physical unit of Phonon frequency is eV throughout this class, for
         which phonon frequencies and cutoff frequency are stored as class
-        instance variables by being transfomred to have eV unit.
+        instance variables by being transformed to have eV unit.
 
         Parameters
         ----------
          See Phonopy.run_thermal_properties().
 
         """
-        self._is_projection = is_projection
         self._band_indices = None
+        self._classical = classical
+        self._lang: Literal["C", "Rust"] = lang
 
         if cutoff_frequency is None or cutoff_frequency < 0:
             self._cutoff_frequency = 0.0
         else:
-            self._cutoff_frequency = cutoff_frequency * THzToEv
+            self._cutoff_frequency = cutoff_frequency * get_physical_units().THzToEv
 
         if band_indices is not None:
-            bi = np.hstack(band_indices).astype("intc")
+            bi = np.hstack(band_indices).astype("int64")  # type: ignore[arg-type]
             self._band_indices = bi
             self._frequencies = np.array(
                 mesh.frequencies[:, bi], dtype="double", order="C"
             )
-            if mesh.eigenvectors is not None:
-                self._eigenvectors = np.array(
-                    mesh.eigenvectors[:, :, bi], dtype="double", order="C"
-                )
         else:
             self._frequencies = mesh.frequencies
-            self._eigenvectors = mesh.eigenvectors
 
         if pretend_real:
             self._frequencies = abs(self._frequencies)
         self._frequencies = (
-            np.array(self._frequencies, dtype="double", order="C") * THzToEv
+            np.array(self._frequencies, dtype="double", order="C")
+            * get_physical_units().THzToEv
         )
         self._weights = mesh.weights
         self._num_modes = self._frequencies.shape[1] * self._weights.sum()
-        self._num_integrated_modes = np.sum(
-            self._weights * (self._frequencies > self._cutoff_frequency).sum(axis=1)
+
+        self._exclude_gamma_acoustic = exclude_gamma_acoustic
+        # Frequencies in eV of the acoustic modes at Gamma that enter the sums
+        # with exclude_gamma_acoustic off, and the weight of Gamma.
+        self._gamma_acoustic_included = np.zeros(0, dtype="double")
+        self._gamma_weight = 0
+        self._treat_gamma_acoustic(mesh)
+
+        # Precompute masked (frequency, weight) pairs once. The cutoff mask
+        # does not depend on temperature, so each thermal property reduces to a
+        # single weighted sum over the surviving modes (see
+        # _run_py_thermal_properties).
+        cond = self._frequencies > self._cutoff_frequency
+        self._masked_freqs = self._frequencies[cond]
+        weights_per_mode = np.broadcast_to(
+            self._weights[:, None], self._frequencies.shape
         )
+        self._masked_weights = np.array(weights_per_mode[cond], dtype="double")
+        self._num_integrated_modes = np.sum(self._weights * cond.sum(axis=1))
 
         self._num_formula_units = mesh.dynamical_matrix.primitive.Z
 
@@ -211,49 +189,89 @@ class ThermalPropertiesBase:
             self._num_integrated_modes = int(self._num_integrated_modes)
 
     @property
-    def cutoff_frequency(self):
+    def cutoff_frequency(self) -> float:
         """Return cutoff frequency in eV."""
         return self._cutoff_frequency
 
-    def run_free_energy(self, t):
-        """Calculate mode Helmholtz free energy in kJ/mol."""
-        if t > 0:
-            free_energy = self._calculate_thermal_property(mode_F, t)
-        else:
-            free_energy = self._calculate_thermal_property(mode_ZPE, None)
-        return free_energy / np.sum(self._weights) * EvTokJmol
+    @property
+    def exclude_gamma_acoustic(self) -> bool:
+        """Return whether the acoustic modes at Gamma are excluded from the sums."""
+        return self._exclude_gamma_acoustic
 
-    def run_heat_capacity(self, t):
-        """Calculate mode heat capacity in kJ/K/mol."""
-        if t > 0:
-            cv = self._calculate_thermal_property(mode_cv, t)
-        else:
-            cv = self._calculate_thermal_property(mode_zero, None)
-        return cv / np.sum(self._weights) * EvTokJmol
+    def _treat_gamma_acoustic(self, mesh: Mesh) -> None:
+        """Set the acoustic modes at Gamma to zero frequency, or record them.
 
-    def run_entropy(self, t):
-        """Calculate mode entropy in kJ/K/mol."""
-        if t > 0:
-            entropy = self._calculate_thermal_property(mode_S, t)
-        else:
-            entropy = self._calculate_thermal_property(mode_zero, None)
-        return entropy / np.sum(self._weights) * EvTokJmol
+        The frequencies of the three acoustic modes at Gamma should be zero.
+        The computed frequencies are, however, small numbers of either sign,
+        even after the force constants are symmetrized. Like the other modes,
+        one enters the sums when its frequency is larger than the cutoff. With
+        the default cutoff of zero, the signs of these small values decide
+        which of them enter, and a mode that enters adds about
+        kT ln(h nu / kT) divided by the number of grid points. With
+        ``exclude_gamma_acoustic``, the three frequencies are set to zero
+        here, so that they fail the cutoff and the zero-point sum in every
+        implementation. Only the copy used for the sums is changed; the mesh
+        keeps the computed frequencies.
 
-    def _calculate_thermal_property(self, func, t):
-        if not self._is_projection:
-            t_property = 0.0
-            for freqs, w in zip(self._frequencies, self._weights):
-                cond = freqs > self._cutoff_frequency
-                t_property += np.sum(func(t, freqs[cond])) * w
-            return t_property
+        """
+        index, bands = gamma_acoustic_bands(mesh)
+        if index is None or bands is None:
+            return
+        frequencies_thz = mesh.frequencies[index, bands]
+        if np.abs(frequencies_thz).max() > GAMMA_ACOUSTIC_LARGE_FREQUENCY:
+            warnings.warn(
+                "The acoustic frequencies at Gamma are "
+                + ", ".join(f"{f:.3e}" for f in frequencies_thz)
+                + " THz, far from zero. The force constants do not satisfy "
+                "translational invariance. Symmetrize them, e.g., by "
+                "Phonopy.symmetrize_force_constants(use_symfc_projector=True).",
+                GammaAcousticWarning,
+                stacklevel=4,
+            )
+
+        if self._band_indices is None:
+            columns = bands
         else:
-            t_property = np.zeros(len(self._frequencies[0]), dtype="double")
-            for freqs, eigvecs2, w in zip(
-                self._frequencies, np.abs(self._eigenvectors) ** 2, self._weights
-            ):
-                cond = freqs > self._cutoff_frequency
-                t_property += np.dot(eigvecs2[:, cond], func(t, freqs[cond])) * w
-            return t_property
+            columns = np.flatnonzero(np.isin(self._band_indices, bands))
+        if len(columns) == 0:
+            return
+
+        if self._exclude_gamma_acoustic:
+            self._frequencies[index, columns] = 0.0
+        else:
+            values = self._frequencies[index, columns]
+            self._gamma_acoustic_included = values[values > self._cutoff_frequency]
+            self._gamma_weight = int(self._weights[index])
+
+    def _warn_gamma_acoustic_included(
+        self, temperatures: NDArray[np.double] | None
+    ) -> None:
+        """Warn when acoustic modes at Gamma enter the sums, with what they add."""
+        if len(self._gamma_acoustic_included) == 0 or temperatures is None:
+            return
+        units = get_physical_units()
+        t_max = float(np.max(temperatures))
+        freqs = self._gamma_acoustic_included
+        if t_max > 0:
+            kt = units.KB * t_max
+            if self._classical:
+                fe_modes = kt * np.log(freqs / kt)
+            else:
+                fe_modes = kt * np.log(1 - np.exp(-freqs / kt)) + freqs / 2
+        else:
+            fe_modes = np.zeros_like(freqs) if self._classical else freqs / 2
+        added = fe_modes.sum() * self._gamma_weight / np.sum(self._weights)
+        warnings.warn(
+            f"{len(freqs)} acoustic mode(s) at Gamma, at "
+            + ", ".join(f"{f / units.THzToEv:.3e}" for f in freqs)
+            + " THz, entered the thermal-property sums. Their frequencies are "
+            "nearly zero, and they add "
+            f"{added:.3e} eV per unit cell to the free energy at {t_max:g} K. "
+            "Set exclude_gamma_acoustic=True (EXCLUDE_GAMMA_ACOUSTIC = .TRUE., "
+            "--exclude-gamma-acoustic) to exclude them.",
+            GammaAcousticWarning,
+            stacklevel=4,
+        )
 
 
 class ThermalProperties(ThermalPropertiesBase):
@@ -261,19 +279,21 @@ class ThermalProperties(ThermalPropertiesBase):
 
     def __init__(
         self,
-        mesh,
-        cutoff_frequency=None,
-        pretend_real=False,
-        band_indices=None,
-        is_projection=False,
-    ):
+        mesh: Mesh,
+        cutoff_frequency: float | None = None,
+        pretend_real: bool = False,
+        band_indices: Sequence[Sequence[int]] | None = None,
+        classical: bool = False,
+        exclude_gamma_acoustic: bool = False,
+        lang: Literal["C", "Rust"] = "Rust",
+    ) -> None:
         """Init method.
 
         Note
         ----
         Physical unit of Phonon frequency is eV throughout this class, for
         which phonon frequencies and cutoff frequency are stored as class
-        instance variables by being transfomred to have eV unit.
+        instance variables by being transformed to have eV unit.
 
         Parameters
         ----------
@@ -285,53 +305,49 @@ class ThermalProperties(ThermalPropertiesBase):
             cutoff_frequency=cutoff_frequency,
             pretend_real=pretend_real,
             band_indices=band_indices,
-            is_projection=is_projection,
+            classical=classical,
+            exclude_gamma_acoustic=exclude_gamma_acoustic,
+            lang=lang,
         )
         self._thermal_properties = None
         self._temperatures = None
         self._zero_point_energy = None
-        self._projected_thermal_properties = None
 
         zp_energy = 0.0
-        for freqs, w in zip(self._frequencies, self._weights):
-            positive_fs = np.extract(freqs > 0.0, freqs)
-            zp_energy += np.sum(positive_fs) * w / 2
-        self._zero_point_energy = zp_energy / np.sum(self._weights) * EvTokJmol
+        if classical:
+            self._zero_point_energy = 0.0
+        else:
+            for freqs, w in zip(self._frequencies, self._weights, strict=True):
+                positive_fs = np.extract(freqs > 0.0, freqs)
+                zp_energy += np.sum(positive_fs) * w / 2
+            self._zero_point_energy = (
+                zp_energy / np.sum(self._weights) * get_physical_units().EvTokJmol
+            )
 
     @property
-    def temperatures(self):
+    def temperatures(self) -> NDArray | None:
         """Setter and getter of temperatures in K."""
         return self._temperatures
 
     @temperatures.setter
-    def temperatures(self, temperatures):
+    def temperatures(self, temperatures: Sequence[float] | NDArray[np.double]) -> None:
         t_array = np.array(temperatures, dtype="double")
         self._temperatures = np.array(
             np.extract(np.invert(t_array < 0), t_array), dtype="double"
         )
 
-    def get_temperatures(self):
-        """Return temperatures."""
-        warnings.warn(
-            "ThermalProperties.get_temperatures is deprecated."
-            "Use temperatures attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.temperatures
-
-    def set_temperatures(self, temperatures):
-        """Set temperatures."""
-        warnings.warn(
-            "ThermalProperties.set_temperatures is deprecated."
-            "Use temperatures attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.temperatures = temperatures
-
     @property
-    def thermal_properties(self):
+    def thermal_properties(
+        self,
+    ) -> (
+        tuple[
+            NDArray[np.double],
+            NDArray[np.double],
+            NDArray[np.double],
+            NDArray[np.double],
+        ]
+        | None
+    ):
         """Return thermal properties.
 
         Returns
@@ -343,64 +359,62 @@ class ThermalProperties(ThermalPropertiesBase):
             Heat capacities. in J/K/mol.
 
         """
-        return self._thermal_properties
-
-    def get_thermal_properties(self):
-        """Return thermal properties."""
-        warnings.warn(
-            "ThermalProperties.get_thermal_properties is deprecated."
-            "Use thermal_properties attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.thermal_properties
+        return self._thermal_properties  # type: ignore[return-value]
 
     @property
-    def zero_point_energy(self):
-        """Return zero point energy in kJ/mol."""
-        return self._zero_point_energy
+    def free_energy(self) -> NDArray[np.double] | None:
+        """Return Helmholtz free energies in kJ/mol.
 
-    def get_zero_point_energy(self):
-        """Return zero point energy in kJ/mol."""
-        warnings.warn(
-            "ThermalProperties.get_zero_point_energy is deprecated."
-            "Use zero_point_energy attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.zero_point_energy
+        None is returned before running the calculation.
+
+        """
+        if self._thermal_properties is None:
+            return None
+        return self._thermal_properties[1]
 
     @property
-    def number_of_integrated_modes(self):
+    def entropy(self) -> NDArray[np.double] | None:
+        """Return entropies in J/K/mol.
+
+        None is returned before running the calculation.
+
+        """
+        if self._thermal_properties is None:
+            return None
+        return self._thermal_properties[2]
+
+    @property
+    def heat_capacity(self) -> NDArray[np.double] | None:
+        """Return heat capacities in J/K/mol.
+
+        None is returned before running the calculation.
+
+        """
+        if self._thermal_properties is None:
+            return None
+        return self._thermal_properties[3]
+
+    @property
+    def zero_point_energy(self) -> float | None:
+        """Return zero point energy in kJ/mol."""
+        return self._zero_point_energy  # type: ignore[return-value]
+
+    @property
+    def number_of_integrated_modes(self) -> int:
         """Return number of phonon modes integrated on mesh sampling grid."""
         return self._num_integrated_modes
 
-    def get_number_of_integrated_modes(self):
-        """Return number of phonon modes integrated on mesh sampling grid."""
-        warnings.warn(
-            "ThermalProperties.get_number_of_integrated_modes is "
-            "deprecated. Use number_of_integrated_modes attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.number_of_integrated_modes
-
     @property
-    def number_of_modes(self):
+    def number_of_modes(self) -> int:
         """Return total number of phonon modes on mesh sampling grid."""
         return self._num_modes
 
-    def get_number_of_modes(self):
-        """Return total number of phonon modes on mesh sampling grid."""
-        warnings.warn(
-            "ThermalProperties.get_number_of_modes is "
-            "deprecated. Use number_of_modes attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.number_of_modes
-
-    def set_temperature_range(self, t_min=None, t_max=None, t_step=None):
+    def set_temperature_range(
+        self,
+        t_min: float | None = None,
+        t_max: float | None = None,
+        t_step: float | None = None,
+    ) -> None:
         """Set temperature range where thermal properties are calculated."""
         if t_min is None:
             _t_min = 10
@@ -429,13 +443,13 @@ class ThermalProperties(ThermalPropertiesBase):
 
     def plot(
         self,
-        ax,
-        xlabel: Optional[str] = None,
-        ylabel: Optional[str] = None,
+        ax: Any,
+        xlabel: str | None = None,
+        ylabel: str | None = None,
         with_grid: bool = True,
         divide_by_Z: bool = False,
-        legend_style: Optional[str] = "normal",
-    ):
+        legend_style: str | None = "normal",
+    ) -> None:
         """Plot thermal properties using matplotlib.
 
         Parameters
@@ -468,7 +482,7 @@ class ThermalProperties(ThermalPropertiesBase):
         else:
             z_num = 1
 
-        temps, fe, entropy, cv = self._thermal_properties
+        temps, fe, entropy, cv = self._thermal_properties  # type: ignore[misc]
 
         ax.plot(temps, fe / z_num, "r-")
         ax.plot(temps, entropy / z_num, "b-")
@@ -502,8 +516,22 @@ class ThermalProperties(ThermalPropertiesBase):
         if ylabel is not None:
             ax.set_ylabel(ylabel)
 
-    def run(self, t_step=None, t_max=None, t_min=None, lang="C"):
-        """Run thermal property calculation."""
+    def run(
+        self,
+        t_step: float | None = None,
+        t_max: float | None = None,
+        t_min: float | None = None,
+        lang: Literal["C", "Python", "Rust"] | None = None,
+    ) -> None:
+        """Run thermal property calculation.
+
+        ``lang="Rust"`` is accepted for API consistency but routes to the
+        pure-Python implementation; the kernel is fast enough in numpy that
+        no Rust port exists.  When ``lang=None`` (default), the value is
+        taken from the ``lang`` argument passed at construction.
+
+        """
+        # REMOVE-AT-V5
         if t_step is not None or t_max is not None or t_min is not None:
             warnings.warn(
                 "keywords for this method are depreciated. "
@@ -514,77 +542,96 @@ class ThermalProperties(ThermalPropertiesBase):
             )
             self.set_temperature_range(t_min=t_min, t_max=t_max, t_step=t_step)
 
-        if lang == "C":
+        self._warn_gamma_acoustic_included(self._temperatures)
+        _lang = lang if lang is not None else self._lang
+        if _lang == "C":
             self._run_c_thermal_properties()
         else:
             self._run_py_thermal_properties()
 
-        if self._is_projection:
-            fe = []
-            entropy = []
-            cv = []
-            for t in self._temperatures:
-                fe.append(self.run_free_energy(t))
-                entropy.append(self.run_entropy(t) * 1000)
-                cv.append(self.run_heat_capacity(t) * 1000)
-
-            self._projected_thermal_properties = (
-                self._temperatures,
-                np.array(fe, dtype="double"),
-                np.array(entropy, dtype="double"),
-                np.array(cv, dtype="double"),
-            )
-
-    def write_yaml(self, filename="thermal_properties.yaml", volume=None):
+    def write_yaml(
+        self,
+        filename: str | os.PathLike = "thermal_properties.yaml",
+        volume: float | None = None,
+    ) -> None:
         """Write thermal properties in yaml file."""
         lines = self._get_tp_yaml_lines(volume=volume)
-        if self._is_projection:
-            lines += self._get_projected_tp_yaml_lines()
         with open(filename, "w") as w:
             w.write("\n".join(lines))
 
-    def _run_c_thermal_properties(self):
+    def _run_c_thermal_properties(self) -> None:
         import phonopy._phonopy as phonoc
 
-        props = np.zeros((len(self._temperatures), 3), dtype="double", order="C")
+        props = np.zeros((len(self._temperatures), 3), dtype="double", order="C")  # type: ignore[arg-type]
         phonoc.thermal_properties(
             props,
             self._temperatures,
             self._frequencies,
             self._weights,
             self._cutoff_frequency,
+            get_physical_units().KB,
+            self._classical,
         )
-        # for f, w in zip(self._frequencies, self._weights):
-        #     phonoc.thermal_properties(
-        #         props,
-        #         self._temperatures,
-        #         np.array(f, dtype='double', order='C')[None, :],
-        #         np.array([w], dtype='intc'),
-        #         cutoff_frequency)
 
         props /= np.sum(self._weights)
-        fe = props[:, 0] * EvTokJmol + self._zero_point_energy
-        entropy = props[:, 1] * EvTokJmol * 1000
-        cv = props[:, 2] * EvTokJmol * 1000
+        fe = props[:, 0] * get_physical_units().EvTokJmol + self._zero_point_energy  # type: ignore[operator]
+        entropy = props[:, 1] * get_physical_units().EvTokJmol * 1000
+        cv = props[:, 2] * get_physical_units().EvTokJmol * 1000
         self._thermal_properties = (self._temperatures, fe, entropy, cv)
 
-    def _run_py_thermal_properties(self):
-        fe = []
-        entropy = []
-        cv = []
-        for t in self._temperatures:
-            props = self._get_py_thermal_properties(t)
-            fe.append(props[0])
-            entropy.append(props[1] * 1000)
-            cv.append(props[2] * 1000)
+    def _run_py_thermal_properties(self) -> None:
+        # Free energy, entropy and heat capacity are computed over the whole
+        # (temperature x mode) grid at once, reusing the precomputed masked
+        # frequencies and weights. The per-mode formulas are inlined here so
+        # free energy / entropy / heat capacity can be evaluated in a single
+        # vectorized pass without a Python loop over temperatures.
+        temps = np.asarray(self._temperatures, dtype="double")
+        freqs = self._masked_freqs
+        weights = self._masked_weights
+        KB = get_physical_units().KB
+        EvTokJmol = get_physical_units().EvTokJmol
+        sumw = np.sum(self._weights)
+
+        fe = np.zeros(len(temps), dtype="double")
+        entropy = np.zeros(len(temps), dtype="double")
+        cv = np.zeros(len(temps), dtype="double")
+
+        # t = 0: free energy is the zero-point energy (quantum) or 0
+        # (classical); entropy and heat capacity vanish.
+        if not self._classical:
+            fe[temps <= 0] = np.dot(freqs / 2, weights)
+
+        # t > 0: evaluate in temperature blocks to bound peak memory (a single
+        # (n_temp, n_mode) array can be large for dense non-symmetric meshes).
+        pos_idx = np.flatnonzero(temps > 0)
+        block = max(1, 4_000_000 // max(1, freqs.size))
+        f = freqs[None, :]
+        for lo in range(0, len(pos_idx), block):
+            idx = pos_idx[lo : lo + block]
+            T = temps[idx][:, None]
+            if self._classical:
+                ln = np.log(f / (KB * T))
+                fe[idx] = (KB * T * ln) @ weights
+                entropy[idx] = (KB - KB * ln) @ weights
+                cv[idx] = KB * weights.sum()
+            else:
+                # exp(-x) underflows to 0 at low temperature; exp(x), cosh
+                # and sinh would overflow and give NaN.
+                x = f / (KB * T)
+                em = np.exp(-x)
+                om = -np.expm1(-x)
+                fe[idx] = (KB * T * np.log(om) + f / 2) @ weights
+                entropy[idx] = (KB * (x * em / om - np.log(om))) @ weights
+                cv[idx] = (KB * x**2 * em / om**2) @ weights
+
         self._thermal_properties = (
             self._temperatures,
-            np.array(fe, dtype="double"),
-            np.array(entropy, dtype="double"),
-            np.array(cv, dtype="double"),
+            fe / sumw * EvTokJmol,
+            entropy / sumw * EvTokJmol * 1000,
+            cv / sumw * EvTokJmol * 1000,
         )
 
-    def _get_tp_yaml_lines(self, volume=None):
+    def _get_tp_yaml_lines(self, volume: float | None = None) -> list[str]:
         lines = []
         lines.append("# Thermal properties / unit cell (natom)")
         lines.append("")
@@ -597,7 +644,14 @@ class ThermalProperties(ThermalPropertiesBase):
         lines.append("natom: %-5d" % (self._frequencies[0].shape[0] // 3))
         if volume is not None:
             lines.append("volume: %-20.10f" % volume)
-        lines.append("cutoff_frequency: %.5f" % (self._cutoff_frequency / THzToEv))
+        lines.append(
+            "cutoff_frequency: %.5f"
+            % (self._cutoff_frequency / get_physical_units().THzToEv)
+        )
+        lines.append(
+            "exclude_gamma_acoustic: %s"
+            % ("true" if self._exclude_gamma_acoustic else "false")
+        )
         lines.append("num_modes: %d" % self._num_modes)
         lines.append("num_integrated_modes: %d" % self._num_integrated_modes)
         if self._band_indices is not None:
@@ -611,8 +665,8 @@ class ThermalProperties(ThermalPropertiesBase):
         lines.append("zero_point_energy: %15.7f" % self._zero_point_energy)
         lines.append("")
         lines.append("thermal_properties:")
-        temperatures, fe, entropy, cv = self._thermal_properties
-        for i, t in enumerate(temperatures):
+        temperatures, fe, entropy, cv = self._thermal_properties  # type: ignore[misc]
+        for i, t in enumerate(temperatures):  # type: ignore[arg-type]
             lines.append("- temperature:   %15.7f" % t)
             lines.append("  free_energy:   %15.7f" % fe[i])
             lines.append("  entropy:       %15.7f" % entropy[i])
@@ -624,42 +678,3 @@ class ThermalProperties(ThermalPropertiesBase):
             lines.append("  energy:        %15.7f" % (fe[i] + entropy[i] * t / 1000))
             lines.append("")
         return lines
-
-    def _get_projected_tp_yaml_lines(self):
-        lines = []
-        lines.append("projected_thermal_properties:")
-        temperatures, fe, entropy, cv = self._projected_thermal_properties
-        for i, t in enumerate(temperatures):
-            lines.append("- temperature:   %13.7f" % t)
-            line = "  free_energy:   [ "
-            line += ", ".join(["%13.7f" % x for x in fe[i]])
-            line += " ] # %13.7f" % np.sum(fe[i])
-            lines.append(line)
-            line = "  entropy:       [ "
-            line += ", ".join(["%13.7f" % x for x in entropy[i]])
-            line += " ] # %13.7f" % np.sum(entropy[i])
-            lines.append(line)
-            # Sometimes 'nan' of C_V is returned at low temperature.
-            line = "  heat_capacity: [ "
-            sum_cv = 0.0
-            for j, cv_i in enumerate(cv[i]):
-                if np.isnan(cv_i):
-                    line += "%13.7f" % 0
-                else:
-                    sum_cv += cv_i
-                    line += "%13.7f" % cv_i
-                if j < len(cv[i]) - 1:
-                    line += ", "
-                else:
-                    line += " ]"
-            line += " # %13.7f" % sum_cv
-            lines.append(line)
-            energy = fe[i] + entropy[i] * t / 1000
-            line = "  energy:        [ "
-            line += ", ".join(["%13.7f" % x for x in energy])
-            line += " ] # %13.7f" % np.sum(energy)
-            lines.append(line)
-        return lines
-
-    def _get_py_thermal_properties(self, t):
-        return (self.run_free_energy(t), self.run_entropy(t), self.run_heat_capacity(t))

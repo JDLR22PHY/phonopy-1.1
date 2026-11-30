@@ -1,9 +1,62 @@
 (phonopy_module)=
-
 # Phonopy API for Python
 
-**This is under development. Configurations may alter.** Requests or suggestions
-are very welcome.
+```{note}
+The Python API is being restructured toward phonopy v5 and v6; see
+{ref}`development` for the architecture principles, migration plan,
+and deprecation policy. Two points are directly relevant to API
+users:
+
+- Mutating a calculation input (`force_constants`, `nac_params`,
+  `masses`, the displacement dataset, `forces`, ...) invalidates all
+  results derived from it. Run the corresponding `run_*` method
+  again before accessing the result; accessing a cleared result
+  raises `RuntimeError`.
+- APIs planned for removal emit `DeprecationWarning`. New code
+  should not rely on them.
+```
+
+(phonopy_three_unit_cells)=
+## Three unit cells
+
+In the `Phonopy` class, mainly three different unit cells are used, `unitcell`,
+`supercell`, and `primitive`, which can be accessed with these attributes in the
+instance. `unitcell` is the initial input crystal structure. From `unitcell`,
+`supercell` is created by `supercell_matrix` ({ref}`variable_supercell_matrix`).
+Then `primitive` is created from `supercell` with `supercell_matrix` and
+`primitive_matrix` ({ref}`variable_primitive_matrix`).
+
+Having the `supercell_matrix` ($\mathrm{M}_\mathrm{s}$) and the
+`primitive matrix` ($\mathrm{M}_\mathrm{p}$), for example,
+
+```{math}
+\mathrm{M}_\mathrm{s} = \begin{pmatrix}
+2 & 0 & 0 \\ 0 & 2 & 0 \\ 0 & 0 & 2
+\end{pmatrix} \;\text{and}\;\;
+\mathrm{M}_\mathrm{p} = \begin{pmatrix}
+0 & 1/2 & 1/2 \\ 1/2 & 0 & 1/2 \\ 1/2 & 1/2 & 0
+\end{pmatrix},
+```
+
+respectively, the basis vectors of `supercell` are built from those of
+`unitcell` by
+
+```{math}
+( \mathbf{a}_\mathrm{s} \; \mathbf{b}_\mathrm{s} \; \mathbf{c}_\mathrm{s} ) = (
+\mathbf{a}_\mathrm{u} \; \mathbf{b}_\mathrm{u} \; \mathbf{c}_\mathrm{u} )
+\mathrm{M}_\mathrm{s}
+```
+
+and the basis vectors of `primitive` are built from those of `supercell` by
+
+```{math}
+( \mathbf{a}_\mathrm{p} \; \mathbf{b}_\mathrm{p} \; \mathbf{c}_\mathrm{p} ) = (
+\mathbf{a}_\mathrm{s} \; \mathbf{b}_\mathrm{s} \; \mathbf{c}_\mathrm{s} )
+\mathrm{M}_\mathrm{s}^{-1} \mathrm{M}_\mathrm{p}.
+```
+
+Once `supercell` and `primitive` are made, `unitcell` will not be used
+basically.
 
 ## Import modules
 
@@ -25,18 +78,22 @@ variety of calculator formats found at {ref}`calculator_interfaces`.
 
 ```python
 from phonopy.interface.calculator import read_crystal_structure
-unitcell, _ = read_crystal_structure("POSCAR-unitcell", interface_mode='vasp')
+
+unitcell, _ = read_crystal_structure("POSCAR-unitcell", interface_mode="vasp")
 ```
 
 For VASP format, the keyword argument of `interface_mode` can be omitted. For
 QE,
 
 ```python
-unitcell, optional_structure_info = read_crystal_structure("NaCl.in", interface_mode='qe')
+unitcell, optional_structure_info = read_crystal_structure(
+    "NaCl.in", interface_mode="qe"
+)
 ```
 
 Note that `read_crystal_structure` returns a tuple and the first element is the
 `PhonopyAtoms` instance.
+
 ## Work flow
 
 The work flow is schematically shown in {ref}`workflow`.
@@ -59,52 +116,77 @@ from phonopy import Phonopy
 from phonopy.structure.atoms import PhonopyAtoms
 
 a = 5.404
-unitcell = PhonopyAtoms(symbols=['Si'] * 8,
-                        cell=(np.eye(3) * a),
-                        scaled_positions=[[0, 0, 0],
-                                          [0, 0.5, 0.5],
-                                          [0.5, 0, 0.5],
-                                          [0.5, 0.5, 0],
-                                          [0.25, 0.25, 0.25],
-                                          [0.25, 0.75, 0.75],
-                                          [0.75, 0.25, 0.75],
-                                          [0.75, 0.75, 0.25]])
-phonon = Phonopy(unitcell,
-                 supercell_matrix=[[2, 0, 0], [0, 2, 0], [0, 0, 2]],
-                 primitive_matrix=[[0, 0.5, 0.5],
-                                   [0.5, 0, 0.5],
-                                   [0.5, 0.5, 0]])
+unitcell = PhonopyAtoms(
+    symbols=["Si"] * 8,
+    cell=(np.eye(3) * a),
+    scaled_positions=[
+        [0, 0, 0],
+        [0, 0.5, 0.5],
+        [0.5, 0, 0.5],
+        [0.5, 0.5, 0],
+        [0.25, 0.25, 0.25],
+        [0.25, 0.75, 0.75],
+        [0.75, 0.25, 0.75],
+        [0.75, 0.75, 0.25],
+    ],
+)
+phonon = Phonopy(
+    unitcell,
+    supercell_matrix=[[2, 0, 0], [0, 2, 0], [0, 0, 2]],
+    primitive_matrix=[[0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]],
+)
 phonon.generate_displacements(distance=0.03)
 supercells = phonon.supercells_with_displacements
 ```
 
-In this example, the displacement distance is set to 0.03 (in Angstrom if the
-crystal structure uses the Angstrom unit and the default value is 0.01.) The
-supercells with displacements are given as a list of `PhonopyAtoms`. See
+In this example, the displacement distance is set to 0.03 (0.01 by default).
+The units are determined by the `calculator` used (See {ref}`interfaces-physical-units`
+for the complete list). This example uses the default `calculator` for the instance of
+`Phonopy`—VASP—which uses Angstroms for distance.
+The supercells with displacements are given as a list of `PhonopyAtoms`. See
 {ref}`phonopy_read_write_structure` to write
 those into files in a crystal structure format.
 
-The frequency unit conversion factor to THz has to be set by using the `factor`
-keyword in `Phonopy` class. The factors are `VaspToTHz` for VASP, `Wien2kToTHz`
-for Wien2k, `AbinitToTHz` for Abinit, `PwscfToTHz` for Pwscf, `ElkToTHz` for
-Elk, `SiestaToTHz` for Siesta, `CrystalToTHz` for CRYSTAL, `FleurToTHz` for
-Fleur, `VaspToTHz`, and `DftbpToTHz` for DFTB+ is the default value. For
-example:
+#### Calculators
+If not using the default calculator (`"vasp"`), the `calculator` keyword argument
+must also be set in your instance of `Phonopy` (e.g. `Phonopy(..., calculator="qe")`).
 
-```python
-from phonopy.units import AbinitToTHz
-
-phonon = Phonopy(unitcell,
-                 supercell_matrix=[[2, 0, 0], [0, 2, 0], [0, 0, 2]],
-                 primitive_matrix=[[0, 0.5, 0.5],
-                                   [0.5, 0, 0.5],
-                                   [0.5, 0.5, 0]],
-                 factor=AbinitToTHz)
-```
-
-Some more information on physical unit conversion is found at
+The range of supported calculators use different units internally. If not using VASP,
+set `set_factor_by_calculator` to `True` for correct unit conversion. Some more
+information on physical unit conversion is found at
 {ref}`frequency_conversion_factor_tag`, {ref}`physical_unit_conversion`, and
 {ref}`calculator_interfaces`.
+
+#### Pre-processing Example
+
+```python
+import numpy as np
+from phonopy import Phonopy
+from phonopy.interface.calculator import (
+    read_crystal_structure,
+    write_crystal_structure,
+)
+
+calc = "qe"  # Quantum Espresso
+unitcell, optional_structure_info = read_crystal_structure("pw.in", interface_mode=calc)
+
+phonon = Phonopy(
+    unitcell, supercell_matrix=np.eye(3), calculator=calc, set_factor_by_calculator=True
+)
+
+phonon.generate_displacements(distance=0.03)
+supercells = phonon.supercells_with_displacements
+
+for i, supercell in enumerate(supercells):
+    write_crystal_structure(
+        f"supercell-{i}.in",
+        supercell,
+        interface_mode=calc,
+        optional_structure_info=optional_structure_info,
+    )
+
+phonon.save("phonopy_disp.yaml")
+```
 
 ### Post process
 
@@ -116,9 +198,11 @@ The forces have to be stored in a specific structure: a numpy array (or nested
 list) as follows:
 
 ```python
-[ [ [ f_1x, f_1y, f_1z ], [ f_2x, f_2y, f_2z ], ... ], # first supercell
-  [ [ f_1x, f_1y, f_1z ], [ f_2x, f_2y, f_2z ], ... ], # second supercell
-  ...                                                   ]
+[
+    [[f_1x, f_1y, f_1z], [f_2x, f_2y, f_2z], ...],  # first supercell
+    [[f_1x, f_1y, f_1z], [f_2x, f_2y, f_2z], ...],  # second supercell
+    ...,
+]
 ```
 
 This array (`sets_of_forces`) is set to the `Phonopy` object by:
@@ -146,7 +230,7 @@ displacement_dataset =
 This is set to the `Phonopy` object by:
 
 ```python
-phonopy.dataset = displacement_dataset
+phonon.dataset = displacement_dataset
 ```
 
 From the set of displacements and forces, force constants internally with
@@ -172,8 +256,66 @@ details at {ref}`file_force_constants`.
 
 ## Phonon calculation
 
-(phonopy_save_parameters)=
+(phonopy_result_objects)=
+### Result objects
 
+The `Phonopy` class holds the definition of the physical model: the
+three unit cells ({ref}`phonopy_three_unit_cells`), symmetry, force
+constants, and parameters of non-analytical term correction
+({ref}`phonopy_nac_params`). Each
+phonon analysis is started by a `run_*` method, which computes the
+analysis and returns a self-contained **result object**. The same
+object is also accessible through the property of the same name
+(e.g. `phonon.band_structure`), which returns None before the
+corresponding `run_*` call. Mutating a calculation input (force
+constants, NAC parameters, masses, ...) invalidates the stored
+results; run the analysis again.
+
+```{note}
+This part of the API is being restructured toward phonopy v5 / v6
+(see {ref}`development`). The `run_*` return value is the
+recommended access path for new code; the same-named properties on
+`Phonopy` are transitional and are planned for deprecation in a
+future major version. The data attributes of the result objects
+listed below are the stable surface.
+```
+
+```python
+bs = phonon.run_band_structure(paths)  # compute and return
+bs.frequencies  # read data attributes
+bs.write_yaml()  # file output
+bs.plot(ax)  # draw into a matplotlib Axes
+```
+
+Internal machinery such as `DynamicalMatrix`, `GroupVelocity` and
+`VelocityMatrix` is not a result object; those are stateful calculators
+wrapped by the `run_*` methods or used by other packages such as
+phono3py, and are not part of the supported data-access API.
+
+The result objects and their main data attributes:
+
+| `run_*` method | Result class | Main data attributes |
+|---|---|---|
+| `run_band_structure()` | `BandStructure` | `qpoints`, `distances`, `frequencies`, `eigenvectors`, `group_velocities`, `labels`, `path_connections` |
+| `run_mesh()` | `Mesh` | `qpoints`, `weights`, `frequencies`, `eigenvectors`, `group_velocities`, `mesh_numbers` |
+| `run_qpoints()` | `QpointsPhonon` | `qpoints`, `frequencies`, `eigenvectors`, `group_velocities`, `dynamical_matrices` |
+| `run_total_dos()` | `TotalDos` | `frequency_points`, `dos` |
+| `run_projected_dos()` | `ProjectedDos` | `frequency_points`, `projected_dos` |
+| `run_thermal_properties()` | `ThermalProperties` | `temperatures`, `free_energy`, `entropy`, `heat_capacity`, `zero_point_energy` |
+| `run_thermal_displacements()` | `ThermalDisplacements` | `temperatures`, `thermal_displacements` |
+| `run_thermal_displacement_matrices()` | `ThermalDisplacementMatrices` | `temperatures`, `thermal_displacement_matrices`, `thermal_displacement_matrices_cif` |
+| `run_moment()` | `PhononMoment` | `moment` |
+| `run_modulations()` | `Modulation` | `modulations`, `supercell`, `modulated_supercells`, `modulated_supercell`, `frequencies`, `eigenvectors` |
+| `run_irreps()` | `IrReps` | `band_indices`, `characters`, `frequencies`, `eigenvectors`, `qpoint` |
+| `run_dynamic_structure_factor()` | `DynamicStructureFactor` | `qpoints`, `frequencies`, `dynamic_structure_factors` |
+
+File output lives on the result objects (`write_yaml`, `write_hdf5`,
+`write`, `write_cif`, depending on the class), and ax-level plotting
+on those that have a graphical representation (`plot(ax)`).
+Figure-level convenience plot functions are provided in
+`phonopy.phonon.plot` and as `Phonopy.plot_*` methods.
+
+(phonopy_save_parameters)=
 ### Save parameters (`phonopy.save`)
 
 Basic information and parameters needed for phonon calculation are saved into a
@@ -183,117 +325,35 @@ file by `phonopy.save`.
 phonon.save()
 ```
 
-The default file name is `phonopy_params.yaml`. Force sets, displacements, Born
-effective charges, and dielectric constant are written in the default behaviour.
-If force constants are needed to be written in the yaml file, the argument
-`settings` is set as follows:
+Force sets, displacements, Born effective charges, and dielectric constant
+are written in the default behaviour.
+
+The default file name is `phonopy_params.yaml`, but this can be changed with the
+`filename` keword argument, which may be necessary if using certain CUI commands
+that expect a particular filename
+
+The force constants can be written as follows:
 
 ```python
-phonon.save(settings={'force_constants': True})
-```
-
-(phonopy_load)=
-
-### Shortcut to load input files (`phonopy.load`)
-
-`phonopy.load` is a convenient python method to create `Phonopy` instance
-loading forces, displacements, and parameters for non-analytical term
-correction. The details are found in the docstring that can be seen by (e.g., in
-ipython)
-
-```python
-In [1]: import phonopy
-In [2]: help(phonopy.load)
-```
-
-Examples of how to use `phonopy.load` are listed below.
-
-`phonopy_params.yaml` may contain all information needed to prepare phonon
-calculation:
-
-```python
-phonon = phonopy.load("phonopy_params.yaml")
-```
-
-More detailed configuration can be given as follows:
-
-```python
-phonon = phonopy.load(supercell_matrix=[2, 2, 2],
-                      primitive_matrix='auto',
-                      unitcell_filename="POSCAR",
-                      force_constants_filename="force_constants.hdf5")
-```
-
-With `is_nac=True` (default), `BORN` file in the current directory is read if it
-exists. If supercell is passed and `primitive matrix` and `supercell_matrix` are
-not set, the primitive cell is automatically searched:
-
-```python
-phonon = phonopy.load(supercell_filename="SPOSCAR",
-                      force_constants_filename="force_constants.hdf5")
-```
-
-If `FORCE_SETS` exists in the current directory, this below works to be ready
-for post-process calculation with automatic choice of primitive matrix:
-
-```python
-phonon = phonopy.load(supercell_filename="SPOSCAR")
-```
-
-For example, in the `example/NaCl` directory, phonon band structure of NaCl is
-easily plotted by
-
-```python
-In [1]: import phonopy
-
-In [2]: ph = phonopy.load(supercell_filename="SPOSCAR", log_level=1)
-Supercell structure was read from "SPOSCAR".
-NAC params were read from "BORN".
-Force constants were read from "FORCE_CONSTANTS".
-
-In [3]: print(ph.primitive)
-lattice:
-- [     0.000000000000000,     2.845150738087836,     2.845150738087836 ] # a
-- [     2.845150738087836,     0.000000000000000,     2.845150738087836 ] # b
-- [     2.845150738087836,     2.845150738087836,     0.000000000000000 ] # c
-points:
-- symbol: Na # 1
-  coordinates: [  0.000000000000000,  0.000000000000000,  0.000000000000000 ]
-  mass: 22.989769
-- symbol: Cl # 2
-  coordinates: [  0.500000000000000,  0.500000000000000,  0.500000000000000 ]
-  mass: 35.453000
-
-In [4]: ph.nac_params
-Out[4]:
-{'born': array([[[ 1.08703000e+00, -5.17677526e-34, -1.06309751e-33],
-         [-5.45419984e-34,  1.08703000e+00,  1.06309751e-33],
-         [ 0.00000000e+00,  3.08148791e-33,  1.08703000e+00]],
-
-        [[-1.08672000e+00, -2.93244455e-35,  5.15939995e-34],
-         [ 5.45264441e-34, -1.08672000e+00, -5.15939995e-34],
-         [ 0.00000000e+00,  0.00000000e+00, -1.08672000e+00]]]),
- 'factor': 14.4,
- 'dielectric': array([[2.43533967, 0.        , 0.        ],
-        [0.        , 2.43533967, 0.        ],
-        [0.        , 0.        , 2.43533967]])}
-
-In [5]: ph.auto_band_structure(plot=True).show()
+phonon.save(settings={"force_constants": True})
 ```
 
 ### Band structure
 
-Set band paths (`run_band_structure()`) and get the results
-(`get_band_structure_dict()`).
+Set band paths with `run_band_structure()`, which returns a
+`BandStructure` result object with attributes `qpoints`, `distances`,
+`frequencies`, `eigenvectors`, and `group_velocities` (the same object
+is also accessible via the `band_structure` property). Eigenvectors are
+included when `with_eigenvectors=True` is passed to
+`run_band_structure()`. Frequencies are returned in the unit set by
+`Phonopy.unit_conversion_factor` (THz by default for the VASP
+calculator with displacements in Angstrom and forces in eV/Angstrom).
+Imaginary frequencies are encoded as negative real numbers.
 
-A dictionary with `qpoints`, `distances`, `frequencies`, `eigenvectors`,
-`group_velocities` is returned by `get_band_structure_dict()`. Eigenvectors can
-be obtained when `with_eigenvectors=True` at `run_band_structure()`. See the
-details at docstring of `Phonopy.get_band_structure_dict`. Phonon frequency is
-sqrt(eigenvalue). A negative eigenvalue has to correspond to the imaginary
-frequency, but for the plotting, it is set as the negative value in the above
-example. In addition, you need to multiply by your unit conversion factor. In
-the case of VASP to transform to THz, the factor is 15.633302.
+```python
+bs = phonon.run_band_structure(qpoints, path_connections=connections)
+frequencies = bs.frequencies
+```
 
 In `example/NaCl`, the phonopy is executed from python script, e.g.,
 
@@ -301,8 +361,10 @@ In `example/NaCl`, the phonopy is executed from python script, e.g.,
 import phonopy
 from phonopy.phonon.band_structure import get_band_qpoints_and_path_connections
 
-path = [[[0, 0, 0], [0.5, 0, 0.5], [0.625, 0.25, 0.625]],
-        [[0.375, 0.375, 0.75], [0, 0, 0], [0.5, 0.5, 0.5], [0.5, 0.25, 0.75]]]
+path = [
+    [[0, 0, 0], [0.5, 0, 0.5], [0.625, 0.25, 0.625]],
+    [[0.375, 0.375, 0.75], [0, 0, 0], [0.5, 0.5, 0.5], [0.5, 0.25, 0.75]],
+]
 labels = ["$\\Gamma$", "X", "U", "K", "$\\Gamma$", "L", "W"]
 qpoints, connections = get_band_qpoints_and_path_connections(path, npoints=51)
 phonon = phonopy.load("phonopy_disp.yaml")
@@ -320,9 +382,9 @@ phonon.run_projected_dos()
 phonon.plot_band_structure_and_dos(pdos_indices=[[0], [1]]).show()
 ```
 
-`path_connections` and `labels` are unnecessary to set unless nice looking
-plotting is needed. To obtain eigenvectors, it is necessary to inform to store
-eigenvectors by:
+`path_connections` and `labels` are optional unless nice looking
+plotting is needed. To obtain eigenvectors, the corresponding
+keyword argument must be set:
 
 ```python
 phonon.run_band_structure(bands, with_eigenvectors=True)
@@ -351,24 +413,24 @@ To use this method, `seekpath` python module is needed.
 
 ### Mesh sampling
 
-Set sampling mesh (`set_mesh`) in reciprocal space. The irreducible _q_-points
-and corresponding _q_-point weights, eigenvalues, and eigenvectors are obtained
-by `get_mesh_dict()`. `mesh` gives the sampling mesh with Monkhorst-Pack scheme.
-The keyword `shift` gives the fractional mesh shift with respect to the
-neighboring grid points.
+Run the sampling-mesh phonon calculation with `run_mesh()` in
+reciprocal space. It returns a `Mesh` result object with attributes
+`qpoints`, `weights`, `frequencies`, `eigenvectors`, and
+`group_velocities` for the irreducible _q_-points (the same object is
+also accessible via the `mesh` property). `mesh` gives the sampling
+mesh in the Monkhorst-Pack scheme. The keyword `shift` gives the
+fractional mesh shift with respect to the neighboring grid points.
 
 ```python
-mesh = [20, 20, 20]
-phonon.run_mesh(mesh)
-mesh_dict = phonon.get_mesh_dict()
-qpoints = mesh_dict['qpoints']
-weights = mesh_dict['weights']
-frequencies = mesh_dict['frequencies']
-eigenvectors = mesh_dict['eigenvectors']
-group_velocities = mesh_dict['group_velocities']
+m = phonon.run_mesh([20, 20, 20])
+qpoints = m.qpoints
+weights = m.weights
+frequencies = m.frequencies
+eigenvectors = m.eigenvectors
+group_velocities = m.group_velocities
 ```
 
-To obtain eigenvectors, it is necessary to inform to store eigenvectors by:
+To obtain eigenvectors, the corresponding keyword argument must be set:
 
 ```python
 phonon.run_mesh([20, 20, 20], with_eigenvectors=True)
@@ -392,13 +454,14 @@ phonon.run_mesh(100.0)
 Before starting mesh sampling has to be finished. Then set parameters
 (`run_total_dos()` or `run_projected_dos()`) and write the results into files
 (`write_total_dos()` and `write_projected_dos()`). In the case of PDOS, the
-eigenvectors have to be calculated in the mesh sampling. To get the results
-`get_total_dos_dict()` and `get_projected_dos_dict()` can be used.
+eigenvectors have to be calculated in the mesh sampling. The results are
+accessible via the `total_dos` and `projected_dos` properties.
 
 To plot total DOS,
 
 ```python
-phonon.run_mesh([20, 20, 20]) phonon.run_total_dos()
+phonon.run_mesh([20, 20, 20])
+phonon.run_total_dos()
 phonon.plot_total_dos().show()
 ```
 
@@ -429,48 +492,190 @@ has to be done in the **THz unit**. The unit conversion factor for phonon
 frequency is set in the pre-process of Phonopy with the `factor` keyword.
 Calculation range of temperature is set by the parameters
 `run_thermal_properties`. Helmholtz free energy, entropy, heat capacity at
-constant volume at temperatures are obtained by `get_thermal_properties_dict`,
-where the results are given as a dictionary of temperatures, Helmholtz free
-energy, entropy, and heat capacity with keys `temperatures`, `free_energy`,
-`entropy`, and `heat_capacity`, respectively.
+constant volume at temperatures are obtained from the returned
+`ThermalProperties` object with attributes `temperatures`,
+`free_energy`, `entropy`, and `heat_capacity` (the same object is also
+accessible via the `thermal_properties` property).
 
 ```python
 phonon.run_mesh([20, 20, 20])
-phonon.run_thermal_properties(t_step=10,
-                              t_max=1000,
-                              t_min=0)
-tp_dict = phonon.get_thermal_properties_dict()
-temperatures = tp_dict['temperatures']
-free_energy = tp_dict['free_energy']
-entropy = tp_dict['entropy']
-heat_capacity = tp_dict['heat_capacity']
+tp = phonon.run_thermal_properties(t_step=10, t_max=1000, t_min=0)
+temperatures = tp.temperatures
+free_energy = tp.free_energy
+entropy = tp.entropy
+heat_capacity = tp.heat_capacity
 
 for t, F, S, cv in zip(temperatures, free_energy, entropy, heat_capacity):
-    print(("%12.3f " + "%15.7f" * 3) % ( t, F, S, cv ))
+    print(("%12.3f " + "%15.7f" * 3) % (t, F, S, cv))
 
 phonon.plot_thermal_properties().show()
 ```
 
+(phonopy_nac_params)=
 ### Non-analytical term correction
 
 To apply non-analytical term correction, Born effective charge tensors for all
 atoms in **primitive** cell, dielectric constant tensor, and the unit conversion
 factor have to be correctly set. The tensors are given in Cartesian coordinates.
 
+The parameters are set to the `nac_params` attribute as a dictionary
+(typed as `NacParams` in `phonopy.harmonic.dynamical_matrix`) with the
+following keys:
+
+| Key | Type | Description |
+|---|---|---|
+| `'born'` | array_like, shape=(primitive cell atoms, 3, 3) | Born effective charge tensors in Cartesian coordinates, in the order of atoms of the primitive cell. |
+| `'dielectric'` | array_like, shape=(3, 3) | High-frequency dielectric constant tensor in Cartesian coordinates. |
+| `'factor'` | float, optional | Unit conversion factor of the non-analytical term. When omitted, the value for the calculator interface is used (see {ref}`nac_default_value_interfaces`). |
+| `'method'` | str, optional | NAC method, either `'gonze'` (Gonze-Lee, default) or `'wang'`. |
+| `'G_cutoff'` | float, optional | Cutoff distance of reciprocal-space sampling of the Gonze-Lee method. When omitted, determined automatically. |
+| `'Lambda'` | float, optional | Smearing parameter of the Ewald-like sum of the Gonze-Lee method. When omitted, determined automatically. |
+
 ```python
-born = [[[1.08878299, 0, 0],
-         [0, 1.08878299, 0],
-         [0, 0, 1.08878299]],
-        [[-1.08878299, 0, 0],
-         [0, -1.08878299, 0],
-         [0, 0, -1.08878299]]]
-epsilon = [[2.56544559, 0, 0],
-           [0, 2.56544559, 0],
-           [0, 0, 2.56544559]]
+born = [
+    [[1.08878299, 0, 0], [0, 1.08878299, 0], [0, 0, 1.08878299]],
+    [[-1.08878299, 0, 0], [0, -1.08878299, 0], [0, 0, -1.08878299]],
+]
+epsilon = [[2.56544559, 0, 0], [0, 2.56544559, 0], [0, 0, 2.56544559]]
 factors = 14.400
-phonon.nac_params = {'born': born,
-                     'factor': factors,
-                     'dielectric': epsilon}
+phonon.nac_params = {"born": born, "factor": factors, "dielectric": epsilon}
+```
+
+### Phonon at arbitrary q-points
+
+To evaluate phonons at an explicit list of q-points (without imposing
+a band path or a mesh), use `run_qpoints()`. It returns a
+`QpointsPhonon` result object with attributes `qpoints`,
+`frequencies`, `eigenvectors`, `group_velocities`, and
+`dynamical_matrices` (the same object is also accessible via the
+`qpoints` property).
+
+```python
+qpts = phonon.run_qpoints(
+    [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.5, 0.5, 0.5]],
+    with_eigenvectors=True,
+    with_group_velocities=True,
+)
+frequencies = qpts.frequencies
+eigenvectors = qpts.eigenvectors
+group_velocities = qpts.group_velocities
+```
+
+`run_qpoints()` also covers one-off evaluations at a single q-point,
+e.g. `phonon.run_qpoints([q]).frequencies[0]`. The legacy single-point
+helpers (`get_frequencies`, `get_frequencies_with_eigenvectors`,
+`get_group_velocity_at_q`, `get_dynamical_matrix_at_q`) are deprecated.
+
+### Thermal displacements
+
+Mean-square atomic displacements and the corresponding 3x3 matrices
+(useful for cif export) are calculated from a converged mesh sampling.
+
+```python
+phonon.run_mesh([20, 20, 20], with_eigenvectors=True, is_mesh_symmetry=False)
+td = phonon.run_thermal_displacements(t_min=0, t_max=1000, t_step=10)
+temperatures = td.temperatures
+u2 = td.thermal_displacements  # shape=(temperatures, atoms*3)
+```
+
+```python
+tdm = phonon.run_thermal_displacement_matrices(t_min=0, t_max=1000, t_step=10)
+temperatures = tdm.temperatures
+phonon.write_thermal_displacement_matrix_to_cif(temperature_index=10)
+```
+
+### Modulations
+
+`run_modulations()` builds atomic-displacement patterns of selected
+phonon modes on a chosen supercell. Each requested mode is a list
+`[q-point, band_index, amplitude, phase]`. The returned `Modulation`
+object gives the per-mode modulated cells (`modulated_supercells`),
+the cell modulated by all modes summed (`modulated_supercell`), the
+complex displacement fields (`modulations`), and the perfect
+supercell (`supercell`).
+
+```python
+mod = phonon.run_modulations(
+    dimension=[2, 2, 2],
+    phonon_modes=[
+        [[0.0, 0.0, 0.0], 0, 1.0, 0.0],
+        [[0.5, 0.5, 0.5], 3, 0.5, 0.0],
+    ],
+)
+modulated_cells = mod.modulated_supercells
+phonon.write_modulations()  # MPOSCAR-001, MPOSCAR-002, ...
+```
+
+### Irreducible representations
+
+For mode analysis at a chosen q-point, irreducible representations of
+the little co-group can be computed.
+
+```python
+phonon.run_irreps(q=[0.0, 0.0, 0.0])
+phonon.show_irreps(show_irreps=True)
+phonon.write_yaml_irreps()
+```
+
+### Dynamic structure factor
+
+See {ref}`dynamic_structure_factor` for the formulation and the
+`run_dynamic_structure_factor()` / `init_dynamic_structure_factor()`
+workflow. A mesh calculation with eigenvectors and without mesh
+symmetry is required as a prerequisite.
+
+### Random displacements at finite temperature
+
+`Phonopy` can sample displacement snapshots from the canonical
+ensemble of harmonic oscillators (`init_random_displacements()` and
+`get_random_displacements_at_temperature()`). The same functionality
+is also exposed through `generate_displacements(temperature=...)`. See
+{ref}`random_displacements` for details and recommended use.
+
+### Machine learning potentials
+
+Force constants can be obtained via a machine-learning potential
+trained on a type-2 displacement-force dataset. The relevant methods
+are `develop_mlp()`, `save_mlp()`, `load_mlp()`, and `evaluate_mlp()`,
+which work in concert with the `mlp_dataset` and `mlp` attributes. See
+{ref}`mlp-sscha` for a worked example.
+
+### Force-constants symmetrization
+
+`symmetrize_force_constants()` refines force constants produced from
+displacements and forces. Two schemes are available.
+
+**Traditional scheme** (default). Translational and permutation
+symmetries are applied successively. The `level` keyword sets how
+many times this successive (translation -> permutation) application
+is repeated. Because the two symmetries are applied one after the
+other rather than simultaneously, the resulting force constants can
+break space-group symmetry slightly.
+
+```python
+phonon.symmetrize_force_constants(level=1)
+```
+
+**symfc projector**. Set `use_symfc_projector=True` to apply the
+symfc projector instead. The symmetry operations of `phonon.symmetry`,
+translational, and permutation symmetries are imposed simultaneously
+in a single shot, so no trade-off is made between them. The `level`
+keyword is not used in this mode.
+
+Phonopy searches the symmetry operations of `phonon.symmetry` from the
+crystal structure. When the unit cell has magnetic moments, phonopy
+uses them in this search as well, and the search can find fewer
+operations. With magnetic moments, the projector imposes the space
+group operations extracted from the magnetic space group. For example,
+two atoms of the same element with different magnetic moments are not
+related by a symmetry operation, so the projector does not make their
+force constants equal.
+
+With `is_symmetry=False`, `phonon.symmetry` has only lattice
+translations, and the projector does not impose the space group.
+
+```python
+phonon.symmetrize_force_constants(use_symfc_projector=True)
 ```
 
 ## Data structure
@@ -503,8 +708,8 @@ if eigvecs is not None:
             print(vec)
 ```
 
-(phonopy_Atoms)=
 
+(phonopy_Atoms)=
 ## `PhonopyAtoms` class
 
 ### Initialization
@@ -512,36 +717,41 @@ if eigvecs is not None:
 The usable keywords in the initialization are:
 
 ```python
-cell=None,
-scaled_positions=None,
-positions=None,
-numbers=None,
-symbols=None,
-masses=None,
-magnetic_moments=None,
+cell = (None,)
+scaled_positions = (None,)
+positions = (None,)
+numbers = (None,)
+symbols = (None,)
+masses = (None,)
+magnetic_moments = (None,)
+species_table = (None,)
+species_ids = (None,)
 ```
 
 At least three arguments have to be given at the initialization, which are
 
 - `cell`
 - `positions` or `scaled_positions`
-- `symbols` or `numbers`
+- `symbols`, or `numbers`, or (`species_table` and `species_ids`)
+
+`symbols`, `numbers`, and `species_table` are mutually exclusive. The
+`species_table` / `species_ids` pair is the canonical internal representation
+and is required to construct cells with mixed-species sites such as those
+arising from the Virtual Crystal Approximation; see {ref}`mixed_species_sites`.
 
 (phonopy_Atoms_variables)=
-
 ### Variables
 
 The following variables are implemented in the `PhonopyAtoms` class in
 `phonopy/structure/atoms.py`.
 
 (phonopy_Atoms_cell)=
-
 #### `cell`
 
 Basis vectors are given in the matrix form in Cartesian coordinates.
 
 ```python
-[ [ a_x, a_y, a_z ], [ b_x, b_y, b_z ], [ c_x, c_y, c_z ] ]
+[[a_x, a_y, a_z], [b_x, b_y, b_z], [c_x, c_y, c_z]]
 ```
 
 #### `scaled_positions`
@@ -549,7 +759,7 @@ Basis vectors are given in the matrix form in Cartesian coordinates.
 Atomic positions in fractional coordinates.
 
 ```python
-[ [ x1_a, x1_b, x1_c ], [ x2_a, x2_b, x2_c ], [ x3_a, x3_b, x3_c ], ... ]
+[[x1_a, x1_b, x1_c], [x2_a, x2_b, x2_c], [x3_a, x3_b, x3_c], ...]
 ```
 
 #### `positions`
@@ -567,7 +777,7 @@ where `np` means the numpy module (`import numpy as np`).
 Chemical symbols, e.g.,
 
 ```python
-['Zn', 'Zn', 'O', 'O']
+["Zn", "Zn", "O", "O"]
 ```
 
 for the ZnO unit cell.
@@ -581,6 +791,31 @@ Atomic numbers, e.g.,
 ```
 
 for the ZnO unit cell.
+
+For cells that contain mixed-species sites (e.g. VCA), `cell.numbers` raises
+`RuntimeError` because a mixture has no single atomic number; use
+`cell.species_ids` instead.
+
+#### `species_ids`
+
+Per-atom indices into `cell.species_table`. Each id is an opaque
+non-negative integer that refers to a `_Species` entry; two atoms share
+an id iff they are the same chemical species (including any suffix index
+or mixture content). Available on every cell, including those without
+mixed sites.
+
+#### `species_table`
+
+Deduplicated list of `_Species` entries indexed by `species_ids`. Each
+entry holds either a single-element species (`atomic_number` set) or a
+mixed-species site (`mixture` set to a tuple of `(symbol, weight)` pairs
+summing to 1.0). The list is a shallow copy on each access; entries are
+frozen and safe to share.
+
+#### `has_mixtures`
+
+Boolean property. `True` when any species in the cell is a weighted mixture
+of constituents (e.g. a VCA virtual-crystal site).
 
 #### `masses`
 
@@ -602,6 +837,9 @@ masses
 magnetic_moments
 symbols
 numbers
+species_ids
+species_table
+has_mixtures
 volume
 ```
 
@@ -615,53 +853,186 @@ Yaml format is shown by `print(unitcell)`. `unitcell.to_tuple` converts to
 spglib crystal structure
 (https://spglib.github.io/spglib/python-spglib.html#crystal-structure-cell).
 
+(mixed_species_sites)=
+### Mixed-species sites and the Virtual Crystal Approximation
+
+```{warning}
+**Experimental.** The support of mixed-species sites, including the
+Virtual Crystal Approximation (VCA) of VASP, is experimental. The
+`site_mixture_scheme` parameter and the unmerged cells of `Phonopy`, the
+`--site-mixture` and `--split-site-mixture` options of `phonopy-init`, the
+`site_mixture_scheme` entry of `phonopy_disp.yaml`, and the VASP `for_vca`
+writer may change without notice in upcoming releases. Currently only the
+VASP calculator interface writes supercells for VCA.
+```
+
+A mixed-species site is a crystallographic site that is shared by several
+elements in fixed proportions, for example a site of a Ge/Sn alloy that is
+occupied by Ge with the weight 0.9 and by Sn with the weight 0.1. Phonopy
+reads such a site in the same way as VASP does for VCA. The input structure
+has one atom per element at the same fractional coordinates, and each of
+these co-located atoms has a weight. The weights of the atoms of one site
+sum to 1.0, and an atom that is not co-located with another atom has the
+weight 1.0.
+
+For a zincblende GeSn 50/50 cell, the input POSCAR has two Ge atoms and two
+Sn atoms, and the Ge atom and the Sn atom of each site are at the same
+fractional coordinates:
+
+```
+GeSn 50/50
+1.0
+0.000000 2.894478 2.894478
+2.894478 0.000000 2.894478
+2.894478 2.894478 0.000000
+Ge Sn
+2 2
+Direct
+0.00 0.00 0.00
+0.25 0.25 0.25
+0.00 0.00 0.00
+0.25 0.25 0.25
+```
+
+#### Weighted atoms and `Phonopy`
+
+`phonopy.structure.cells.apply_site_mixture` attaches the weights to the
+atoms of a cell. The weights are given per atom in the order of the atoms in
+the cell. The atoms are kept as they are, so the returned cell has the same
+atoms in the same order as the input structure.
+
+```python
+from phonopy import Phonopy
+from phonopy.interface.calculator import read_crystal_structure
+from phonopy.structure.cells import apply_site_mixture
+
+cell, _ = read_crystal_structure("POSCAR", interface_mode="vasp")
+weighted = apply_site_mixture(cell, [0.5, 0.5, 0.5, 0.5])
+phonon = Phonopy(weighted, supercell_matrix=[2, 2, 2], primitive_matrix="P")
+```
+
+The `site_mixture_scheme` parameter of `Phonopy` decides how the co-located
+atoms are calculated. Its default is `"merge"`.
+
+- With `site_mixture_scheme="merge"`, the co-located atoms of each site are
+  treated as one site. `phonon.unitcell`, `phonon.primitive` and
+  `phonon.supercell` have one atom per site, and the force constants are
+  those between the sites. The mass of a site is the weighted average of the
+  masses of its atoms. The cells with the atoms of the input structure are
+  `phonon.unmerged_unitcell`, `phonon.unmerged_primitive` and
+  `phonon.unmerged_supercell`. A displacement moves all the atoms of a site
+  by the same amount, so the GeSn example has one displacement.
+- With `site_mixture_scheme="split"`, every atom of the input structure is
+  displaced and calculated by itself, and the force constants are those
+  between the atoms. The weights scale the masses in the dynamical matrix.
+  `phonon.unmerged_unitcell`, `phonon.unmerged_primitive` and
+  `phonon.unmerged_supercell` are `None`. The GeSn example has two
+  displacements, one of a Ge atom and one of a Sn atom.
+
+With both schemes, the supercells in `phonon.supercells_with_displacements`
+have the atoms of the input structure in the same order, and the forces given
+to `phonon.forces` are those on these atoms. With the merge scheme, the forces
+on the atoms of each site are summed to the force on the site before the force
+constants are calculated. For VASP, the forces are summed as they are,
+because the VCA calculation already includes the weights in the forces.
+
+A cell whose sites are already merged, which `build_mixture_cell` returns, is
+not accepted by `Phonopy`.
+
+#### CLI: `--site-mixture`
+
+At the command line, the weights are given to `phonopy-init` with
+`--site-mixture`, per atom in the order of the atoms in the input structure:
+
+```bash
+phonopy-init --dim 2 2 2 --pa P -d --site-mixture 0.5 0.5 0.5 0.5
+```
+
+This uses the merge scheme. Adding `--split-site-mixture` uses the split
+scheme. The scheme is written in `phonopy_disp.yaml`,
+
+```yaml
+phonopy:
+  version: "..."
+  site_mixture_scheme: merge  # merge or split
+```
+
+and the cells in `phonopy_disp.yaml` have the atoms of the input structure.
+The `phonopy` command reads the scheme from this file, and it does not accept
+`--site-mixture` and `--split-site-mixture`.
+
+#### VASP POSCAR and INCAR for VCA
+
+For VASP, the supercells are written in POSCAR files in the order of their
+atoms. Consecutive atoms of one element with one weight are written in one
+species row of the POSCAR, and each species row has one weight of the INCAR
+`VCA` tag. The command prints the species rows, the order in which the
+POTCAR files are concatenated, and the `VCA` line. For the GeSn example, both
+schemes write `SPOSCAR` with the species rows `Ge Sn` and the counts
+`16 16`, and the command prints
+
+```
+VASP VCA hint:
+  POSCAR species rows: Ge Sn
+  POSCAR counts:       16 16
+  POTCAR order:        Ge Sn  (concat one POTCAR per row; duplicate as needed)
+  INCAR:               VCA = 0.5 0.5
+```
+
+The same weights are returned by
+`phonopy.interface.vasp.get_vasp_vca_weights(cell)` for a cell with weighted
+atoms.
+
+<!-- "Forces for mixed-species cells" describes the force-reduction
+pipeline at FC build time, which is still under development. The
+content is preserved here for future reuse.
+
+#### Forces for mixed-species cells
+
+With the merge scheme, a VASP run on a supercell returns one force vector per
+atom of `phonon.unmerged_supercell`. The displacements in `Phonopy.dataset`
+are those of the sites in `phonon.supercell`, so the displacements and the
+forces of the dataset have different numbers of atoms. This is kept in
+`phonopy.yaml` and in the {ref}`FORCE_SETS format <file_forces_site_mixture>`.
+
+The forces on the atoms of each site are summed to the force on the site
+just before the force constants are calculated. The convention of the sum is
+chosen from `Phonopy.calculator`:
+
+- For VASP (and the default `None` calculator), the forces are summed as
+  they are,
+
+  ```
+  F_site = sum_k F_k
+  ```
+
+  because the forces in `vasprun.xml` already include the VCA weights
+  through the averaged potential.
+- For the other calculators, the forces are multiplied by the weights of
+  the atoms before the sum,
+
+  ```
+  F_site = sum_k (w_k * F_k)
+  ```
+
+The forces on the atoms are kept in the dataset, so a different convention
+needs only the force constants to be calculated again.
+
+-->
+
 ## Definitions of variables
 
-(variable_primitive_matrix)=
-
-### Primitive matrix
-
-Primitive matrix {math}`M_\mathrm{p}` is a tranformation matrix from lattice
-vectors to those of a primitive cell if there exists the primitive cell in the
-lattice vectors. Following a crystallography convention, the transformation is
-given by
-
-```{math}
-( \mathbf{a}_\mathrm{p} \; \mathbf{b}_\mathrm{p} \; \mathbf{c}_\mathrm{p} ) = (
-\mathbf{a}_\mathrm{u} \; \mathbf{b}_\mathrm{u} \; \mathbf{c}_\mathrm{u} )
-M_\mathrm{p}
-```
-
-where {math}`\mathbf{a}_\mathrm{u}`, {math}`\mathbf{b}_\mathrm{u}`, and
-{math}`\mathbf{c}_\mathrm{u}` are the column vectors of the original lattice
-vectors, and {math}`\mathbf{a}_\mathrm{p}`, {math}`\mathbf{b}_\mathrm{p}`, and
-{math}`\mathbf{c}_\mathrm{p}` are the column vectors of the primitive lattice
-vectors. Be careful that the lattice vectors of the `PhonopyAtoms` class are the
-row vectors ({ref}`phonopy_Atoms_cell`). Therefore the phonopy code, which
-relies on the `PhonopyAtoms` class, is usually written such as
-
-```python
-primitive_lattice = np.dot(original_lattice.T, primitive_matrix).T,
-```
-
-or equivalently,
-
-```python
-primitive_lattice = np.dot(primitive_matrix.T, original_lattice)
-```
-
 (variable_supercell_matrix)=
-
 ### Supercell matrix
 
-Supercell matrix {math}`M_\mathrm{s}` is a transformation matrix from lattice
+Supercell matrix {math}`\mathrm{M}_\mathrm{s}` is a transformation matrix from lattice
 vectors to those of a super cell. Following a crystallography convention, the
 transformation is given by
 
 ```{math}
 ( \mathbf{a}_\mathrm{s} \; \mathbf{b}_\mathrm{s} \; \mathbf{c}_\mathrm{s} ) = (
 \mathbf{a}_\mathrm{u} \; \mathbf{b}_\mathrm{u} \; \mathbf{c}_\mathrm{u} )
-M_\mathrm{s}
+\mathrm{M}_\mathrm{s}
 ```
 
 where {math}`\mathbf{a}_\mathrm{u}`, {math}`\mathbf{b}_\mathrm{u}`, and
@@ -673,13 +1044,33 @@ row vectors ({ref}`phonopy_Atoms_cell`). Therefore the phonopy code, which
 relies on the `PhonopyAtoms` class, is usually written such as
 
 ```python
-supercell_lattice = np.dot(original_lattice.T, supercell_matrix).T,
+supercell_lattice = ((original_lattice.T @ supercell_matrix).T,)
 ```
 
-or equivalently,
+(variable_primitive_matrix)=
+### Primitive matrix
+
+Primitive matrix {math}`\mathrm{M}_\mathrm{p}` is a transformation matrix from lattice
+vectors to those of a primitive cell if there exists the primitive cell in the
+lattice vectors. Following a crystallography convention, the transformation is
+given by
+
+```{math}
+( \mathbf{a}_\mathrm{p} \; \mathbf{b}_\mathrm{p} \; \mathbf{c}_\mathrm{p} ) = (
+\mathbf{a}_\mathrm{s} \; \mathbf{b}_\mathrm{s} \; \mathbf{c}_\mathrm{s} )
+\mathrm{M}_\mathrm{s}^{-1} \mathrm{M}_\mathrm{p}
+```
+
+where {math}`\mathbf{a}_\mathrm{p}`, {math}`\mathbf{b}_\mathrm{p}`, and
+{math}`\mathbf{c}_\mathrm{p}` are the column vectors of the primitive lattice
+vectors. Be careful that the lattice vectors of the `PhonopyAtoms` class are the
+row vectors ({ref}`phonopy_Atoms_cell`). Therefore the phonopy code, which
+relies on the `PhonopyAtoms` class, is usually written such as
 
 ```python
-supercell_lattice = np.dot(supercell_matrix.T, original_lattice)
+primitive_lattice = (
+    (supercell_lattice.T @ np.linalg.inv(supercell_matrix) @ primitive_matrix).T,
+)
 ```
 
 ### Symmetry search tolerance
@@ -687,6 +1078,57 @@ supercell_lattice = np.dot(supercell_matrix.T, original_lattice)
 Symmetry search tolerance (often the name `symprec` is used in phonopy) is used
 to determine symmetry operations of the crystal structures. The physical unit
 follows that of input crystal structure.
+
+(phonopy_load)=
+## Load phonopy settings `phonopy.load`
+
+`phonopy.load` is a convenient function that creates a `Phonopy` instance by
+loading data from a `phonopy_xxx.yaml` file, which may include all the necessary
+information to run phonopy. A typical usage is:
+
+```python
+import phonopy
+
+phonon = phonopy.load("phonopy_params.yaml")
+```
+
+If `phonopy_params.yaml` contains a displacement-force dataset and you want to
+avoid producing force constants, set `produce_fc=False`:
+
+```python
+phonon = phonopy.load("phonopy_params.yaml", produce_fc=False)
+```
+
+Alternatively, if you have either `phonopy.yaml` (or `phonopy_disp.yaml`) along
+with a `FORCE_SETS` file, you can create a `Phonopy` object like this:
+
+```python
+phonon = phonopy.load("phonopy.yaml", force_sets_filename="FORCE_SETS")
+```
+
+In this case, the command reads the structure information from `phonopy.yaml`
+and the displacement-force data from `FORCE_SETS` to create the `Phonopy`
+instance.
+
+If your current directory contains the following files:
+
+```bash
+% ls
+BORN  FORCE_SETS  phonopy.yaml
+```
+
+then both the `BORN` and `FORCE_SETS` files will be read automatically by
+
+```python
+phonon = phonopy.load("phonopy.yaml")
+```
+
+For more details, see the function's docstring:
+
+```python
+In [1]: import phonopy
+In [2]: help(phonopy.load)
+```
 
 (phonopy_read_write_structure)=
 ## Read and write crystal structures
@@ -779,7 +1221,7 @@ VASP code by the unit cell.
 ```python
 import io
 import numpy as np
-from phonopy.units import Hartree, Bohr
+from phonopy.physical_units import get_physical_units
 from phonopy.structure.symmetry import symmetrize_borns_and_epsilon
 from phonopy.interface.vasp import VasprunxmlExpat
 
@@ -800,7 +1242,8 @@ borns_, epsilon_ = symmetrize_borns_and_epsilon(
     supercell_matrix=np.diag([2, 2, 2]),
     symprec=1e-5)
 
+units = get_physical_units()
 nac_params = {'born': borns_,
-              'factor': Hartree * Bohr,
+              'factor': units.Hartree * units.Bohr,
               'dielectric': epsilon_}
 ```

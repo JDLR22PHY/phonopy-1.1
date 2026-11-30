@@ -1,77 +1,90 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """PhonopyAtoms class and routines related to atoms."""
 
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
 from __future__ import annotations
 
+import dataclasses
 import re
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from math import gcd
-from typing import Optional, Union
+from typing import TypedDict
 
 import numpy as np
+from numpy.typing import NDArray
+
+from phonopy.structure.atomic_data import get_atomic_data
 
 
-def Atoms(*args, **kwargs):
+class _PointEntry(TypedDict, total=False):
+    coordinates: list[float]
+    symbol: str
+    extended_symbol: str
+    mass: float
+    magnetic_moment: float | list[float]
+    mixture: list[list]  # [[symbol_str, weight_float], ...] for a mixed-species site
+    weight: float  # non-merge concentration for a weighted real species
+
+
+class _CellDictBase(TypedDict):
+    """Base class holding the required field of CellDict.
+
+    Separated from CellDict because TypedDict does not support mixing required
+    and optional fields in a single class (Python < 3.11). Required fields are
+    defined here with the default total=True, while optional fields are added
+    in the subclass with total=False.
+
+    """
+
+    lattice: list[list[float]]
+
+
+class CellDict(_CellDictBase, total=False):
+    """Dict representation of a crystal cell as parsed from phonopy YAML."""
+
+    points: list[_PointEntry]
+
+
+def Atoms(*args, **kwargs) -> PhonopyAtoms:
     """Atoms class that is same as PhonopyAtoms class.
 
     This exists backward compatibility.
 
     """
+    # REMOVE-AT-V5
     warnings.warn(
-        "phonopy.atoms.Atoms is deprecated. Please use "
-        "PhonopyAtoms instead of Atoms.",
+        "phonopy.atoms.Atoms is deprecated. Please use PhonopyAtoms instead of Atoms.",
         DeprecationWarning,
         stacklevel=2,
     )
     return PhonopyAtoms(*args, **kwargs)
 
 
-def split_symbol_and_index(symnum: str):
-    """Split symbol and index.
+_SYMBOL_INDEX_RE = re.compile(r"^([A-Z][a-z]{0,2})([0-9]*)$")
+
+
+def split_symbol_and_index(symnum: str) -> tuple[str, int]:
+    """Split a single-element symbol with an optional natural-number suffix.
+
+    Accepted: a single chemical symbol (1 uppercase letter, optionally followed
+    by up to 2 lowercase letters — Uuo etc.), optionally followed by digits
+    forming a positive integer suffix.
 
     H --> H, 0
     H2 --> H, 2
+    Cl1 --> Cl, 1
+    Uuo --> Uuo, 0
+
+    Composite symbols like "GeSn" or invalid forms like "Cl_1" raise
+    RuntimeError.
 
     """
-    m = re.match(r"([a-zA-Z]+)([0-9]*)", symnum)
-    symbol, index = m.groups()
-    if symnum != f"{symbol}{index}":
+    m = _SYMBOL_INDEX_RE.match(symnum)
+    if m is None:
         raise RuntimeError(f"Invalid symbol: {symnum}.")
-    if index:
-        index = int(index)
+    symbol, index_str = m.groups()
+    if index_str:
+        index = int(index_str)
         if index < 1:
             raise RuntimeError(
                 f"Invalid symbol. Index has to be greater than 0: {symnum}."
@@ -81,626 +94,1073 @@ def split_symbol_and_index(symnum: str):
     return symbol, index
 
 
-class PhonopyAtoms:
-    """Class to represent crystal structure.
+@dataclasses.dataclass(frozen=True)
+class _Species:
+    """Identity of a chemical species used inside PhonopyAtoms.
 
-    Originally this aimed to be compatible ASE Atoms class, but now not.
+    Two atoms share a species iff all fields are equal.
 
-    Attributes
-    ----------
-    cell : np.ndarray
-        Basis vectors (a, b, c) given in row vectors.
-    positions : np.ndarray
-        Positions of atoms in Cartesian coordinates. shape=(natom, 3),
-        dtype='double', order='C'
-    scaled_positions : np.ndarray
-        Positions of atoms in fractional (crystallographic) coordinates.
-        shape=(natom, 3), dtype='double', order='C'
-    symbols : list[str]
-        List of chemical symbols of atoms. Chemical symbol + natural number is
-        allowed, e.g., "Cl1".
-    numbers : np.ndarray
-        Atomic numbers. Numbers cannot exceed 118. shape=(natom,), dtype='intc'
-    masses : np.ndarray, optional
-        Atomic masses. shape=(natom,), dtype='double'
-    magnetic_moments : np.ndarray, optional
-        shape=(natom,) or (natom, 3), dtype='double', order='C'
-    volume : float
-        Cell volume.
-    Z : int
-        Number of formula units in this cell.
+    Three forms exist:
+
+    1. Normal (single-element) species: ``atomic_number`` is set, ``mixture``
+       and ``weight`` are None. ``symbol`` carries the suffix ("Cl1") so that
+       "Cl" and "Cl1" are distinct species that share the same atomic number.
+       The suffix is a calculator-facing label (e.g. QE ATOMIC_SPECIES names
+       for isotopes or distinct pseudopotentials) carried through cell I/O
+       and per-atom masses; it deliberately does not affect symmetry search,
+       which sees atomic numbers (see ``PhonopyAtoms.totuple``).
+
+    2. Merged mixed-species site (merge-style mixture): ``atomic_number`` is None
+       and ``mixture`` holds the constituent (symbol, weight) pairs with weights
+       summing to 1.0. ``symbol`` is the composite label (e.g. "GeSn", or
+       "GeSn1"/"GeSn2" if the cell has multiple distinct GeSn mixtures).
+       Overlapping atoms are collapsed into one site per group (see
+       ``build_mixture_cell``).
+
+    3. Weighted real species (non-merge site mixture): ``atomic_number`` is
+       set and ``weight`` carries the per-atom concentration in ``(0, 1)``.
+       An atom of a co-located group always has a fractional concentration;
+       atoms without a concentration use ``weight=None`` (form 1), never
+       ``weight=1.0``. The atom keeps its real element symbol, atomic
+       number, and mass; co-located constituent atoms are kept as separate
+       atoms (see ``apply_site_mixture``). The weight distinguishes
+       co-located atoms of different concentration during symmetry
+       analysis.
+
+    Forms 2 and 3 model the same physics in different layouts and must not
+    coexist within one cell (checked by ``PhonopyAtoms._check``).
 
     """
 
-    _MOD_DIVISOR = 1000
+    symbol: str
+    atomic_number: int | None
+    mixture: tuple[tuple[str, float], ...] | None = None
+    weight: float | None = None
+
+    def __post_init__(self) -> None:
+        if (self.atomic_number is None) == (self.mixture is None):
+            raise ValueError("Exactly one of atomic_number or mixture must be set.")
+        if self.weight is not None:
+            if not 0 < self.weight < 1:
+                raise ValueError(
+                    f"weight must be in (0, 1), got {self.weight}: weight 0 "
+                    "would cause division by zero when recovering "
+                    "species-resolved forces, and an atom without a "
+                    "fractional concentration must use weight=None."
+                )
+            if self.mixture is not None:
+                raise ValueError(
+                    "weight is the per-species concentration of the non-merge "
+                    "non-merge scheme and cannot be combined with a merged mixture "
+                    "species."
+                )
+
+
+def _dedup_species(
+    per_atom_species: Iterable[_Species],
+) -> tuple[list[_Species], NDArray[np.int64]]:
+    """Deduplicate per-atom species into a (species_table, species_ids) pair.
+
+    The table keeps the first-appearance order of distinct species; each
+    atom's id points at its species entry.
+
+    """
+    seen: dict[_Species, int] = {}
+    table: list[_Species] = []
+    ids: list[int] = []
+    for sp in per_atom_species:
+        sid = seen.get(sp)
+        if sid is None:
+            sid = len(table)
+            table.append(sp)
+            seen[sp] = sid
+        ids.append(sid)
+    return table, np.array(ids, dtype="int64")
+
+
+def build_species_table_from_mixtures(
+    mixtures: Sequence[Sequence[tuple[str, float]]],
+    sort_constituents: bool = True,
+) -> tuple[list[_Species], NDArray[np.int64]]:
+    """Convert per-atom species mixtures into a (species_table, species_ids) pair.
+
+    Each entry of ``mixtures`` is a list of ``(symbol, weight)`` pairs
+    describing the constituents of one atomic site. Weights must sum to 1.0.
+    A single-component entry of weight 1.0 is canonicalized to a normal
+    (single-element) species. The composite symbol of a true mixture is
+    derived as the concatenation of constituent symbols (e.g. "GeSn"); when
+    several distinct mixtures within the same cell would collide on the same
+    composite label, every colliding mixed species receives a 1-based suffix
+    (``"GeSn1"``, ``"GeSn2"``, ...) in table order while unique composites
+    stay unsuffixed.
+
+    Parameters
+    ----------
+    mixtures :
+        Per-site lists of ``(symbol, weight)`` pairs.
+    sort_constituents :
+        If True (default), each per-site mixture is reordered into a canonical
+        constituent order before deriving species identity and the composite
+        label. This treats two physically equivalent sites that differ only in
+        the order constituents were listed (e.g. ``[("Ge", 0.5), ("Sn", 0.5)]``
+        and ``[("Sn", 0.5), ("Ge", 0.5)]``) as the same species. The canonical
+        order is the order in which symbols first appear while scanning
+        ``mixtures`` in atom order, so the constituent order supplied by the
+        caller is preserved instead of being reordered alphabetically. The
+        rule is idempotent, so re-canonicalizing an already canonical set of
+        mixtures (e.g. on reload from yaml) is a no-op. Pass False to preserve
+        the caller's per-site order verbatim without deriving a common order.
+
+    The returned pair can be passed to ``PhonopyAtoms(species_table=...,
+    species_ids=...)``. Use cases include site mixtures
+    (see ``build_mixture_cell``) and any other site-disorder model
+    expressible as weighted constituent symbols.
+
+    """
+    symbol_map = get_atomic_data().symbol_map
+    rank: dict[str, int] = {}
+    if sort_constituents:
+        for atom_mixture in mixtures:
+            for s, _ in atom_mixture:
+                rank.setdefault(str(s), len(rank))
+    per_atom_species: list[_Species] = []
+    for atom_mixture in mixtures:
+        mix = tuple((str(s), float(w)) for s, w in atom_mixture)
+        if not mix:
+            raise ValueError("mixture entry must be non-empty.")
+        if sort_constituents:
+            mix = tuple(sorted(mix, key=lambda sw: rank[sw[0]]))
+        wsum = sum(w for _, w in mix)
+        if not np.isclose(wsum, 1.0):
+            raise ValueError(f"mixture weights must sum to 1.0, got {wsum} for {mix}.")
+        # Each component symbol may carry a suffix like "Cl1"; validate the
+        # base part exists in the periodic table.
+        for sym, _ in mix:
+            base, _ = split_symbol_and_index(sym)
+            if base not in symbol_map:
+                raise RuntimeError(f"Invalid symbol: {sym}.")
+        if len(mix) == 1:
+            sym, _ = mix[0]
+            base, _ = split_symbol_and_index(sym)
+            sp = _Species(symbol=sym, atomic_number=symbol_map[base])
+        else:
+            composite = "".join(s for s, _ in mix)
+            sp = _Species(symbol=composite, atomic_number=None, mixture=mix)
+        per_atom_species.append(sp)
+    species_list, ids = _dedup_species(per_atom_species)
+    species_list = _disambiguate_composite_labels(species_list)
+    return species_list, ids
+
+
+def build_species_table_from_symbols(
+    symbols: Sequence[str],
+    order: Sequence[str] | None = None,
+) -> tuple[list[_Species], NDArray[np.int64]]:
+    """Convert per-atom chemical symbols into a (species_table, species_ids) pair.
+
+    Each entry of ``symbols`` is a chemical symbol with an optional
+    natural-number suffix (e.g. ``"Cl"``, ``"Cl1"``); atoms sharing the same
+    symbol string share one species entry. This is the single-element
+    counterpart of ``build_species_table_from_mixtures``.
+
+    Parameters
+    ----------
+    symbols :
+        Per-atom chemical symbols.
+    order :
+        Optional sequence of distinct symbol strings giving the desired order
+        of entries in the returned species table. When omitted the table keeps
+        first-appearance order (as ``PhonopyAtoms(symbols=...)`` does). When
+        given, entries follow this order; symbols listed in ``order`` but
+        absent from ``symbols`` are dropped, and every symbol appearing in
+        ``symbols`` must be present in ``order``. This lets calculator readers
+        that carry an explicit type ordering (e.g. LAMMPS "Atom Type Labels")
+        preserve it through to ``PhonopyAtoms(species_table=...,
+        species_ids=...)``.
+
+    """
+    symbol_map = get_atomic_data().symbol_map
+    per_atom_species: list[_Species] = []
+    for symnum in symbols:
+        base, _ = split_symbol_and_index(symnum)
+        if base not in symbol_map:
+            raise RuntimeError(f"Invalid symbol: {symnum}.")
+        per_atom_species.append(_Species(symbol=symnum, atomic_number=symbol_map[base]))
+    table, ids = _dedup_species(per_atom_species)
+    if order is None:
+        return table, ids
+
+    sym_to_old = {sp.symbol: i for i, sp in enumerate(table)}
+    missing = set(sym_to_old) - set(order)
+    if missing:
+        raise ValueError(
+            f"order is missing symbols present in symbols: {sorted(missing)}."
+        )
+    ordered = [s for s in order if s in sym_to_old]
+    new_table = [table[sym_to_old[s]] for s in ordered]
+    old_to_new = {sym_to_old[s]: i for i, s in enumerate(ordered)}
+    new_ids = np.array([old_to_new[int(i)] for i in ids], dtype="int64")
+    return new_table, new_ids
+
+
+def _disambiguate_composite_labels(
+    species_table: list[_Species],
+) -> list[_Species]:
+    """Append 1-based suffixes to mixed-species symbols that collide.
+
+    Distinct mixtures may produce the same composite label
+    (e.g. two GeSn mixtures with different ratios both yield ``"GeSn"``).
+    When that happens within a single species table, every colliding mixed
+    species is renamed to ``"GeSn1"`` / ``"GeSn2"`` / ... in table order,
+    while unique composites stay unsuffixed. Non-mixture species are
+    untouched.
+
+    """
+    label_counts: dict[str, int] = {}
+    for sp in species_table:
+        if sp.mixture is not None:
+            label_counts[sp.symbol] = label_counts.get(sp.symbol, 0) + 1
+    duplicates = {label for label, count in label_counts.items() if count > 1}
+    if not duplicates:
+        return species_table
+
+    counters: dict[str, int] = {}
+    new_table: list[_Species] = []
+    for sp in species_table:
+        if sp.mixture is not None and sp.symbol in duplicates:
+            counters[sp.symbol] = counters.get(sp.symbol, 0) + 1
+            new_label = f"{sp.symbol}{counters[sp.symbol]}"
+            new_table.append(dataclasses.replace(sp, symbol=new_label))
+        else:
+            new_table.append(sp)
+    return new_table
+
+
+class PhonopyAtoms:
+    """Class to represent crystal structure.
+
+    Originally this class aimed to be compatible with the ASE ``Atoms``
+    class, but the APIs have since diverged.
+
+    A cell is described by basis vectors (``cell``), per-atom positions
+    (``positions`` / ``scaled_positions``), and per-atom species
+    information. Species can be expressed either as plain chemical
+    symbols (``symbols``) / atomic numbers (``numbers``) for ordinary
+    cells, or as a deduplicated table plus per-atom indices
+    (``species_table`` / ``species_ids``) which additionally supports
+    mixed-species sites for site mixtures. See
+    :ref:`phonopy_Atoms` for the tutorial-style overview and per-attribute
+    documentation below for details.
+
+    A chemical symbol may carry a natural-number suffix ("Cl1"). The
+    suffix is a calculator-facing label (e.g. distinct pseudopotentials or
+    isotopes in a Quantum ESPRESSO ``ATOMIC_SPECIES`` block); "Cl" and
+    "Cl1" are distinct species that share the same atomic number. The
+    three species views treat the suffix differently: ``symbols`` and
+    ``species_ids`` distinguish "Cl" from "Cl1", while ``numbers`` does
+    not (both are 17). Whether symmetry analysis distinguishes them is
+    controlled by ``distinguish_symbol_index`` (see :meth:`totuple`),
+    which selects ``species_ids`` (distinguish) or ``numbers`` (do not,
+    the default); force constants do not depend on the suffix.
+
+    """
 
     def __init__(
         self,
-        symbols: Optional[Sequence] = None,
-        numbers: Optional[Union[Sequence, np.ndarray]] = None,
-        masses: Optional[Union[Sequence, np.ndarray]] = None,
-        magnetic_moments: Optional[Union[Sequence, np.ndarray]] = None,
-        scaled_positions: Optional[Union[Sequence, np.ndarray]] = None,
-        positions: Optional[Union[Sequence, np.ndarray]] = None,
-        cell: Optional[Union[Sequence, np.ndarray]] = None,
-        atoms: Optional["PhonopyAtoms"] = None,
-        magmoms: Optional[Union[Sequence, np.ndarray]] = None,
-        pbc: Optional[bool] = None,
-    ):  # pbc is dummy argument, and never used.
-        """Init method."""
-        if magmoms is not None:
-            warnings.warn(
-                "PhonopyAtoms.__init__ parameter of magmoms is deprecated. "
-                "Use magnetic_moments instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        if pbc is not None:
-            warnings.warn(
-                "PhonopyAtoms.__init__ parameter of pbc is deprecated. "
-                "It is considered always True.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        if atoms:
-            warnings.warn(
-                "PhonopyAtoms.__init__ parameter of atoms is deprecated. "
-                "Use PhonopyAtoms.copy() instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            self._set_parameters(
-                numbers=atoms.numbers,
-                masses=atoms.masses,
-                magnetic_moments=atoms.magnetic_moments,
-                scaled_positions=atoms.scaled_positions,
-                cell=atoms.cell,
-            )
-        else:
-            self._set_parameters(
-                symbols=symbols,
-                numbers=numbers,
-                masses=masses,
-                magnetic_moments=magnetic_moments,
-                scaled_positions=scaled_positions,
-                positions=positions,
-                cell=cell,
-            )
+        symbols: Sequence[str] | None = None,
+        numbers: Sequence[int] | NDArray[np.int64] | None = None,
+        masses: Sequence[float] | NDArray[np.double] | None = None,
+        magnetic_moments: Sequence[float]
+        | Sequence[Sequence[float]]
+        | NDArray[np.double]
+        | None = None,
+        scaled_positions: Sequence[Sequence[float]] | NDArray[np.double] | None = None,
+        positions: Sequence[Sequence[float]] | NDArray[np.double] | None = None,
+        cell: Sequence[Sequence[float]] | NDArray[np.double] | None = None,
+        species_table: Sequence[_Species] | None = None,
+        species_ids: Sequence[int] | NDArray[np.int64] | None = None,
+    ) -> None:  # pbc is dummy argument, and never used.
+        """Set crystal structure parameters.
 
-    def _set_parameters(
-        self,
-        symbols: Optional[Sequence] = None,
-        numbers: Optional[Union[Sequence, np.ndarray]] = None,
-        masses: Optional[Union[Sequence, np.ndarray]] = None,
-        magnetic_moments: Optional[Union[Sequence, np.ndarray]] = None,
-        scaled_positions: Optional[Union[Sequence, np.ndarray]] = None,
-        positions: Optional[Union[Sequence, np.ndarray]] = None,
-        cell: Optional[Union[Sequence, np.ndarray]] = None,
-    ):
-        self._cell = None
-        self._scaled_positions = None
+        Exactly one of the species inputs (``symbols``, ``numbers``, or
+        the ``species_table`` / ``species_ids`` pair) must be supplied.
+        Exactly one of the position inputs (``positions`` or
+        ``scaled_positions``) must be supplied.
+
+        Parameters
+        ----------
+        symbols : sequence of str, optional
+            Per-atom chemical symbols (``"Si"``, ``"Cl1"``, ...).
+            Shorthand for ordinary cells. Atomic numbers and default
+            masses are derived from these.
+        numbers : sequence of int, optional
+            Per-atom atomic numbers in 1..118. Shorthand alternative to
+            ``symbols``.
+        species_table : sequence of _Species, optional
+            Canonical deduplicated species table. Used together with
+            ``species_ids``. Required for cells containing mixed-species
+            sites (see
+            :func:`build_species_table_from_mixtures`) and by
+            cell-manipulation helpers (supercell, primitive, trimmed
+            cell) that already know the species identity.
+        species_ids : sequence of int, optional
+            Per-atom index into ``species_table``. Used together with
+            ``species_table``.
+        masses : sequence of float, optional
+            Per-atom atomic masses. If omitted, masses are derived from
+            the species.
+        magnetic_moments : array_like, optional
+            Per-atom magnetic moments. ``shape=(natom,)`` for scalar
+            moments or ``shape=(natom, 3)`` for vector moments.
+        cell : array_like
+            Basis vectors as row vectors. ``shape=(3, 3)``.
+        positions : array_like, optional
+            Per-atom positions in Cartesian coordinates.
+            ``shape=(natom, 3)``. Mutually exclusive with
+            ``scaled_positions``.
+        scaled_positions : array_like, optional
+            Per-atom positions in fractional (crystallographic)
+            coordinates. ``shape=(natom, 3)``. Mutually exclusive with
+            ``positions``.
+
+        """
+        self._cell: NDArray[np.double]
+        self._scaled_positions: NDArray[np.double]
+        self._species: list[_Species]
+        self._species_ids: NDArray[np.int64]
+        self._magnetic_moments: NDArray[np.double] | None
+        self._masses: NDArray[np.double]
+
         self._set_cell_and_positions(
             cell, positions=positions, scaled_positions=scaled_positions
         )
 
-        self._symbols = symbols
+        if (species_table is None) != (species_ids is None):
+            raise ValueError(
+                "species_table and species_ids must be specified together."
+            )
+        n_specified = sum(x is not None for x in (symbols, numbers, species_table))
+        if n_specified == 0:
+            raise RuntimeError(
+                "One of symbols, numbers, or (species_table, species_ids) "
+                "has to be specified."
+            )
+        if n_specified > 1:
+            raise ValueError(
+                "symbols, numbers, and species_table are mutually exclusive."
+            )
 
-        self._numbers_with_shifts = None
-        if numbers is not None:
-            if (np.array(numbers) > 118).any():  # 118 is the max atomic number.
-                raise RuntimeError("Atomic numbers cannot be larger than 118.")
-            self._numbers_with_shifts = np.array(numbers, dtype="intc")
+        if symbols is not None:
+            self._build_species_from_symbols(list(symbols))
+        elif numbers is not None:
+            self._build_species_from_numbers(np.asarray(numbers, dtype="int64"))
+        else:
+            assert species_table is not None and species_ids is not None
+            self._species = list(species_table)
+            self._species_ids = np.array(species_ids, dtype="int64")
 
-        self._masses = None
-        self._set_masses(masses)
+        if masses is not None:
+            self._set_masses(masses)
+        else:
+            self._set_default_masses()
 
-        # (initial) magnetic moments
-        self._magnetic_moments = None
         self._set_magnetic_moments(magnetic_moments)
 
-        # numbers <--> symbols
-        if self._numbers_with_shifts is not None:  # number --> symbol
-            self._numbers_to_symbols()
-        elif self._symbols is not None:  # symbol --> number
-            self._symbols_to_numbers()
-
-        # symbol --> mass
-        if self._symbols and (self._masses is None):
-            if (self._numbers_with_shifts > 118).any():  # 118 is the max atomic number.
-                raise RuntimeError(
-                    "Masses have to be specified when special symbols are used."
-                )
-            self._symbols_to_masses()
-
         self._check()
-        self._finalize()
 
-    def __len__(self):
-        """Return number of atoms."""
-        return len(self.numbers)
+    def __len__(self) -> int:
+        """Return the number of atoms in the cell."""
+        return len(self._species_ids)
 
     @property
-    def cell(self):
-        """Setter and getter of basis vectors. For getter, copy is returned."""
+    def cell(self) -> NDArray[np.double]:
+        """Setter and getter of basis vectors.
+
+        Basis vectors (a, b, c) given as row vectors.
+        ``shape=(3, 3)``, ``dtype='double'``, ``order='C'``.
+        For getter, a copy is returned.
+
+        """
         return self._cell.copy()
 
     @cell.setter
-    def cell(self, cell):
+    def cell(self, cell: Sequence[Sequence[float]] | NDArray[np.double]) -> None:
         self._set_cell(cell)
         self._check()
 
-    def set_cell(self, cell):
-        """Set basis vectors."""
-        warnings.warn(
-            "PhonopyAtoms.set_cell() is deprecated. Use cell attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.cell = cell
-
-    def get_cell(self):
-        """Return copy of basis vectors."""
-        warnings.warn(
-            "PhonopyAtoms.get_cell() is deprecated. Use cell attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.cell
-
     @property
-    def positions(self):
-        """Setter and getter of positions in Cartesian coordinates."""
+    def positions(self) -> NDArray[np.double]:
+        """Setter and getter of positions in Cartesian coordinates.
+
+        ``shape=(natom, 3)``, ``dtype='double'``, ``order='C'``.
+
+        """
         return np.array(
             np.dot(self._scaled_positions, self._cell), dtype="double", order="C"
         )
 
     @positions.setter
-    def positions(self, positions):
+    def positions(self, positions: Sequence[Sequence[float]] | NDArray[np.double]):
         self._set_positions(positions)
         self._check()
 
-    def get_positions(self):
-        """Return positions in Cartesian coordinates."""
-        warnings.warn(
-            "PhonopyAtoms.get_positions() is deprecated. "
-            "Use positions attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.positions
-
-    def set_positions(self, positions):
-        """Set positions in Cartesian coordinates."""
-        warnings.warn(
-            "PhonopyAtoms.set_positions() is deprecated. "
-            "Use positions attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.positions = positions
-
     @property
-    def scaled_positions(self):
-        """Setter and getter of scaled positions. For getter, copy is returned."""
+    def scaled_positions(self) -> NDArray[np.double]:
+        """Setter and getter of scaled positions.
+
+        Positions of atoms in fractional (crystallographic) coordinates.
+        ``shape=(natom, 3)``, ``dtype='double'``, ``order='C'``.
+        For getter, a copy is returned.
+
+        """
         return self._scaled_positions.copy()
 
     @scaled_positions.setter
-    def scaled_positions(self, scaled_positions):
+    def scaled_positions(
+        self, scaled_positions: Sequence[Sequence[float]] | NDArray[np.double]
+    ):
         self._set_scaled_positions(scaled_positions)
         self._check()
 
-    def get_scaled_positions(self):
-        """Return scaled positions."""
-        warnings.warn(
-            "PhonopyAtoms.get_scaled_positions() is deprecated. "
-            "Use scaled_positions attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.scaled_positions
+    @property
+    def symbols(self) -> list[str]:
+        """Chemical symbols per atom.
 
-    def set_scaled_positions(self, scaled_positions):
-        """Set scaled positions."""
-        warnings.warn(
-            "PhonopyAtoms.set_scaled_positions() is deprecated. "
-            "Use scaled_positions attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.scaled_positions = scaled_positions
+        Chemical symbol with an appended natural number is allowed, e.g.,
+        ``"Cl1"``. Mixed-species sites carry a composite label formed by
+        concatenating constituent symbols (e.g., ``"GeSn"``).
+
+        """
+        return [self._species[sid].symbol for sid in self._species_ids]
 
     @property
-    def symbols(self):
-        """Setter and getter of chemical symbols."""
-        return self._symbols[:]
+    def species_ids(self) -> NDArray[np.int64]:
+        """Per-atom index into ``species_table``.
 
-    @symbols.setter
-    def symbols(self, symbols):
-        warnings.warn(
-            "Setter of PhonopyAtoms.symbols is deprecated.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self._symbols = symbols
-        self._check()
-        self._symbols_to_numbers()
-        self._symbols_to_masses()
+        Atoms that reference the same ``species_table`` entry share the
+        same id; ordinary ``"Cl"`` and labeled ``"Cl1"`` get different
+        ids, and two atoms differing only in mixture composition or
+        weights also get different ids. Suitable as the ``types``
+        argument for spglib when atoms with the same atomic number but
+        different symbol suffix must be distinguished.
+        ``shape=(natom,)``, ``dtype='int64'``.
+        For getter, a copy is returned.
 
-    def get_chemical_symbols(self):
-        """Return chemical symbols."""
-        warnings.warn(
-            "PhonopyAtoms.get_chemical_symbols() is deprecated. "
-            "Use symbols attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.symbols
-
-    def set_chemical_symbols(self, symbols):
-        """Set chemical symbols."""
-        warnings.warn(
-            "PhonopyAtoms.set_chemical_symbols() is deprecated. "
-            "Use symbols attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.symbols = symbols
+        """
+        return self._species_ids.copy()
 
     @property
-    def numbers_with_shifts(self):
-        """Getter of atomic numbers + MOD_DIVISOR * index."""
-        return self._numbers_with_shifts.copy()
+    def species_table(self) -> list[_Species]:
+        """Deduplicated species table indexed by ``species_ids``.
+
+        Each entry is either an ordinary single-element species (with
+        ``atomic_number`` set) or a weighted mixture (``mixture`` set to
+        a tuple of ``(symbol, weight)`` pairs summing to 1.0). See
+        :func:`phonopy.structure.atoms.build_species_table_from_mixtures`.
+        For getter, a shallow list copy is returned; ``_Species`` entries
+        are frozen dataclasses so the list elements are themselves
+        immutable.
+
+        """
+        return list(self._species)
 
     @property
-    def numbers(self):
-        """Setter and getter of atomic numbers. For getter, new array is returned."""
-        return np.array(
-            [n % self._MOD_DIVISOR for n in self._numbers_with_shifts], dtype="intc"
-        )
+    def numbers(self) -> NDArray[np.int64]:
+        """Atomic numbers per atom in 1..118.
 
-    @numbers.setter
-    def numbers(self, numbers):
-        if (np.array(numbers) > 118).any():  # 118 is the max atomic number.
-            raise RuntimeError("Atomic number is too large.")
-        warnings.warn(
-            "Setter of PhonopyAtoms.number is deprecated.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self._numbers_with_shifts = numbers
-        self._check()
-        self._numbers_to_symbols()
-        self._symbols_to_masses()
+        ``shape=(natom,)``, ``dtype='int64'``.
+        For getter, a new array is returned.
 
-    def get_atomic_numbers(self):
-        """Return atomic numbers."""
-        warnings.warn(
-            "PhonopyAtoms.get_atomic_numbers() is deprecated. "
-            "Use numbers attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.numbers
+        Raises ``RuntimeError`` if the cell contains any mixed-species
+        site, since a mixture has no single atomic number. Use
+        ``species_ids`` instead when an opaque per-atom species
+        discriminator is needed.
 
-    def set_atomic_numbers(self, numbers):
-        """Set atomic numbers."""
-        warnings.warn(
-            "PhonopyAtoms.set_atomic_numbers() is deprecated. "
-            "Use numbers attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.numbers = numbers
+        """
+        nums = []
+        for sid in self._species_ids:
+            sp = self._species[sid]
+            if sp.atomic_number is None:
+                raise RuntimeError(
+                    "cell.numbers is undefined for cells containing mixed-species "
+                    f"sites (species '{sp.symbol}'). Use cell.species_ids instead."
+                )
+            nums.append(sp.atomic_number)
+        return np.array(nums, dtype="int64")
 
     @property
-    def masses(self):
-        """Setter and getter of atomic masses. For getter copy is returned."""
-        if self._masses is None:
+    def has_mixtures(self) -> bool:
+        """Return True if the cell contains any mixed-species site.
+
+        ``True`` when any species in the cell is a weighted mixture of
+        constituents (a merged site mixture).
+
+        """
+        return any(sp.mixture is not None for sp in self._species)
+
+    @property
+    def has_weighted_species(self) -> bool:
+        """Return True if the cell contains any weighted real species.
+
+        ``True`` when any species carries a non-merge concentration
+        weight (see ``apply_site_mixture``).
+
+        """
+        return any(sp.weight is not None for sp in self._species)
+
+    @property
+    def is_site_mixture(self) -> bool:
+        """Return True if the cell carries any site-mixture information.
+
+        True when the cell has merged mixed-species sites
+        (``has_mixtures``) or weighted real species
+        (``has_weighted_species``), i.e. whenever co-located atoms or
+        fractional concentrations are present. These are exactly the
+        cells for which ``totuple`` hands species ids (rather than atomic
+        numbers) to spglib, so the species table must be used to rebuild
+        a cell from a spglib result.
+
+        """
+        return self.has_mixtures or self.has_weighted_species
+
+    @property
+    def mixture_weights(self) -> NDArray[np.double] | None:
+        """Per-atom concentration weights for the non-merge scheme.
+
+        Derived from the species table: ``species.weight`` per atom, with
+        1.0 for atoms whose species carries no weight. ``None`` when no
+        species carries a weight (ordinary cells and merge-style mixture
+        cells). Otherwise ``shape=(natom,)``, ``dtype='double'``, all
+        values in ``(0, 1]``. Set via :func:`apply_site_mixture`.
+
+        """
+        if not self.has_weighted_species:
             return None
-        else:
-            return self._masses.copy()
+        weights = [self._species[sid].weight for sid in self._species_ids]
+        return np.array([1.0 if w is None else w for w in weights], dtype="double")
+
+    @property
+    def permutation_types(self) -> NDArray[np.int64] | None:
+        """Per-atom type labels for symmetry-permutation matching, or None.
+
+        Returns ``species_ids`` when the cell has co-located atoms (site
+        mixtures / weighted species), so that permutation matching does not
+        pair atoms of different species sharing a position. Returns None for
+        ordinary cells, where positions are unique and matching by position
+        alone is correct (and typically faster). This is the ``types``
+        argument expected by
+        :func:`phonopy.structure.cells.compute_all_sg_permutations` and
+        :func:`phonopy.structure.cells.compute_permutation_for_rotation`.
+
+        """
+        if self.is_site_mixture:
+            return self.species_ids
+        return None
+
+    @property
+    def masses(self) -> NDArray[np.double]:
+        """Setter and getter of atomic masses.
+
+        For a mixed-species site, the mass is the weight-averaged sum
+        over its constituents.
+        ``shape=(natom,)``, ``dtype='double'``.
+        For getter, a copy is returned.
+
+        """
+        return self._masses.copy()
 
     @masses.setter
-    def masses(self, masses):
+    def masses(self, masses: Sequence[float] | NDArray[np.double]):
         self._set_masses(masses)
         self._check()
 
-    def get_masses(self):
-        """Return atomic masses."""
-        warnings.warn(
-            "PhonopyAtoms.get_masses() is deprecated. Use masses attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.masses
-
-    def set_masses(self, masses):
-        """Set atomic masses."""
-        warnings.warn(
-            "PhonopyAtoms.set_masses() is deprecated. Use masses attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.masses = masses
-
     @property
-    def magnetic_moments(self):
-        """Setter and getter of magnetic moments. For getter, copy is returned.
+    def magnetic_moments(self) -> NDArray[np.double] | None:
+        """Setter and getter of magnetic moments.
 
-        shape=(natom,) or (natom, 3), dtype='double', order='C'
+        ``shape=(natom,)`` or ``(natom, 3)``, ``dtype='double'``,
+        ``order='C'``.
 
-        For setter, the formar can be specified by (natom, 1), which will be
-        recognized as (natom,) and the latter can be specified by (natom * 3,),
-        which will be converted to (natom, 3).
+        For the setter, the former can also be specified as
+        ``(natom, 1)`` (recognized as ``(natom,)``) and the latter as
+        ``(natom * 3,)`` (converted to ``(natom, 3)``).
+        For getter, a copy is returned.
 
         """
         if self._magnetic_moments is None:
             return None
         else:
-            return self._magnetic_moments.copy()
+            if len(self._magnetic_moments) == len(self) * 3:
+                return np.reshape(self._magnetic_moments, (-1, 3)).copy()
+            elif len(self._magnetic_moments) == len(self):
+                return self._magnetic_moments.copy()
+            else:
+                raise RuntimeError(
+                    "_magnetic_moments has to have shape=(natom,) or (natom*3)."
+                )
 
     @magnetic_moments.setter
-    def magnetic_moments(self, magnetic_moments):
+    def magnetic_moments(
+        self,
+        magnetic_moments: Sequence[float]
+        | Sequence[Sequence[float]]
+        | NDArray[np.double]
+        | None,
+    ):
         self._set_magnetic_moments(magnetic_moments)
         self._check()
-        self._finalize()
-
-    def get_magnetic_moments(self):
-        """Return magnetic moments."""
-        warnings.warn(
-            "PhonopyAtoms.get_magnetic_moments() is deprecated. "
-            "Use magnetic_moments attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.magnetic_moments
-
-    def set_magnetic_moments(self, magmoms):
-        """Set magnetic moments."""
-        warnings.warn(
-            "PhonopyAtoms.set_magnetic_moments() is deprecated. "
-            "Use magnetic_moments attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.magnetic_moments = magmoms
 
     @property
-    def volume(self):
-        """Return cell volume."""
-        return np.linalg.det(self._cell)
+    def volume(self) -> float:
+        """Return the cell volume.
 
-    def get_volume(self):
-        """Return cell volume."""
-        warnings.warn(
-            "PhonopyAtoms.get_volume() is deprecated. " "Use volume attribute instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.volume
+        Computed as the determinant of the basis-vector matrix. The unit
+        follows that of the input ``cell`` (e.g., Angstrom^3 for an
+        Angstrom-valued ``cell``).
+
+        """
+        return float(np.linalg.det(self._cell))
 
     @property
-    def Z(self):
-        """Return number of formula units in this cell."""
-        count = {}
-        for n in self._numbers_with_shifts:
-            if n in count:
-                count[n] += 1
-            else:
-                count[n] = 1
+    def Z(self) -> int:
+        """Return the number of formula units in this cell.
+
+        Computed as the GCD of the per-species atom counts. For example,
+        a cell with 4 Fe and 8 O atoms returns 4.
+
+        """
+        count: dict[int, int] = {}
+        for sid in self._species_ids:
+            count[sid] = count.get(sid, 0) + 1
         values = list(count.values())
         x = values[0]
         for v in values[1:]:
             x = gcd(x, v)
         return x
 
-    def get_number_of_atoms(self):
-        """Return number of atoms."""
-        warnings.warn(
-            "PhonopyAtoms.get_number_of_atoms() is deprecated. "
-            "Use len(PhonopyAtoms).",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return len(self)
-
-    def _set_cell(self, cell):
+    def _set_cell(self, cell: Sequence[Sequence[float]] | NDArray[np.double]) -> None:
         _cell = np.array(cell, dtype="double", order="C")
         if _cell.shape == (3, 3):
             self._cell = _cell
         else:
             raise TypeError("Array shape of cell is not 3x3.")
 
-    def _set_positions(self, cart_positions):
+    def _set_positions(
+        self, cart_positions: Sequence[Sequence[float]] | NDArray[np.double]
+    ) -> None:
         self._scaled_positions = np.array(
             np.dot(cart_positions, np.linalg.inv(self._cell)), dtype="double", order="C"
         )
 
-    def _set_scaled_positions(self, scaled_positions):
+    def _set_scaled_positions(
+        self, scaled_positions: Sequence[Sequence[float]] | NDArray[np.double]
+    ) -> None:
         self._scaled_positions = np.array(scaled_positions, dtype="double", order="C")
 
-    def _set_masses(self, masses):
-        if masses is None:
-            self._masses = None
-        else:
-            self._masses = np.array(masses, dtype="double")
+    def _set_masses(self, masses: Sequence[float] | NDArray[np.double]) -> None:
+        self._masses = np.array(masses, dtype="double")
 
-    def _set_magnetic_moments(self, magmoms):
+    def _set_magnetic_moments(
+        self,
+        magmoms: Sequence[float]
+        | Sequence[Sequence[float]]
+        | NDArray[np.double]
+        | None,
+    ) -> None:
+        """Set magnetic moments in 1D array of shape=(natom,) or (natom*3)."""
         if magmoms is None:
             self._magnetic_moments = None
         else:
+            if len(np.ravel(magmoms)) not in (len(self) * 3, len(self)):
+                raise RuntimeError(
+                    "magnetic_moments has to have shape=(natom,) or (natom*3)."
+                )
             self._magnetic_moments = np.array(np.ravel(magmoms), dtype="double")
 
-    def _set_cell_and_positions(self, cell, positions=None, scaled_positions=None):
-        self._set_cell(cell)
+    def _set_cell_and_positions(
+        self,
+        cell: Sequence[Sequence[float]] | NDArray[np.double] | None = None,
+        positions: Sequence[Sequence[float]] | NDArray[np.double] | None = None,
+        scaled_positions: Sequence[Sequence[float]] | NDArray[np.double] | None = None,
+    ) -> None:
+        if cell is not None:
+            self._set_cell(cell)
         if positions is not None:
             self._set_positions(positions)
         elif scaled_positions is not None:
             self._set_scaled_positions(scaled_positions)
 
-    def _numbers_to_symbols(self):
-        symbols = []
-        for number in self._numbers_with_shifts:
-            n = number % self._MOD_DIVISOR
-            m = number // self._MOD_DIVISOR
-            if m > 0:
-                symbols.append(f"{atom_data[n][1]}{m}")
+    def _build_species_from_symbols(self, symbols: list[str]) -> None:
+        """Parse symbol strings and populate _species and _species_ids."""
+        self._species, self._species_ids = build_species_table_from_symbols(symbols)
+
+    def _build_species_from_numbers(self, numbers: NDArray[np.int64]) -> None:
+        """Populate _species and _species_ids from atomic numbers (1..118)."""
+        if numbers.size and ((numbers > 118).any() or (numbers < 1).any()):
+            raise ValueError("Atomic numbers must be in 1..118.")
+        atom_data = get_atomic_data().atom_data
+        per_atom_species = [
+            _Species(symbol=atom_data[n][1], atomic_number=int(n)) for n in numbers
+        ]
+        self._species, self._species_ids = _dedup_species(per_atom_species)
+
+    def _set_default_masses(self) -> None:
+        """Set _masses from the periodic table using each atom's species.
+
+        For a mixed-species site the mass is the weight-averaged sum of
+        constituent atomic masses (sum_j w_j * m_j).
+
+        """
+        atom_data = get_atomic_data().atom_data
+        symbol_map = get_atomic_data().symbol_map
+        masses: list[float] = []
+        undefined: set[str] = set()
+        for sid in self._species_ids:
+            sp = self._species[sid]
+            if sp.mixture is not None:
+                m_total = 0.0
+                bad = False
+                for sym, w in sp.mixture:
+                    base, _ = split_symbol_and_index(sym)
+                    cm = atom_data[symbol_map[base]][3]
+                    if cm is None:
+                        undefined.add(sym)
+                        bad = True
+                    else:
+                        m_total += w * cm
+                if not bad:
+                    masses.append(m_total)
             else:
-                symbols.append(f"{atom_data[n][1]}")
-        self._symbols = symbols
+                assert sp.atomic_number is not None
+                m = atom_data[sp.atomic_number][3]
+                if m is None:
+                    undefined.add(sp.symbol)
+                else:
+                    masses.append(m)
+        if undefined:
+            raise RuntimeError(
+                f"Masses of {undefined} are undefined. "
+                "These have to be specified by masses parameter."
+            )
+        self._masses = np.array(masses, dtype="double")
 
-    def _symbols_to_numbers(self):
-        numbers = []
-        for symnum in self._symbols:
-            symbol, index = split_symbol_and_index(symnum)
-            numbers.append(symbol_map[symbol] + self._MOD_DIVISOR * index)
+    def _check(self) -> None:
+        """Check number of elements in arrays.
 
-        self._numbers_with_shifts = np.array(numbers, dtype="intc")
-
-    def _symbols_to_masses(self):
-        masses = [atom_data[symbol_map[s]][3] for s in self._symbols]
-        if None in masses:
-            self._masses = None
-        else:
-            self._masses = np.array(masses, dtype="double")
-
-    def _check(self):
-        """Check number of eleemnts in arrays.
-
-        Do not modify the arrays. Modification of array shapes should be done in
-        ``self._finalize()``.
+        Do not modify the arrays.
 
         """
         if self._cell is None:
             raise RuntimeError("cell is not set.")
         if self._scaled_positions is None:
             raise RuntimeError("scaled_positions (positions) is not set.")
-        if self._numbers_with_shifts is None:
-            raise RuntimeError("numbers is not set.")
-        if len(self._numbers_with_shifts) != len(self._scaled_positions):
-            raise RuntimeError("len(numbers) != len(scaled_positions).")
-        if len(self._numbers_with_shifts) != len(self._symbols):
-            raise RuntimeError("len(numbers) != len(symbols).")
-        if self._masses is not None:
-            if len(self._numbers_with_shifts) != len(self._masses):
-                raise RuntimeError("len(numbers) != len(masses).")
+        if self._species_ids is None:
+            raise RuntimeError("species_ids is not set.")
+        natom = len(self._scaled_positions)
+        if len(self._species_ids) != natom:
+            raise RuntimeError("len(species_ids) != len(scaled_positions).")
+        if len(self._masses) != natom:
+            raise RuntimeError("len(masses) != len(scaled_positions).")
+        if self._species_ids.size and (
+            self._species_ids.max() >= len(self._species) or self._species_ids.min() < 0
+        ):
+            raise RuntimeError("species_ids out of range of species table.")
+        if len(set(self._species)) != len(self._species):
+            raise ValueError(
+                "species_table contains duplicate species; entries must be "
+                "unique so that species_ids identify a species unambiguously. "
+                "Build it via _dedup_species or "
+                "build_species_table_from_mixtures."
+            )
+        if len(np.unique(self._species_ids)) != len(self._species):
+            raise ValueError(
+                "species_table contains unused entries; every entry must be "
+                "referenced by some atom. Build it via _dedup_species or "
+                "prune unused entries before construction."
+            )
         if self._magnetic_moments is not None:
-            if len(self._magnetic_moments.ravel()) not in (len(self), len(self) * 3):
+            if len(self._magnetic_moments) not in (len(self), len(self) * 3):
                 raise RuntimeError(
-                    "magnetic_moments has to have shape=(natom,) or (natom, 3)."
+                    "_magnetic_moments has to have shape=(natom,) or (natom*3)."
                 )
+        if self.has_mixtures and self.has_weighted_species:
+            raise RuntimeError(
+                "Merged mixed-species sites (merge-style mixture) and weighted "
+                "real species (non-merge, species-resolved) cannot coexist in one cell."
+            )
 
-    def _finalize(self):
-        """Modify array shapes to those expeted to be exposed."""
-        # When non collinear magnetic moments is given in a flat array.
-        if self.magnetic_moments is not None:
-            if len(self.magnetic_moments.ravel()) == len(self) * 3:
-                self._magnetic_moments = np.reshape(self._magnetic_moments, (-1, 3))
+    def copy(self) -> PhonopyAtoms:
+        """Return an independent copy of this cell.
 
-    def copy(self):
-        """Return copy of itself."""
+        Internal arrays (cell, scaled positions, masses, magnetic
+        moments, species ids) are re-allocated by the constructor so
+        that mutating one cell does not affect the other. The species
+        table entries themselves are frozen dataclasses and are safe to
+        share.
+
+        """
         return PhonopyAtoms(
             cell=self._cell,
             scaled_positions=self._scaled_positions,
             masses=self._masses,
             magnetic_moments=self._magnetic_moments,
-            symbols=self._symbols,
+            species_table=self._species,
+            species_ids=self._species_ids,
         )
 
-    def totuple(self, distinguish_symbol_index: bool = False):
-        """Return (cell, scaled_position, numbers).
+    def totuple(
+        self, distinguish_symbol_index: bool = False
+    ) -> (
+        tuple[NDArray[np.double], NDArray[np.double], NDArray[np.int64]]
+        | tuple[
+            NDArray[np.double],
+            NDArray[np.double],
+            NDArray[np.int64],
+            NDArray[np.double] | None,
+        ]
+    ):
+        """Return ``(cell, scaled_positions, numbers)``.
 
-        If magmams is set, (cell, scaled_position, numbers, magmoms) is
-        returned.
+        If ``magnetic_moments`` is set,
+        ``(cell, scaled_positions, numbers, magnetic_moments)`` is
+        returned instead.
 
         Parameters
         ----------
-        with_symbol_index : bool
-            If True, number is replaced with atomic number + index *
-            self.MOD_DIVISOR.
+        distinguish_symbol_index : bool, optional
+            If True, the per-atom integer is the species id (atoms with
+            the same symbol but different suffix get different ids);
+            suitable as the ``types`` argument for spglib when
+            symbol-suffix groupings must be preserved. If False
+            (default), the per-atom integer is the atomic number, so
+            suffixed symbols ("Cl1") are deliberately NOT distinguished:
+            a suffix is a calculator-facing label (e.g. QE
+            ATOMIC_SPECIES for isotopes) and force constants do not
+            depend on it, so symmetry search treats such atoms as
+            equivalent. Mixture cells (both merge-style mixtures and
+            non-merge weighted species) always use ``species_ids``
+            regardless, since a merged mixture has no single atomic number
+            and weighted species at the same position must be
+            distinguished by concentration.
 
-            'H' --> 1
-            'H2' --> 1 + self.MOD_DIVISOR * 2
+        Returns
+        -------
+        tuple
+            ``(cell, scaled_positions, numbers)`` or
+            ``(cell, scaled_positions, numbers, magnetic_moments)``.
 
         """
-        if distinguish_symbol_index:
-            numbers = self._numbers_with_shifts
+        if distinguish_symbol_index or self.is_site_mixture:
+            numbers = self.species_ids
         else:
             numbers = self.numbers
 
         if self._magnetic_moments is None:
-            return (self._cell, self._scaled_positions, numbers)
+            return (self.cell, self.scaled_positions, numbers)
         else:
             return (
-                self._cell,
-                self._scaled_positions,
+                self.cell,
+                self.scaled_positions,
                 numbers,
-                self._magnetic_moments,
+                self.magnetic_moments,
             )
 
-    def to_tuple(self):
-        """Return (cell, scaled_position, numbers).
+    def get_yaml_lines(self) -> list[str]:
+        """Return the crystal structure as a list of yaml text lines.
 
-        If magmams is set, (cell, scaled_position, numbers, magmoms) is returned.
+        The content is given by get_cell_dict. The "z" option of the format
+        specification writes -0.0 as 0.0.
 
         """
-        warnings.warn(
-            "PhonopyAtoms.to_tuple() is deprecated. Use totuple() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.totuple()
-
-    def get_yaml_lines(self):
-        """Return list of text lines of crystal structure in yaml."""
+        cell_dict = get_cell_dict(self)
         lines = ["lattice:"]
-        for v, a in zip(self._cell, ("a", "b", "c")):
-            lines.append("- [ %21.15f, %21.15f, %21.15f ] # %s" % (v[0], v[1], v[2], a))
+        for pos, a in zip(cell_dict["lattice"], ("a", "b", "c"), strict=True):
+            lines.append(
+                f"- [ {pos[0]:z21.15f}, {pos[1]:z21.15f}, {pos[2]:z21.15f} ] # {a}"
+            )
         lines.append("points:")
-        if self._masses is None:
-            masses = [None] * len(self._symbols)
-        else:
-            masses = self._masses
-        if self._magnetic_moments is None:
-            magmoms = [None] * len(self._symbols)
-        else:
-            magmoms = self._magnetic_moments
-        for i, (s, num, v, m, mag) in enumerate(
-            zip(self._symbols, self.numbers, self._scaled_positions, masses, magmoms)
-        ):
-            formal_s = atom_data[num][1]
-            if s == formal_s:
-                lines.append(f"- symbol: {s} # {i + 1}")
-            else:
-                lines.append(f"- symbol: {formal_s} # {i + 1}")
-                lines.append(f"  extended_symbol: {s}")
-            lines.append("  coordinates: [ %18.15f, %18.15f, %18.15f ]" % tuple(v))
-            if m is not None:
-                lines.append("  mass: %f" % m)
-            if mag is not None:
-                if mag.ndim == 0:
-                    mag_str = f"{mag:.8f}"
+        for i, point in enumerate(cell_dict.get("points", [])):
+            lines.append(f"- symbol: {point['symbol']} # {i + 1}")
+            if "mixture" in point:
+                mix_str = ", ".join(f"[{s}, {w}]" for s, w in point["mixture"])
+                lines.append(f"  mixture: [ {mix_str} ]")
+            if "extended_symbol" in point:
+                lines.append(f"  extended_symbol: {point['extended_symbol']}")
+            c = point["coordinates"]
+            lines.append(
+                f"  coordinates: [ {c[0]:z18.15f}, {c[1]:z18.15f}, {c[2]:z18.15f} ]"
+            )
+            if "mass" in point:
+                lines.append("  mass: %f" % point["mass"])
+            if "weight" in point:
+                lines.append(f"  weight: {point['weight']}")
+            if "magnetic_moment" in point:
+                mag = point["magnetic_moment"]
+                if isinstance(mag, list):
+                    mag_str = f"[{mag[0]:z.8f}, {mag[1]:z.8f}, {mag[2]:z.8f}]"
                 else:
-                    mag_str = f"[{mag[0]:.8f}, {mag[1]:.8f}, {mag[2]:.8f}]"
+                    mag_str = f"{mag:z.8f}"
                 lines.append(f"  magnetic_moment: {mag_str}")
         return lines
 
-    def __str__(self):
-        """Return text lines of crystal structure in yaml."""
+    def __str__(self) -> str:
+        """Return the crystal structure as yaml text."""
         return "\n".join(self.get_yaml_lines())
 
+    def _get_element_counts(self) -> dict[str, int]:
+        """Return dict of element counts, with indices stripped from symbols."""
+        counts: dict[str, int] = {}
+        for symbol in self.symbols:
+            base_symbol = symbol.rstrip("0123456789")
+            counts[base_symbol] = counts.get(base_symbol, 0) + 1
+        return counts
 
-def parse_cell_dict(cell_dict: dict) -> Optional[PhonopyAtoms]:
+    def _build_formula(self, counts: dict[str, int], divisor: int = 1) -> str:
+        """Build formula string from element counts and optional divisor.
+
+        Parameters
+        ----------
+        counts : dict
+            Dictionary mapping element symbols to their counts
+        divisor : int, optional
+            Number to divide counts by, defaults to 1
+
+        Returns
+        -------
+        str
+            Formula string with elements in alphabetical order
+
+        """
+        if not counts:
+            return ""
+
+        formula_parts = []
+        for element in sorted(counts):
+            count = counts[element] // divisor
+            if count == 1:
+                formula_parts.append(element)
+            else:
+                formula_parts.append(f"{element}{count}")
+
+        return "".join(formula_parts)
+
+    @property
+    def formula(self) -> str:
+        """Return chemical formula as a string.
+
+        The formula is constructed by sorting elements alphabetically and
+        appending numbers for elements that appear more than once.
+        E.g., "Si2O4" for two Si and four O atoms.
+
+        """
+        counts = self._get_element_counts()
+        return self._build_formula(counts)
+
+    @property
+    def reduced_formula(self) -> str:
+        """Return reduced chemical formula as a string.
+
+        The reduced formula divides all element counts by their GCD.
+        E.g., "Fe4O8" becomes "Fe2O4".
+
+        """
+        counts = self._get_element_counts()
+        if not counts:
+            return ""
+
+        # Find GCD of all counts
+        numbers = list(counts.values())
+        divisor = numbers[0]
+        for n in numbers[1:]:
+            divisor = gcd(divisor, n)
+
+        return self._build_formula(counts, divisor)
+
+    @property
+    def normalized_formula(self) -> str:
+        """Return normalized formula as a string.
+
+        The normalized formula scales all element counts so they sum to 1.
+        E.g., "Fe2O3" becomes "Fe0.4O0.6".
+
+        """
+        counts = self._get_element_counts()
+        if not counts:
+            return ""
+
+        # Get total count
+        total = sum(counts.values())
+
+        # Build normalized formula string
+        formula_parts = []
+        for element in sorted(counts):
+            count = counts[element] / total
+            # Always show decimal for normalized formula
+            formula_parts.append(f"{element}{count:.3}")
+
+        return "".join(formula_parts)
+
+
+def get_cell_dict(cell: PhonopyAtoms) -> CellDict:
+    """Return dict representation of a cell, which parse_cell_dict reads back.
+
+    This is the content written by PhonopyAtoms.get_yaml_lines. A merged
+    mixed-species site has "mixture", a species whose symbol differs from the
+    element symbol (e.g. "Fe1") has "extended_symbol", and in a cell with
+    weighted species (see apply_site_mixture) every atom has "weight", which is
+    1.0 for a pure site.
+
+    """
+    atom_data = get_atomic_data().atom_data
+    if cell.magnetic_moments is None:
+        magmoms: list | NDArray = [None] * len(cell)
+    else:
+        magmoms = cell.magnetic_moments
+    has_weighted_species = cell.has_weighted_species
+    points: list[_PointEntry] = []
+    for sid, pos, mass, mag in zip(
+        cell._species_ids, cell.scaled_positions, cell.masses, magmoms, strict=True
+    ):
+        sp = cell._species[sid]
+        point: _PointEntry = {}
+        if sp.mixture is not None:
+            point["symbol"] = sp.symbol
+            point["mixture"] = [[s, w] for s, w in sp.mixture]
+        else:
+            assert sp.atomic_number is not None
+            formal_s = atom_data[sp.atomic_number][1]
+            point["symbol"] = formal_s
+            if sp.symbol != formal_s:
+                point["extended_symbol"] = sp.symbol
+        point["coordinates"] = [float(x) for x in pos]
+        if mass is not None:
+            point["mass"] = float(mass)
+        if has_weighted_species:
+            point["weight"] = sp.weight if sp.weight is not None else 1.0
+        if mag is not None:
+            if np.ndim(mag) == 0:
+                point["magnetic_moment"] = float(mag)
+            else:
+                point["magnetic_moment"] = [float(x) for x in mag]
+        points.append(point)
+    return {"lattice": [[float(x) for x in v] for v in cell.cell], "points": points}
+
+
+def parse_cell_dict(cell_dict: CellDict) -> PhonopyAtoms | None:
     """Parse cell dict."""
     lattice = None
     if "lattice" in cell_dict:
         lattice = cell_dict["lattice"]
     else:
         return None
-    points = []
-    symbols = []
-    masses = []
-    magnetic_moments = []
+    points: list = []
+    symbols: list[str] = []
+    masses: list[float] = []
+    magnetic_moments: list = []
+    mixture_per_atom: list[list[tuple[str, float]] | None] = []
+    weight_per_atom: list[float | None] = []
+    has_any_mixture = False
+    has_any_weight = False
     if "points" in cell_dict:
         for x in cell_dict["points"]:
             if "coordinates" in x:
@@ -709,665 +1169,95 @@ def parse_cell_dict(cell_dict: dict) -> Optional[PhonopyAtoms]:
                 symbols.append(x["extended_symbol"])
             elif "symbol" in x:  # like Fe
                 symbols.append(x["symbol"])
+            if "mixture" in x:
+                mix = [(str(s), float(w)) for s, w in x["mixture"]]
+                mixture_per_atom.append(mix)
+                has_any_mixture = True
+            else:
+                mixture_per_atom.append(None)
+            if "weight" in x:
+                # A pure site in a non-merge mixture cell is written as
+                # weight 1.0 for a self-describing yaml; normalize it back
+                # to None (the model form 1). The presence of the key marks
+                # a weighted-species cell, matching the writer's condition.
+                has_any_weight = True
+                w = float(x["weight"])
+                weight_per_atom.append(None if w == 1.0 else w)
+            else:
+                weight_per_atom.append(None)
             if "mass" in x:
                 masses.append(x["mass"])
             if "magnetic_moment" in x:
                 magnetic_moments.append(x["magnetic_moment"])
-    # For version < 1.10.9
-    elif "atoms" in cell_dict:
-        for x in cell_dict["atoms"]:
-            if "coordinates" not in x and "position" in x:
-                points.append(x["position"])
-            if "symbol" in x:
-                symbols.append(x["symbol"])
-            if "mass" in x:
-                masses.append(x["mass"])
 
-    if not masses:
-        masses = None
-    if not magnetic_moments:
-        magnetic_moments = None
+    masses_arg: list[float] | None = masses if masses else None
+    magmoms_arg: list | None = magnetic_moments if magnetic_moments else None
 
-    if points and symbols:
-        return PhonopyAtoms(
-            symbols=symbols,
-            cell=lattice,
-            masses=masses,
-            scaled_positions=points,
-            magnetic_moments=magnetic_moments,
-        )
-    else:
+    if not (points and symbols):
         return None
 
+    if has_any_weight:
+        # Non-merge cell: each atom keeps its real element and carries
+        # a concentration weight. Build the species table directly so the
+        # (symbol, weight) pairs become weighted real species.
+        symbol_map = get_atomic_data().symbol_map
+        per_atom_species: list[_Species] = []
+        for s, w in zip(symbols, weight_per_atom, strict=True):
+            base, _ = split_symbol_and_index(s)
+            per_atom_species.append(
+                _Species(symbol=s, atomic_number=symbol_map[base], weight=w)
+            )
+        species_table, species_ids = _dedup_species(per_atom_species)
+        return PhonopyAtoms(
+            cell=lattice,
+            scaled_positions=points,
+            masses=masses_arg,
+            magnetic_moments=magmoms_arg,
+            species_table=species_table,
+            species_ids=species_ids,
+        )
 
-# Pure Appl. Chem., Vol. 83, No. 2, pp. 359-396, 2011. is available
-# but the following list is from 2006.
-
-# Pure Appl. Chem., Vol. 78, No. 11, pp. 2051-2066, 2006.
-# The masses of following elements are obtained from wikipedia:
-# Ac: 227
-# Np: 237
-# Pm: 145
-# Tc: 98
-atom_data = [
-    [0, "X", "X", None],  # 0
-    [1, "H", "Hydrogen", 1.00794],  # 1
-    [2, "He", "Helium", 4.002602],  # 2
-    [3, "Li", "Lithium", 6.941],  # 3
-    [4, "Be", "Beryllium", 9.012182],  # 4
-    [5, "B", "Boron", 10.811],  # 5
-    [6, "C", "Carbon", 12.0107],  # 6
-    [7, "N", "Nitrogen", 14.0067],  # 7
-    [8, "O", "Oxygen", 15.9994],  # 8
-    [9, "F", "Fluorine", 18.9984032],  # 9
-    [10, "Ne", "Neon", 20.1797],  # 10
-    [11, "Na", "Sodium", 22.98976928],  # 11
-    [12, "Mg", "Magnesium", 24.3050],  # 12
-    [13, "Al", "Aluminium", 26.9815386],  # 13
-    [14, "Si", "Silicon", 28.0855],  # 14
-    [15, "P", "Phosphorus", 30.973762],  # 15
-    [16, "S", "Sulfur", 32.065],  # 16
-    [17, "Cl", "Chlorine", 35.453],  # 17
-    [18, "Ar", "Argon", 39.948],  # 18
-    [19, "K", "Potassium", 39.0983],  # 19
-    [20, "Ca", "Calcium", 40.078],  # 20
-    [21, "Sc", "Scandium", 44.955912],  # 21
-    [22, "Ti", "Titanium", 47.867],  # 22
-    [23, "V", "Vanadium", 50.9415],  # 23
-    [24, "Cr", "Chromium", 51.9961],  # 24
-    [25, "Mn", "Manganese", 54.938045],  # 25
-    [26, "Fe", "Iron", 55.845],  # 26
-    [27, "Co", "Cobalt", 58.933195],  # 27
-    [28, "Ni", "Nickel", 58.6934],  # 28
-    [29, "Cu", "Copper", 63.546],  # 29
-    [30, "Zn", "Zinc", 65.38],  # 30
-    [31, "Ga", "Gallium", 69.723],  # 31
-    [32, "Ge", "Germanium", 72.64],  # 32
-    [33, "As", "Arsenic", 74.92160],  # 33
-    [34, "Se", "Selenium", 78.96],  # 34
-    [35, "Br", "Bromine", 79.904],  # 35
-    [36, "Kr", "Krypton", 83.798],  # 36
-    [37, "Rb", "Rubidium", 85.4678],  # 37
-    [38, "Sr", "Strontium", 87.62],  # 38
-    [39, "Y", "Yttrium", 88.90585],  # 39
-    [40, "Zr", "Zirconium", 91.224],  # 40
-    [41, "Nb", "Niobium", 92.90638],  # 41
-    [42, "Mo", "Molybdenum", 95.96],  # 42
-    [43, "Tc", "Technetium", 98],  # 43 (mass is from wikipedia)
-    [44, "Ru", "Ruthenium", 101.07],  # 44
-    [45, "Rh", "Rhodium", 102.90550],  # 45
-    [46, "Pd", "Palladium", 106.42],  # 46
-    [47, "Ag", "Silver", 107.8682],  # 47
-    [48, "Cd", "Cadmium", 112.411],  # 48
-    [49, "In", "Indium", 114.818],  # 49
-    [50, "Sn", "Tin", 118.710],  # 50
-    [51, "Sb", "Antimony", 121.760],  # 51
-    [52, "Te", "Tellurium", 127.60],  # 52
-    [53, "I", "Iodine", 126.90447],  # 53
-    [54, "Xe", "Xenon", 131.293],  # 54
-    [55, "Cs", "Caesium", 132.9054519],  # 55
-    [56, "Ba", "Barium", 137.327],  # 56
-    [57, "La", "Lanthanum", 138.90547],  # 57
-    [58, "Ce", "Cerium", 140.116],  # 58
-    [59, "Pr", "Praseodymium", 140.90765],  # 59
-    [60, "Nd", "Neodymium", 144.242],  # 60
-    [61, "Pm", "Promethium", 145],  # 61 (mass is from wikipedia)
-    [62, "Sm", "Samarium", 150.36],  # 62
-    [63, "Eu", "Europium", 151.964],  # 63
-    [64, "Gd", "Gadolinium", 157.25],  # 64
-    [65, "Tb", "Terbium", 158.92535],  # 65
-    [66, "Dy", "Dysprosium", 162.500],  # 66
-    [67, "Ho", "Holmium", 164.93032],  # 67
-    [68, "Er", "Erbium", 167.259],  # 68
-    [69, "Tm", "Thulium", 168.93421],  # 69
-    [70, "Yb", "Ytterbium", 173.054],  # 70
-    [71, "Lu", "Lutetium", 174.9668],  # 71
-    [72, "Hf", "Hafnium", 178.49],  # 72
-    [73, "Ta", "Tantalum", 180.94788],  # 73
-    [74, "W", "Tungsten", 183.84],  # 74
-    [75, "Re", "Rhenium", 186.207],  # 75
-    [76, "Os", "Osmium", 190.23],  # 76
-    [77, "Ir", "Iridium", 192.217],  # 77
-    [78, "Pt", "Platinum", 195.084],  # 78
-    [79, "Au", "Gold", 196.966569],  # 79
-    [80, "Hg", "Mercury", 200.59],  # 80
-    [81, "Tl", "Thallium", 204.3833],  # 81
-    [82, "Pb", "Lead", 207.2],  # 82
-    [83, "Bi", "Bismuth", 208.98040],  # 83
-    [84, "Po", "Polonium", None],  # 84
-    [85, "At", "Astatine", None],  # 85
-    [86, "Rn", "Radon", None],  # 86
-    [87, "Fr", "Francium", None],  # 87
-    [88, "Ra", "Radium", None],  # 88
-    [89, "Ac", "Actinium", 227],  # 89 (mass is from wikipedia)
-    [90, "Th", "Thorium", 232.03806],  # 90
-    [91, "Pa", "Protactinium", 231.03588],  # 91
-    [92, "U", "Uranium", 238.02891],  # 92
-    [93, "Np", "Neptunium", 237],  # 93 (mass is from wikipedia)
-    [94, "Pu", "Plutonium", None],  # 94
-    [95, "Am", "Americium", None],  # 95
-    [96, "Cm", "Curium", None],  # 96
-    [97, "Bk", "Berkelium", None],  # 97
-    [98, "Cf", "Californium", None],  # 98
-    [99, "Es", "Einsteinium", None],  # 99
-    [100, "Fm", "Fermium", None],  # 100
-    [101, "Md", "Mendelevium", None],  # 101
-    [102, "No", "Nobelium", None],  # 102
-    [103, "Lr", "Lawrencium", None],  # 103
-    [104, "Rf", "Rutherfordium", None],  # 104
-    [105, "Db", "Dubnium", None],  # 105
-    [106, "Sg", "Seaborgium", None],  # 106
-    [107, "Bh", "Bohrium", None],  # 107
-    [108, "Hs", "Hassium", None],  # 108
-    [109, "Mt", "Meitnerium", None],  # 109
-    [110, "Ds", "Darmstadtium", None],  # 110
-    [111, "Rg", "Roentgenium", None],  # 111
-    [112, "Cn", "Copernicium", None],  # 112
-    [113, "Uut", "Ununtrium", None],  # 113
-    [114, "Uuq", "Ununquadium", None],  # 114
-    [115, "Uup", "Ununpentium", None],  # 115
-    [116, "Uuh", "Ununhexium", None],  # 116
-    [117, "Uus", "Ununseptium", None],  # 117
-    [118, "Uuo", "Ununoctium", None],  # 118
-]
-
-symbol_map = {
-    "H": 1,
-    "He": 2,
-    "Li": 3,
-    "Be": 4,
-    "B": 5,
-    "C": 6,
-    "N": 7,
-    "O": 8,
-    "F": 9,
-    "Ne": 10,
-    "Na": 11,
-    "Mg": 12,
-    "Al": 13,
-    "Si": 14,
-    "P": 15,
-    "S": 16,
-    "Cl": 17,
-    "Ar": 18,
-    "K": 19,
-    "Ca": 20,
-    "Sc": 21,
-    "Ti": 22,
-    "V": 23,
-    "Cr": 24,
-    "Mn": 25,
-    "Fe": 26,
-    "Co": 27,
-    "Ni": 28,
-    "Cu": 29,
-    "Zn": 30,
-    "Ga": 31,
-    "Ge": 32,
-    "As": 33,
-    "Se": 34,
-    "Br": 35,
-    "Kr": 36,
-    "Rb": 37,
-    "Sr": 38,
-    "Y": 39,
-    "Zr": 40,
-    "Nb": 41,
-    "Mo": 42,
-    "Tc": 43,
-    "Ru": 44,
-    "Rh": 45,
-    "Pd": 46,
-    "Ag": 47,
-    "Cd": 48,
-    "In": 49,
-    "Sn": 50,
-    "Sb": 51,
-    "Te": 52,
-    "I": 53,
-    "Xe": 54,
-    "Cs": 55,
-    "Ba": 56,
-    "La": 57,
-    "Ce": 58,
-    "Pr": 59,
-    "Nd": 60,
-    "Pm": 61,
-    "Sm": 62,
-    "Eu": 63,
-    "Gd": 64,
-    "Tb": 65,
-    "Dy": 66,
-    "Ho": 67,
-    "Er": 68,
-    "Tm": 69,
-    "Yb": 70,
-    "Lu": 71,
-    "Hf": 72,
-    "Ta": 73,
-    "W": 74,
-    "Re": 75,
-    "Os": 76,
-    "Ir": 77,
-    "Pt": 78,
-    "Au": 79,
-    "Hg": 80,
-    "Tl": 81,
-    "Pb": 82,
-    "Bi": 83,
-    "Po": 84,
-    "At": 85,
-    "Rn": 86,
-    "Fr": 87,
-    "Ra": 88,
-    "Ac": 89,
-    "Th": 90,
-    "Pa": 91,
-    "U": 92,
-    "Np": 93,
-    "Pu": 94,
-    "Am": 95,
-    "Cm": 96,
-    "Bk": 97,
-    "Cf": 98,
-    "Es": 99,
-    "Fm": 100,
-    "Md": 101,
-    "No": 102,
-    "Lr": 103,
-    "Rf": 104,
-    "Db": 105,
-    "Sg": 106,
-    "Bh": 107,
-    "Hs": 108,
-    "Mt": 109,
-    "Ds": 110,
-    "Rg": 111,
-    "Cn": 112,
-    "Uut": 113,
-    "Uuq": 114,
-    "Uup": 115,
-    "Uuh": 116,
-    "Uus": 117,
-    "Uuo": 118,
-}
+    if has_any_mixture:
+        # Cells with any mixed-species site route through
+        # build_species_table_from_mixtures; non-mixture atoms become
+        # single-component entries of weight 1.0 (canonicalized back to a
+        # normal species inside the factory). Composite symbols of true
+        # mixtures are re-derived, so suffix-numbered labels (e.g.
+        # "GeSn1"/"GeSn2") from the YAML are not preserved -- the species
+        # table still distinguishes them by mixture content.
+        mixtures: list[list[tuple[str, float]]] = []
+        for m, s in zip(mixture_per_atom, symbols, strict=True):
+            mixtures.append(m if m is not None else [(s, 1.0)])
+        species_table, species_ids = build_species_table_from_mixtures(mixtures)
+        return PhonopyAtoms(
+            cell=lattice,
+            scaled_positions=points,
+            masses=masses_arg,
+            magnetic_moments=magmoms_arg,
+            species_table=species_table,
+            species_ids=species_ids,
+        )
+    return PhonopyAtoms(
+        symbols=symbols,
+        cell=lattice,
+        masses=masses_arg,
+        scaled_positions=points,
+        magnetic_moments=magmoms_arg,
+    )
 
 
-isotope_data_CIAAW = {
-    # https://www.ciaaw.org/molybdenum.htm (accessed at 14th Jun. 2022)
-    # Isotope Mo
-    # Adam J. Mayer* and Michael E. Wieser, J. Anal. At. Spectrom., 2014, 29, 85
-    # DOI: 10.1039/c3ja50164g
-    # "The absolute isotopic composition and atomic weight of molybdenum in
-    # SRM 3134 using an isotopic double-spike"
-    "Mo": [
-        [92, 91.906807, 0.14649],
-        [94, 93.905084, 0.09187],
-        [95, 94.9058374, 0.15873],
-        [96, 95.9046748, 0.16673],
-        [97, 96.906017, 0.09582],
-        [98, 97.905404, 0.24292],
-        [100, 99.907468, 0.09744],
-    ]
-}
-
-# This data are obtained from
-# J. R. de Laeter, J. K. Böhlke, P. De Bièvre, H. Hidaka, H. S. Peiser,
-# K. J. R. Rosman and P. D. P. Taylor (2003).
-# "Atomic weights of the elements. Review 2000 (IUPAC Technical Report)"
-isotope_data = {
-    "H": [[1, 1.0078250319, 0.999885], [2, 2.0141017779, 0.000115]],
-    "He": [[3, 3.0160293094, 0.00000134], [4, 4.0026032497, 0.99999866]],
-    "Li": [[6, 6.0151223, 0.0759], [7, 7.0160041, 0.9241]],
-    "Be": [[9, 9.0121822, 1.0000]],
-    "B": [[10, 10.0129371, 0.199], [11, 11.0093055, 0.801]],
-    "C": [[12, 12, 0.9893], [13, 13.003354838, 0.0107]],
-    "N": [[14, 14.0030740074, 0.99636], [15, 15.000108973, 0.00364]],
-    "O": [
-        [16, 15.9949146223, 0.99757],
-        [17, 16.99913150, 0.00038],
-        [18, 17.9991604, 0.00205],
-    ],
-    "F": [[19, 18.99840320, 1.0000]],
-    "Ne": [
-        [20, 19.992440176, 0.9048],
-        [21, 20.99384674, 0.0027],
-        [22, 21.99138550, 0.0925],
-    ],
-    "Na": [[23, 22.98976966, 1.0000]],
-    "Mg": [
-        [24, 23.98504187, 0.7899],
-        [25, 24.98583700, 0.1000],
-        [26, 25.98259300, 0.1101],
-    ],
-    "Al": [[27, 26.98153841, 1.0000]],
-    "Si": [
-        [28, 27.97692649, 0.92223],
-        [29, 28.97649468, 0.04685],
-        [30, 29.97377018, 0.03092],
-    ],
-    "P": [[31, 30.97376149, 1.0000]],
-    "S": [
-        [32, 31.97207073, 0.9499],
-        [33, 32.97145854, 0.0075],
-        [34, 33.96786687, 0.0425],
-        [36, 35.96708088, 0.0001],
-    ],
-    "Cl": [[35, 34.96885271, 0.7576], [37, 36.96590260, 0.2424]],
-    "Ar": [
-        [36, 35.96754626, 0.003365],
-        [38, 37.9627322, 0.000632],
-        [40, 39.962383124, 0.996003],
-    ],
-    "K": [
-        [39, 38.96370, 0.932581],
-        [40, 39.96399867, 0.000117],
-        [41, 40.96182597, 0.067302],
-    ],
-    "Ca": [
-        [40, 39.9625912, 0.96941],
-        [42, 41.9586183, 0.00647],
-        [43, 42.9587668, 0.00135],
-        [44, 43.9554811, 0.02086],
-        [46, 45.9536927, 0.00004],
-        [48, 47.952533, 0.00187],
-    ],
-    "Sc": [[45, 44.9559102, 1.0000]],
-    "Ti": [
-        [46, 45.9526295, 0.0825],
-        [47, 46.9517637, 0.0744],
-        [48, 47.9479470, 0.7372],
-        [49, 48.9478707, 0.0541],
-        [50, 49.9447920, 0.0518],
-    ],
-    "V": [[50, 49.9471627, 0.00250], [51, 50.9439635, 0.99750]],
-    "Cr": [
-        [50, 49.9460495, 0.04345],
-        [52, 51.9405115, 0.83789],
-        [53, 52.9406534, 0.09501],
-        [54, 53.9388846, 0.02365],
-    ],
-    "Mn": [[55, 54.9380493, 1.0000]],
-    "Fe": [
-        [54, 53.9396147, 0.05845],
-        [56, 55.9349418, 0.91754],
-        [57, 56.9353983, 0.02119],
-        [58, 57.9332801, 0.00282],
-    ],
-    "Co": [[59, 58.9331999, 1.0000]],
-    "Ni": [
-        [58, 57.9353477, 0.680769],
-        [60, 59.9307903, 0.262231],
-        [61, 60.9310601, 0.011399],
-        [62, 61.9283484, 0.036345],
-        [64, 63.9279692, 0.009256],
-    ],
-    "Cu": [[63, 62.9296007, 0.6915], [65, 64.9277938, 0.3085]],
-    "Zn": [
-        [64, 63.9291461, 0.48268],
-        [66, 65.9260364, 0.27975],
-        [67, 66.9271305, 0.04102],
-        [68, 67.9248473, 0.19024],
-        [70, 69.925325, 0.00631],
-    ],
-    "Ga": [[69, 68.925581, 0.60108], [71, 70.9247073, 0.39892]],
-    "Ge": [
-        [70, 69.9242500, 0.2038],
-        [72, 71.9220763, 0.2731],
-        [73, 72.9234595, 0.0776],
-        [74, 73.9211784, 0.3672],
-        [76, 75.921402, 0.0783],
-    ],
-    "As": [[75, 74.9215966, 1.0000]],
-    "Se": [
-        [74, 73.9224767, 0.0089],
-        [76, 75.9192143, 0.0937],
-        [77, 76.9199148, 0.0763],
-        [78, 77.9173097, 0.2377],
-        [80, 79.9165221, 0.4961],
-        [82, 81.9167003, 0.0873],
-    ],
-    "Br": [[79, 78.9183379, 0.5069], [81, 80.916291, 0.4931]],
-    "Kr": [
-        [78, 77.920388, 0.00355],
-        [80, 79.916379, 0.02286],
-        [82, 81.9134850, 0.11593],
-        [83, 82.914137, 0.11500],
-        [84, 83.911508, 0.56987],
-        [86, 85.910615, 0.17279],
-    ],
-    "Rb": [[85, 84.9117924, 0.7217], [87, 86.9091858, 0.2783]],
-    "Sr": [
-        [84, 83.913426, 0.0056],
-        [86, 85.9092647, 0.0986],
-        [87, 86.9088816, 0.0700],
-        [88, 87.9056167, 0.8258],
-    ],
-    "Y": [[89, 88.9058485, 1.0000]],
-    "Zr": [
-        [90, 89.9047022, 0.5145],
-        [91, 90.9056434, 0.1122],
-        [92, 91.9050386, 0.1715],
-        [94, 93.9063144, 0.1738],
-        [96, 95.908275, 0.0280],
-    ],
-    "Nb": [[93, 92.9063762, 1.0000]],
-    "Mo": [
-        [92, 91.906810, 0.1477],
-        [94, 93.9050867, 0.0923],
-        [95, 94.9058406, 0.1590],
-        [96, 95.9046780, 0.1668],
-        [97, 96.9060201, 0.0956],
-        [98, 97.905406, 0.2419],
-        [100, 99.907476, 0.0967],
-    ],
-    "Tc": None,
-    "Ru": [
-        [96, 95.907604, 0.0554],
-        [98, 97.905287, 0.0187],
-        [99, 98.9059385, 0.1276],
-        [100, 99.9042189, 0.1260],
-        [101, 100.9055815, 0.1706],
-        [102, 101.9043488, 0.3155],
-        [104, 103.905430, 0.1862],
-    ],
-    "Rh": [[103, 102.905504, 1.0000]],
-    "Pd": [
-        [102, 101.905607, 0.0102],
-        [104, 103.904034, 0.1114],
-        [105, 104.905083, 0.2233],
-        [106, 105.903484, 0.2733],
-        [108, 107.903895, 0.2646],
-        [110, 109.905153, 0.1172],
-    ],
-    "Ag": [[107, 106.905093, 0.51839], [109, 108.904756, 0.48161]],
-    "Cd": [
-        [106, 105.906458, 0.0125],
-        [108, 107.904183, 0.0089],
-        [110, 109.903006, 0.1249],
-        [111, 110.904182, 0.1280],
-        [112, 111.9027577, 0.2413],
-        [113, 112.9044014, 0.1222],
-        [114, 113.9033586, 0.2873],
-        [116, 115.904756, 0.0749],
-    ],
-    "In": [[113, 112.904062, 0.0429], [115, 114.903879, 0.9571]],
-    "Sn": [
-        [112, 111.904822, 0.0097],
-        [114, 113.902783, 0.0066],
-        [115, 114.903347, 0.0034],
-        [116, 115.901745, 0.1454],
-        [117, 116.902955, 0.0768],
-        [118, 117.901608, 0.2422],
-        [119, 118.903311, 0.0859],
-        [120, 119.9021985, 0.3258],
-        [122, 121.9034411, 0.0463],
-        [124, 123.9052745, 0.0579],
-    ],
-    "Sb": [[121, 120.9038222, 0.5721], [123, 122.9042160, 0.4279]],
-    "Te": [
-        [120, 119.904026, 0.0009],
-        [122, 121.9030558, 0.0255],
-        [123, 122.9042711, 0.0089],
-        [124, 123.9028188, 0.0474],
-        [125, 124.9044241, 0.0707],
-        [126, 125.9033049, 0.1884],
-        [128, 127.9044615, 0.3174],
-        [130, 129.9062229, 0.3408],
-    ],
-    "I": [[127, 126.904468, 1.0000]],
-    "Xe": [
-        [124, 123.9058954, 0.000952],
-        [126, 125.904268, 0.000890],
-        [128, 127.9035305, 0.019102],
-        [129, 128.9047799, 0.264006],
-        [130, 129.9035089, 0.040710],
-        [131, 130.9050828, 0.212324],
-        [132, 131.9041546, 0.269086],
-        [134, 133.9053945, 0.104357],
-        [136, 135.907220, 0.088573],
-    ],
-    "Cs": [[133, 132.905447, 1.0000]],
-    "Ba": [
-        [130, 129.906311, 0.00106],
-        [132, 131.905056, 0.00101],
-        [134, 133.904504, 0.02417],
-        [135, 134.905684, 0.06592],
-        [136, 135.904571, 0.07854],
-        [137, 136.905822, 0.11232],
-        [138, 137.905242, 0.71698],
-    ],
-    "La": [[138, 137.907108, 0.00090], [139, 138.906349, 0.99910]],
-    "Ce": [
-        [136, 135.907140, 0.00185],
-        [138, 137.905986, 0.00251],
-        [140, 139.905435, 0.88450],
-        [142, 141.909241, 0.11114],
-    ],
-    "Pr": [[141, 140.907648, 1.0000]],
-    "Nd": [
-        [142, 141.907719, 0.272],
-        [143, 142.909810, 0.122],
-        [144, 143.910083, 0.238],
-        [145, 144.912569, 0.083],
-        [146, 145.913113, 0.172],
-        [148, 147.916889, 0.057],
-        [150, 149.920887, 0.056],
-    ],
-    "Pm": None,
-    "Sm": [
-        [144, 143.911996, 0.0307],
-        [147, 146.914894, 0.1499],
-        [148, 147.914818, 0.1124],
-        [149, 148.917180, 0.1382],
-        [150, 149.917272, 0.0738],
-        [152, 151.919729, 0.2675],
-        [154, 153.922206, 0.2275],
-    ],
-    "Eu": [[151, 150.919846, 0.4781], [153, 152.921227, 0.5219]],
-    "Gd": [
-        [152, 151.919789, 0.0020],
-        [154, 153.920862, 0.0218],
-        [155, 154.922619, 0.1480],
-        [156, 155.922120, 0.2047],
-        [157, 156.923957, 0.1565],
-        [158, 157.924101, 0.2484],
-        [160, 159.927051, 0.2186],
-    ],
-    "Tb": [[159, 158.925343, 1.0000]],
-    "Dy": [
-        [156, 155.924278, 0.00056],
-        [158, 157.924405, 0.00095],
-        [160, 159.925194, 0.02329],
-        [161, 160.926930, 0.18889],
-        [162, 161.926795, 0.25475],
-        [163, 162.928728, 0.24896],
-        [164, 163.929171, 0.28260],
-    ],
-    "Ho": [[165, 164.930319, 1.0000]],
-    "Er": [
-        [162, 161.928775, 0.00139],
-        [164, 163.929197, 0.01601],
-        [166, 165.930290, 0.33503],
-        [167, 166.932046, 0.22869],
-        [168, 167.932368, 0.26978],
-        [170, 169.935461, 0.14910],
-    ],
-    "Tm": [[169, 168.934211, 1.0000]],
-    "Yb": [
-        [168, 167.933895, 0.0013],
-        [170, 169.934759, 0.0304],
-        [171, 170.936323, 0.1428],
-        [172, 171.936378, 0.2183],
-        [173, 172.938207, 0.1613],
-        [174, 173.938858, 0.3183],
-        [176, 175.942569, 0.1276],
-    ],
-    "Lu": [[175, 174.9407682, 0.9741], [176, 175.9426827, 0.0259]],
-    "Hf": [
-        [174, 173.940042, 0.0016],
-        [176, 175.941403, 0.0526],
-        [177, 176.9432204, 0.1860],
-        [178, 177.9436981, 0.2728],
-        [179, 178.9458154, 0.1362],
-        [180, 179.9465488, 0.3508],
-    ],
-    "Ta": [[180, 179.947466, 0.00012], [181, 180.947996, 0.99988]],
-    "W": [
-        [180, 179.946706, 0.0012],
-        [182, 181.948205, 0.2650],
-        [183, 182.9502242, 0.1431],
-        [184, 183.9509323, 0.3064],
-        [186, 185.95436, 0.2843],
-    ],
-    "Re": [[185, 184.952955, 0.3740], [187, 186.9557505, 0.6260]],
-    "Os": [
-        [184, 183.952491, 0.0002],
-        [186, 185.953838, 0.0159],
-        [187, 186.9557476, 0.0196],
-        [188, 187.9558357, 0.1324],
-        [189, 188.958145, 0.1615],
-        [190, 189.958445, 0.2626],
-        [192, 191.961479, 0.4078],
-    ],
-    "Ir": [[191, 190.960591, 0.373], [193, 192.962923, 0.627]],
-    "Pt": [
-        [190, 189.959930, 0.00014],
-        [192, 191.961035, 0.00782],
-        [194, 193.962663, 0.32967],
-        [195, 194.964774, 0.33832],
-        [196, 195.964934, 0.25242],
-        [198, 197.967875, 0.07163],
-    ],
-    "Au": [[197, 196.966551, 1.0000]],
-    "Hg": [
-        [196, 195.965814, 0.0015],
-        [198, 197.966752, 0.0997],
-        [199, 198.968262, 0.1687],
-        [200, 199.968309, 0.2310],
-        [201, 200.970285, 0.1318],
-        [202, 201.970625, 0.2986],
-        [204, 203.973475, 0.0687],
-    ],
-    "Tl": [[203, 202.972329, 0.2952], [205, 204.974412, 0.7048]],
-    "Pb": [
-        [204, 203.973028, 0.014],
-        [206, 205.974449, 0.241],
-        [207, 206.975880, 0.221],
-        [208, 207.976636, 0.524],
-    ],
-    "Bi": [[209, 208.980384, 1.0000]],
-    "Po": None,
-    "At": None,
-    "Rn": None,
-    "Fr": None,
-    "Ra": None,
-    "Ac": None,
-    "Th": [[232, 232.0380495, 1.0000]],
-    "Pa": [[231, 231.03588, 1.0000]],
-    "U": [
-        [234, 234.0409447, 0.000054],
-        [235, 235.0439222, 0.007204],
-        [238, 238.0507835, 0.992742],
-    ],
-}
+def __getattr__(name):
+    # REMOVE-AT-V5
+    if name in ("symbol_map", "atom_data", "isotope_data"):
+        warnings.warn(
+            "symbol_map, atom_data, and isotope_data are deprecated. "
+            "Use phonopy.atomic_data.get_atomic_data() dataclass instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if name == "atom_data":
+            return get_atomic_data().atom_data
+        if name == "isotope_data":
+            return get_atomic_data().isotope_data
+        if name == "symbol_map":
+            return get_atomic_data().symbol_map

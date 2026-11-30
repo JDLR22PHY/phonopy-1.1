@@ -25,6 +25,7 @@ lib64
 
 # Installer logs
 pip-log.txt
+phonopy/_version.py
 
 # Unit test / coverage reports
 .coverage
@@ -43,9 +44,16 @@ nosetests.xml
 .buildinfo
 .doctrees
 _build
+doc/_autosummary
 
 # VSCode
 .vscode
 
 # sphinx
 _sources
+
+# jupyter notebooks
+.ipynb_checkpoints
+
+# uv
+uv.lock

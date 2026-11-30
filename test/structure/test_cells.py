@@ -1,25 +1,38 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Tests of routines in cells.py."""
 
 import os
+import warnings
 from collections.abc import Callable
 
 import numpy as np
 import pytest
+import spglib
+import yaml
+from numpy.typing import NDArray
 
 from phonopy import Phonopy
 from phonopy.interface.phonopy_yaml import read_cell_yaml
-from phonopy.structure.atoms import PhonopyAtoms
+from phonopy.structure.atoms import PhonopyAtoms, parse_cell_dict
 from phonopy.structure.cells import (
+    Primitive,
     ShortestPairs,
     TrimmedCell,
+    apply_site_mixture,
+    build_mixture_cell,
     compute_all_sg_permutations,
     compute_permutation_for_rotation,
-    convert_to_phonopy_primitive,
+    dense_to_sparse_svecs,
+    generate_standardized_cells,
     get_angles,
+    get_atom_order,
     get_cell_matrix_from_lattice,
     get_cell_parameters,
     get_primitive,
+    get_primitive_matrix,
+    get_standardized_cell,
     get_supercell,
+    guess_primitive_matrix,
     isclose,
     sparse_to_dense_svecs,
 )
@@ -188,10 +201,10 @@ def _test_compute_permutation(ph: Phonopy):
     symprec = symmetry.tolerance
     rots = symmetry.symmetry_operations["rotations"]
     trans = symmetry.symmetry_operations["translations"]
-    perms = compute_all_sg_permutations(ppos, rots, trans, plat, symprec)
-    for i, (r, t) in enumerate(zip(rots, trans)):
+    perms = compute_all_sg_permutations(ppos, rots, trans, plat, symprec, None)
+    for i, (r, t) in enumerate(zip(rots, trans, strict=True)):
         ppos_rot = np.dot(ppos, r.T) + t
-        perm = compute_permutation_for_rotation(ppos, ppos_rot, plat, symprec)
+        perm = compute_permutation_for_rotation(ppos, ppos_rot, plat, symprec, None)
         np.testing.assert_array_equal(perms[i], perm)
         diff = ppos[perm] - ppos_rot
         diff -= np.rint(diff)
@@ -309,6 +322,160 @@ def test_get_primitive_convcell_Cr_with_magmoms(
     convcell_cr.magnetic_moments = None
 
 
+def test_guess_primitive_matrix_Cr_type_iv(convcell_cr: PhonopyAtoms):
+    """AFM bcc Cr is Type-IV; XSG primitive matrix is returned with warning."""
+    convcell_cr.magnetic_moments = [1, -1]
+    try:
+        with pytest.warns(UserWarning, match="magnetic"):
+            pmat = guess_primitive_matrix(convcell_cr)
+    finally:
+        convcell_cr.magnetic_moments = None
+    # By XSG as Pm-3m, the magnetic ordering is preserved.
+    np.testing.assert_allclose(abs(np.linalg.det(pmat)), 1.0, atol=1e-8)
+
+
+def test_guess_primitive_matrix_Cr_fm_no_warning(convcell_cr: PhonopyAtoms):
+    """FM bcc Cr is not Type-IV; no warning is emitted."""
+    convcell_cr.magnetic_moments = [1, 1]
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            pmat = guess_primitive_matrix(convcell_cr)
+    finally:
+        convcell_cr.magnetic_moments = None
+    np.testing.assert_allclose(abs(np.linalg.det(pmat)), 0.5, atol=1e-8)
+
+
+_bcc_primitive_matrix = 0.5 * np.array([[-1, 1, 1], [1, -1, 1], [1, 1, -1]])
+
+
+def _get_bcc_pair(**kwargs) -> PhonopyAtoms:
+    """Return a cubic cell with two Cs atoms at the bcc sites."""
+    return PhonopyAtoms(
+        symbols=["Cs", "Cs"],
+        cell=np.eye(3) * 4.0,
+        scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.5]],
+        **kwargs,
+    )
+
+
+def _get_bcc_primitive(unitcell: PhonopyAtoms) -> Primitive:
+    """Return the bcc primitive cell of the 2x2x2 supercell of unitcell."""
+    smat = np.diag([2, 2, 2])
+    supercell = get_supercell(unitcell, smat)
+    return get_primitive(supercell, np.linalg.inv(smat) @ _bcc_primitive_matrix)
+
+
+@pytest.mark.parametrize(
+    "magnetic_moments",
+    [
+        [1.0, -1.0],
+        [1.0, 1.0],
+        [1.0, -1.0 + 1e-6],
+        [[0, 0, 1.0], [0, 0, -1.0]],
+    ],
+)
+def test_get_primitive_magnetic_moments_kept_by_translations(magnetic_moments):
+    """The bcc lattice vectors keep or reverse all magnetic moments.
+
+    For [1, -1], the lattice vector (1/2, 1/2, 1/2) of the cubic cell reverses
+    every magnetic moment.  This is time reversal, so the primitive cell is
+    accepted.  The third case differs from it by less than symprec.
+
+    """
+    primitive = _get_bcc_primitive(_get_bcc_pair(magnetic_moments=magnetic_moments))
+    assert len(primitive) == 1
+
+
+def _get_ferrimagnetic_bcc() -> tuple[PhonopyAtoms, NDArray, NDArray]:
+    return (
+        _get_bcc_pair(magnetic_moments=[1.0, -2.0]),
+        np.diag([2, 2, 2]),
+        np.diag([0.5, 0.5, 0.5]) @ _bcc_primitive_matrix,
+    )
+
+
+def _get_noncollinear_ferrimagnetic_bcc() -> tuple[PhonopyAtoms, NDArray, NDArray]:
+    return (
+        _get_bcc_pair(magnetic_moments=[[0, 0, 1.0], [0, 1.0, 0]]),
+        np.diag([2, 2, 2]),
+        np.diag([0.5, 0.5, 0.5]) @ _bcc_primitive_matrix,
+    )
+
+
+def _get_mixed_sign_bcc() -> tuple[PhonopyAtoms, NDArray, NDArray]:
+    """Return a cell where (1/2, 1/2, 1/2) reverses Fe and keeps Co moments."""
+    unitcell = PhonopyAtoms(
+        symbols=["Fe", "Fe", "Co", "Co"],
+        cell=np.eye(3) * 4.0,
+        scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.5], [0.5, 0, 0], [0, 0.5, 0.5]],
+        magnetic_moments=[2.0, -2.0, 1.0, 1.0],
+    )
+    return (
+        unitcell,
+        np.diag([2, 2, 2]),
+        np.diag([0.5, 0.5, 0.5]) @ _bcc_primitive_matrix,
+    )
+
+
+def _get_three_cells() -> tuple[PhonopyAtoms, NDArray, NDArray]:
+    """Return magnetic moments (m, -m, -m) along three primitive cells.
+
+    Each atom has the opposite magnetic moment of the first atom, but the
+    lattice vector from the second to the third atom keeps the moment.
+
+    """
+    unitcell = PhonopyAtoms(
+        symbols=["Fe"] * 3,
+        cell=np.diag([3.0, 3.0, 9.0]),
+        scaled_positions=[[0, 0, 0], [0, 0, 1 / 3], [0, 0, 2 / 3]],
+        magnetic_moments=[1.0, -1.0, -1.0],
+    )
+    return unitcell, np.eye(3, dtype="int64"), np.diag([1, 1, 1 / 3])
+
+
+@pytest.mark.parametrize(
+    "get_cells",
+    [
+        _get_ferrimagnetic_bcc,
+        _get_noncollinear_ferrimagnetic_bcc,
+        _get_mixed_sign_bcc,
+        _get_three_cells,
+    ],
+)
+def test_get_primitive_magnetic_moments_broken_by_translation(get_cells):
+    """A lattice vector of the primitive cell breaks the magnetic moments."""
+    unitcell, smat, pmat = get_cells()
+    supercell = get_supercell(unitcell, smat)
+    with pytest.raises(ValueError, match="does not fit the magnetic moments"):
+        get_primitive(supercell, pmat)
+
+
+def test_get_primitive_merges_different_masses():
+    """Atoms with different masses are merged into one atom of the primitive cell.
+
+    Force constants do not depend on the masses, so the lattice vectors of the
+    primitive cell are translations of the force constants also when the masses
+    break them.  Band unfolding relies on this: Phonopy of a supercell with
+    mass disorder and primitive_matrix="auto" gives the force constants, and
+    Unfolding uses the masses of the supercell.
+
+    """
+    primitive = _get_bcc_primitive(_get_bcc_pair(masses=[100.0, 200.0]))
+    assert len(primitive) == 1
+
+
+def test_phonopy_primitive_matrix_breaks_magnetic_moments():
+    """Phonopy raises RuntimeError caused by the ValueError of Primitive."""
+    with pytest.raises(RuntimeError, match="PRIMITIVE_AXES") as excinfo:
+        Phonopy(
+            _get_bcc_pair(magnetic_moments=[1.0, -2.0]),
+            supercell_matrix=np.diag([2, 2, 2]),
+            primitive_matrix=_bcc_primitive_matrix,
+        )
+    assert isinstance(excinfo.value.__cause__, ValueError)
+
+
 @pytest.mark.parametrize("store_dense_svecs", [True, False])
 def test_get_primitive_convcell_nacl_svecs(
     nacl_unitcell_order1: PhonopyAtoms, store_dense_svecs
@@ -333,9 +500,9 @@ def test_get_primitive_convcell_nacl_svecs(
 def test_TrimmedCell(nacl_unitcell_order1: PhonopyAtoms, helper_methods: Callable):
     """Test TrimmedCell by NaCl."""
     pmat = [[0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]]
-    smat2 = np.eye(3, dtype="intc") * 2
+    smat2 = np.eye(3, dtype="int64") * 2
     pmat2 = np.dot(np.linalg.inv(smat2), pmat)
-    smat3 = np.eye(3, dtype="intc") * 3
+    smat3 = np.eye(3, dtype="int64") * 3
     pmat3 = np.dot(np.linalg.inv(smat3), pmat)
 
     cell = nacl_unitcell_order1
@@ -361,7 +528,7 @@ def test_ShortestPairs_sparse_nacl(ph_nacl: Phonopy, helper_methods: Callable):
     scell = ph_nacl.supercell
     pcell = ph_nacl.primitive
     pos = scell.scaled_positions
-    spairs = ShortestPairs(scell.cell, pos, pos[pcell.p2s_map])
+    spairs = ShortestPairs(scell.cell, pos, pos[pcell.p2s_map], store_dense_svecs=False)
     svecs = spairs.shortest_vectors
     multi = spairs.multiplicities
     np.testing.assert_array_equal(multi.ravel(), multi_nacl_ref)
@@ -391,10 +558,31 @@ def test_ShortestPairs_dense_nacl(ph_nacl: Phonopy, helper_methods: Callable):
     helper_methods.compare_positions_with_order(pos_from_svecs, pos, scell.cell)
 
 
-def test_sparse_to_dense_nacl(ph_nacl: Phonopy):
-    """Test for sparse_to_dense_svecs."""
-    scell = ph_nacl.supercell
-    pcell = ph_nacl.primitive
+def test_sparse_to_dense_and_dense_to_sparse_nacl(ph_nacl: Phonopy):
+    """Test for sparse_to_dense_svecs and dense_to_sparse_svecs by NaCl."""
+    _test_sparse_to_dense_and_dense_to_sparse(ph_nacl.supercell, ph_nacl.primitive)
+
+
+def test_sparse_to_dense_and_dense_to_sparse_tipn3(ph_tipn3: Phonopy):
+    """Test for sparse_to_dense_svecs and dense_to_sparse_svecs by TiPN3."""
+    _test_sparse_to_dense_and_dense_to_sparse(ph_tipn3.supercell, ph_tipn3.primitive)
+
+
+def test_sparse_to_dense_and_dense_to_sparse_al2o3(convcell_al2o3: PhonopyAtoms):
+    """Test for sparse_to_dense_svecs and dense_to_sparse_svecs by Al2O3."""
+    smat = np.diag([3, 3, 2])
+    scell = get_supercell(convcell_al2o3, smat)
+
+    pmat = np.diag([1.0 / 3, 1.0 / 3, 1.0 / 2]) @ get_primitive_matrix("R")
+    pcell = get_primitive(scell, primitive_matrix=pmat)
+    _test_sparse_to_dense_and_dense_to_sparse(scell, pcell)
+
+    pmat = np.diag([1.0 / 3, 1.0 / 3, 1.0 / 2])
+    pcell = get_primitive(scell, primitive_matrix=pmat)
+    _test_sparse_to_dense_and_dense_to_sparse(scell, pcell)
+
+
+def _test_sparse_to_dense_and_dense_to_sparse(scell: PhonopyAtoms, pcell: Primitive):
     pos = scell.scaled_positions
 
     spairs = ShortestPairs(scell.cell, pos, pos[pcell.p2s_map], store_dense_svecs=False)
@@ -410,6 +598,11 @@ def test_sparse_to_dense_nacl(ph_nacl: Phonopy):
     np.testing.assert_array_equal(dmulti, _dmulti)
     np.testing.assert_allclose(dsvecs, _dsvecs, rtol=0, atol=1e-8)
 
+    _ssvecs, _smulti = dense_to_sparse_svecs(dsvecs, dmulti)
+
+    np.testing.assert_array_equal(multi, _smulti)
+    np.testing.assert_allclose(svecs, _ssvecs, rtol=0, atol=1e-8)
+
 
 def test_isclose(ph_nacl: Phonopy):
     """Test of isclose wit same order of atoms.."""
@@ -420,34 +613,20 @@ def test_isclose(ph_nacl: Phonopy):
     assert not isclose(scell, pcell)
 
 
+# REMOVE-AT-V5
 def test_isclose_with_arbitrary_order(
     nacl_unitcell_order1: PhonopyAtoms, nacl_unitcell_order2: PhonopyAtoms
 ):
-    """Test of isclose with different order."""
+    """Test order-insensitive comparison and the deprecated isclose flag."""
     cell1 = nacl_unitcell_order1
     cell2 = nacl_unitcell_order2
     assert not isclose(cell1, cell2)
-    _isclose = isclose(cell1, cell2, with_arbitrary_order=True)
-    assert isinstance(_isclose, bool)
-    assert _isclose
-    order = isclose(cell1, cell2, with_arbitrary_order=True, return_order=True)
+    order = get_atom_order(cell1, cell2)
     np.testing.assert_array_equal(order, [0, 4, 1, 5, 2, 6, 3, 7])
-
-
-def test_convert_to_phonopy_primitive(ph_nacl: Phonopy):
-    """Test for convert_to_phonopy_primitive."""
-    scell = ph_nacl.supercell
-    pcell = ph_nacl.primitive
-    _pcell = convert_to_phonopy_primitive(scell, pcell)
-    assert isclose(pcell, _pcell)
-
-    # Changing order of atoms is not allowed.
-    points = pcell.scaled_positions[[1, 0]]
-    symbols = [pcell.symbols[i] for i in (1, 0)]
-    cell = pcell.cell
-    pcell_mode = PhonopyAtoms(cell=cell, scaled_positions=points, symbols=symbols)
-    with pytest.raises(RuntimeError):
-        _pcell = convert_to_phonopy_primitive(scell, pcell_mode)
+    # The with_arbitrary_order flag is deprecated in favor of get_atom_order.
+    with pytest.warns(DeprecationWarning):
+        _isclose = isclose(cell1, cell2, with_arbitrary_order=True)
+    assert _isclose is True
 
 
 def test_get_cell_matrix_from_lattice(primcell_nacl: PhonopyAtoms):
@@ -516,4 +695,353 @@ def test_get_primitive_with_Xn_symbol(ph_nacl: Phonopy):
     )
     with pytest.raises(RuntimeError) as e:
         get_primitive(cell, primitive_matrix="F")
-    assert str(e.value).split("\n")[0] == "Atom symbol mapping failure."
+    assert str(e.value).split("\n")[0] == "Cell trimming failed."
+
+
+def test_guess_primitive_matrix_distinguish_symbol_index():
+    """Auto primitive matrix can respect suffixed-symbol species on demand.
+
+    By default the suffix is a calculator label: spglib sees plain Cu,
+    the guessed matrix reduces to one atom, and the species-aware
+    primitive construction refuses it. With
+    distinguish_symbol_index=True the guessed matrix preserves the
+    Cu1/Cu2 grouping (CuAu-I like ordering: 2-atom primitive cell).
+
+    """
+    a = 3.6
+    cell = PhonopyAtoms(
+        symbols=["Cu1", "Cu1", "Cu2", "Cu2"],
+        scaled_positions=[
+            [0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.5, 0.0, 0.5],
+            [0.0, 0.5, 0.5],
+        ],
+        cell=np.eye(3) * a,
+    )
+
+    pmat_default = guess_primitive_matrix(cell)
+    with pytest.raises(RuntimeError) as e:
+        get_primitive(cell, pmat_default)
+    assert str(e.value).split("\n")[0] == "Cell trimming failed."
+
+    pmat = guess_primitive_matrix(cell, distinguish_symbol_index=True)
+    primitive = get_primitive(cell, pmat)
+    assert len(primitive) == 2
+    assert primitive.symbols == ["Cu1", "Cu2"]
+
+    ph = Phonopy(
+        cell,
+        supercell_matrix=np.eye(3, dtype=int),
+        primitive_matrix="auto",
+        distinguish_symbol_index=True,
+    )
+    assert len(ph.primitive) == 2
+    assert ph.symmetry.dataset.number == 123  # P4/mmm
+
+
+def test_build_mixture_cell_GeSn():
+    """Two overlapping Ge/Sn pairs collapse into two GeSn mixture sites."""
+    a = 2.82173
+    cell = PhonopyAtoms(
+        cell=[[0, a, a], [a, 0, a], [a, a, 0]],
+        scaled_positions=[
+            [0.0, 0.0, 0.0],
+            [0.25, 0.25, 0.25],
+            [0.0, 0.0, 0.0],
+            [0.25, 0.25, 0.25],
+        ],
+        symbols=["Ge", "Ge", "Sn", "Sn"],
+    )
+    mixed_cell = build_mixture_cell(cell, [0.5, 0.5, 0.5, 0.5])
+
+    assert len(mixed_cell) == 2
+    assert mixed_cell.has_mixtures
+    assert mixed_cell.symbols == ["GeSn", "GeSn"]
+    np.testing.assert_allclose(
+        mixed_cell.scaled_positions, [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]]
+    )
+    np.testing.assert_allclose(mixed_cell.species_ids, [0, 0])
+    expected_mass = 0.5 * 72.64 + 0.5 * 118.71
+    np.testing.assert_allclose(mixed_cell.masses, [expected_mass, expected_mass])
+
+
+def test_build_mixture_cell_distinct_mixtures_get_suffixes():
+    """When two distinct mixtures share a composite label, suffixes are added."""
+    a = 4.0
+    cell = PhonopyAtoms(
+        cell=[[a, 0, 0], [0, a, 0], [0, 0, a]],
+        scaled_positions=[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5],
+            [0.5, 0.5, 0.5],
+        ],
+        symbols=["Ge", "Sn", "Ge", "Sn"],
+    )
+    mixed_cell = build_mixture_cell(cell, [0.5, 0.5, 0.25, 0.75])
+
+    assert mixed_cell.has_mixtures
+    assert mixed_cell.symbols == ["GeSn1", "GeSn2"]
+
+
+def test_build_mixture_cell_unique_composite_no_suffix():
+    """A single GeSn mixture in the cell stays unsuffixed."""
+    a = 4.0
+    cell = PhonopyAtoms(
+        cell=[[a, 0, 0], [0, a, 0], [0, 0, a]],
+        scaled_positions=[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5],
+        ],
+        symbols=["Ge", "Sn", "Si"],
+    )
+    mixed_cell = build_mixture_cell(cell, [0.5, 0.5, 1.0])
+
+    assert mixed_cell.symbols == ["GeSn", "Si"]
+
+
+def test_build_mixture_cell_weight_sum_error():
+    """Group weights must sum to 1.0."""
+    a = 4.0
+    cell = PhonopyAtoms(
+        cell=[[a, 0, 0], [0, a, 0], [0, 0, a]],
+        scaled_positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        symbols=["Ge", "Sn"],
+    )
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        build_mixture_cell(cell, [0.4, 0.4])
+
+
+def test_build_mixture_cell_isolated_atom_weight_must_be_one():
+    """A non-overlapping atom must carry weight 1.0."""
+    a = 4.0
+    cell = PhonopyAtoms(
+        cell=[[a, 0, 0], [0, a, 0], [0, 0, a]],
+        scaled_positions=[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
+        symbols=["Ge", "Sn"],
+    )
+    with pytest.raises(ValueError, match="must be 1.0"):
+        build_mixture_cell(cell, [1.0, 0.5])
+
+
+def test_build_mixture_cell_length_mismatch():
+    """Weights length must match natoms."""
+    a = 4.0
+    cell = PhonopyAtoms(
+        cell=[[a, 0, 0], [0, a, 0], [0, 0, a]],
+        scaled_positions=[[0.0, 0.0, 0.0]],
+        symbols=["Si"],
+    )
+    with pytest.raises(ValueError, match="must match number of atoms"):
+        build_mixture_cell(cell, [1.0, 0.0])
+
+
+def test_build_mixture_cell_rejects_already_mixed_cell():
+    """Re-applying build_mixture_cell on a mixed cell raises."""
+    a = 4.0
+    cell = PhonopyAtoms(
+        cell=[[a, 0, 0], [0, a, 0], [0, 0, a]],
+        scaled_positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        symbols=["Ge", "Sn"],
+    )
+    mixed_cell = build_mixture_cell(cell, [0.5, 0.5])
+    with pytest.raises(ValueError, match="already contains"):
+        build_mixture_cell(mixed_cell, [1.0])
+
+
+def test_merged_supercell_through_phonopy(ph_nacl: Phonopy):
+    """A weighted unit cell is merged by Phonopy into a supercell with mixtures.
+
+    A unit cell of merged mixed-species sites itself is not accepted.
+
+    """
+    a = 2.82173
+    cell = PhonopyAtoms(
+        cell=[[0, a, a], [a, 0, a], [a, a, 0]],
+        scaled_positions=[
+            [0.0, 0.0, 0.0],
+            [0.25, 0.25, 0.25],
+            [0.0, 0.0, 0.0],
+            [0.25, 0.25, 0.25],
+        ],
+        symbols=["Ge", "Ge", "Sn", "Sn"],
+    )
+    weighted = apply_site_mixture(cell, [0.5, 0.5, 0.5, 0.5])
+    ph = Phonopy(weighted, supercell_matrix=np.diag([2, 2, 2]))
+    assert ph.supercell.has_mixtures
+    assert ph.primitive.has_mixtures
+    assert len(ph.supercell) == 16
+    with pytest.raises(ValueError, match="merged mixed-species sites"):
+        Phonopy(build_mixture_cell(cell, [0.5, 0.5, 0.5, 0.5]))
+
+
+def test_GeSn_mixture_force_constants_e2e():
+    """End-to-end: GeSn 50/50 supercell with forces on unmerged atoms builds FC.
+
+    Construct the canonical GeSn 50/50 zincblende cell with weighted atoms,
+    generate displacements through Phonopy with the merge scheme, plug in
+    synthetic forces of shape (num_supercells, n_unmerged, 3) (the shape that
+    VASP would emit on the unmerged SPOSCAR), and confirm
+    produce_force_constants runs end-to-end. The resulting FC has per-site
+    shape, demonstrating the FC-time reduction of raw forces.
+
+    """
+    a = 2.82173
+    cell = PhonopyAtoms(
+        cell=[[0, a, a], [a, 0, a], [a, a, 0]],
+        scaled_positions=[
+            [0.0, 0.0, 0.0],
+            [0.25, 0.25, 0.25],
+            [0.0, 0.0, 0.0],
+            [0.25, 0.25, 0.25],
+        ],
+        symbols=["Ge", "Ge", "Sn", "Sn"],
+    )
+    weighted = apply_site_mixture(cell, [0.5, 0.5, 0.5, 0.5])
+    ph = Phonopy(weighted, supercell_matrix=np.diag([2, 2, 2]))
+    ph.generate_displacements(distance=0.01)
+    n_sites = len(ph.supercell)
+    assert ph.unmerged_supercell is not None
+    n_expanded = len(ph.unmerged_supercell)
+    assert n_expanded == 2 * n_sites
+
+    rng = np.random.default_rng(seed=42)
+    dataset = ph.dataset
+    assert dataset is not None
+    for entry in dataset["first_atoms"]:
+        forces = rng.standard_normal((n_expanded, 3)) * 1e-3
+        forces -= forces.mean(axis=0)  # zero net force
+        entry["forces"] = forces
+
+    ph.dataset = dataset
+    ph.produce_force_constants()
+
+    fc = ph.force_constants
+    assert fc is not None
+    assert fc.shape == (n_sites, n_sites, 3, 3)
+    assert ph.dataset["first_atoms"][0]["forces"].shape == (n_expanded, 3)
+
+
+def _weighted_rocksalt_cell() -> PhonopyAtoms:
+    """Return an FCC cell: mixed Ge/Sn cation at origin, Te anion at body-center."""
+    a = 3.0
+    cell = PhonopyAtoms(
+        cell=[[0, a, a], [a, 0, a], [a, a, 0]],
+        scaled_positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
+        symbols=["Ge", "Sn", "Te"],
+    )
+    return apply_site_mixture(cell, weights=[0.5, 0.5, 1.0])
+
+
+def test_get_standardized_cell_weighted_preserves_symbols_and_weights():
+    """Standardizing a weighted cell keeps real symbols and concentration weights."""
+    vca = _weighted_rocksalt_cell()
+    assert vca.has_weighted_species
+
+    dataset = spglib.get_symmetry_dataset(vca.totuple(), symprec=1e-5)
+    std = get_standardized_cell(vca, dataset)
+
+    # Symbols are the real species (Ge/Sn/Te), not dummy/H/He from a
+    # species-id-as-atomic-number misread.
+    assert set(std.symbols) == {"Ge", "Sn", "Te"}
+    # Weights survive the standardization multiplicity.
+    weight_by_symbol = dict(zip(std.symbols, std.mixture_weights, strict=True))
+    assert weight_by_symbol["Ge"] == 0.5
+    assert weight_by_symbol["Sn"] == 0.5
+    assert weight_by_symbol["Te"] == 1.0
+
+
+def test_generate_standardized_cells_weighted_primitive_preserves_weights():
+    """The derived primitive cell also keeps the concentration weights."""
+    vca = _weighted_rocksalt_cell()
+    dataset = spglib.get_symmetry_dataset(vca.totuple(), symprec=1e-5)
+
+    conventional, primitive, _ = generate_standardized_cells(vca, dataset)
+
+    assert set(conventional.symbols) == {"Ge", "Sn", "Te"}
+    assert primitive.symbols == ["Ge", "Sn", "Te"]
+    np.testing.assert_allclose(primitive.mixture_weights, [0.5, 0.5, 1.0])
+
+
+def test_get_standardized_cell_merge_mixture_pairs_survive():
+    """Merge-style mixture pairs survive standardization."""
+    a = 3.0
+    cell = PhonopyAtoms(
+        cell=[[0, a, a], [a, 0, a], [a, a, 0]],
+        scaled_positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
+        symbols=["Ge", "Sn", "Te"],
+    )
+    mixed = build_mixture_cell(cell, [0.5, 0.5, 1.0])
+    assert mixed.has_mixtures
+
+    dataset = spglib.get_symmetry_dataset(mixed.totuple(), symprec=1e-5)
+    std = get_standardized_cell(mixed, dataset)
+
+    assert std.has_mixtures
+    assert set(std.symbols) == {"GeSn", "Te"}
+    gesn_site = std.species_table[int(std.species_ids[0])]
+    assert gesn_site.mixture == (("Ge", 0.5), ("Sn", 0.5))
+
+
+def test_get_standardized_cell_ordinary_regression():
+    """A non-mixture cell reconstructs from atomic numbers (unchanged path)."""
+    a = 3.0
+    nacl = PhonopyAtoms(
+        cell=[[0, a, a], [a, 0, a], [a, a, 0]],
+        scaled_positions=[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
+        symbols=["Na", "Cl"],
+    )
+    dataset = spglib.get_symmetry_dataset(nacl.totuple(), symprec=1e-5)
+    std = get_standardized_cell(nacl, dataset)
+
+    assert not std.has_mixtures
+    assert not std.has_weighted_species
+    # Conventional Fm-3m NaCl: 4 Na + 4 Cl.
+    assert sorted(std.symbols) == ["Cl"] * 4 + ["Na"] * 4
+    np.testing.assert_allclose(std.cell, dataset.std_lattice)
+
+
+def test_get_standardized_cell_suffixed_symbols_raise():
+    """Suffixed symbols sharing an atomic number are refused, not silently lost."""
+    a = 3.0
+    cell = PhonopyAtoms(
+        cell=[[0, a, a], [a, 0, a], [a, a, 0]],
+        scaled_positions=[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
+        symbols=["Cl", "Cl1"],
+    )
+    assert not cell.is_site_mixture
+    dataset = spglib.get_symmetry_dataset(cell.totuple(), symprec=1e-5)
+
+    with pytest.raises(ValueError, match="suffixed symbols"):
+        get_standardized_cell(cell, dataset)
+
+
+def test_get_standardized_cell_magnetic_moments_preserved():
+    """The magnetic-moment path is unchanged for magnetic datasets."""
+    fe = PhonopyAtoms(
+        cell=np.eye(3) * 2.8,
+        scaled_positions=[[0.0, 0.0, 0.0]],
+        symbols=["Fe"],
+        magnetic_moments=[1.0],
+    )
+    dataset = spglib.get_magnetic_symmetry_dataset(fe.totuple(), symprec=1e-5)
+    std = get_standardized_cell(fe, dataset)
+
+    assert std.symbols == ["Fe"]
+    assert std.magnetic_moments is not None
+    np.testing.assert_allclose(std.magnetic_moments, dataset.std_tensors)
+
+
+def test_get_standardized_cell_weighted_yaml_roundtrip():
+    """Standardized weighted cell round-trips weights through a yaml dict."""
+    vca = _weighted_rocksalt_cell()
+    dataset = spglib.get_symmetry_dataset(vca.totuple(), symprec=1e-5)
+    std = get_standardized_cell(vca, dataset)
+
+    restored = parse_cell_dict(yaml.safe_load(str(std)))
+    assert restored is not None
+    assert restored.has_weighted_species
+    assert restored.symbols == std.symbols
+    np.testing.assert_allclose(restored.mixture_weights, std.mixture_weights)

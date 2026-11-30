@@ -22,11 +22,11 @@ S(\mathbf{Q}, \nu, \omega)^{-1\text{ph}} = \frac{k'}{k} \frac{N}{\hbar}
 with
 
 ```{math}
-F(\mathbf{Q}, \mathbf{q}\nu) = \sum_j \sqrt{\frac{\hbar}{2 m_j
-\omega_{\mathbf{q}\nu}}} \bar{b}_j \exp\left[ -\frac{1}{2} \langle
+F(\mathbf{Q}, \mathbf{q}'\nu) = \sum_j \sqrt{\frac{\hbar}{2 m_j
+\omega_{\mathbf{q}'\nu}}} \bar{b}_j \exp\left[ -\frac{1}{2} \langle
 |\mathbf{Q}\cdot\mathbf{u}(j0)|^2 \rangle \right]
-e^{i(\mathbf{Q} + \mathbf{q}) \cdot \mathbf{r}_{j0}}
-\mathbf{Q} \cdot\mathbf{e}(j, \mathbf{q}\nu).
+e^{i(\mathbf{Q} + \mathbf{q}') \cdot \mathbf{r}_{j0}}
+\mathbf{Q} \cdot\mathbf{e}(j, \mathbf{q}'\nu).
 ```
 
 where {math}`\mathbf{Q}` is the scattering vector defined as
@@ -64,7 +64,7 @@ import numpy as np
 import phonopy
 from phonopy.phonon.degeneracy import degenerate_sets
 from phonopy.spectrum.dynamic_structure_factor import atomic_form_factor_WK1995
-from phonopy.units import THzToEv
+from phonopy.physical_units import get_physical_units
 
 
 def get_AFF_func(f_params):
@@ -89,7 +89,7 @@ def run(
     )
     dsf = phonon.dynamic_structure_factor
     q_cartesian = np.dot(dsf.qpoints, np.linalg.inv(phonon.primitive.cell).T)
-    distances = np.sqrt((q_cartesian ** 2).sum(axis=1))
+    distances = np.sqrt((q_cartesian**2).sum(axis=1))
 
     print("# [1] Distance from Gamma point,")
     print("# [2-4] Q-points in cubic reciprocal space, ")
@@ -106,7 +106,10 @@ def run(
         text = "%f  " % d
         text += "%f %f %f  " % tuple(Q)
         text += " ".join(
-            ["%f" % (f[bi].sum() * THzToEv * 1000 / len(bi)) for bi in bi_sets]
+            [
+                "%f" % (f[bi].sum() * get_physical_units().THzToEv * 1000 / len(bi))
+                for bi in bi_sets
+            ]
         )
         text += "  "
         text += " ".join(["%f" % (S[bi].sum()) for bi in bi_sets])

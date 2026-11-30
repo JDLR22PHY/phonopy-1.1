@@ -1,64 +1,38 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Utilities to create force sets for main CUI script."""
-
-# Copyright (C) 2020 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
 
 from __future__ import annotations
 
-from typing import Optional
+import copy
+import os
+from collections.abc import Sequence
 
 import numpy as np
+from numpy.typing import NDArray
 
 from phonopy.cui.load_helper import get_nac_params
 from phonopy.file_IO import parse_disp_yaml, write_FORCE_SETS
+from phonopy.harmonic.displacement import DisplacementDataset
 from phonopy.interface.calculator import get_calc_dataset, get_calc_dataset_wien2k
 from phonopy.interface.lammps import rotate_lammps_forces
 from phonopy.interface.phonopy_yaml import PhonopyYaml
+from phonopy.structure.atoms import PhonopyAtoms
+from phonopy.structure.cells import merge_weighted_species
+from phonopy.structure.dataset import get_displacements_and_forces
 
 
 def create_FORCE_SETS(
-    interface_mode: str,
-    force_filenames: list[str],
-    phpy_yaml: Optional[PhonopyYaml] = None,
-    symmetry_tolerance: Optional[float] = None,
+    interface_mode: str | None,
+    force_filenames: list[str | os.PathLike],
+    phpy_yaml: PhonopyYaml | None = None,
+    symmetry_tolerance: float | None = None,
     wien2k_P1_mode: bool = False,
     force_sets_zero_mode: bool = False,
-    disp_filename: str = "disp.yaml",
-    force_sets_filename: str = "FORCE_SETS",
+    disp_filename: str | os.PathLike = "phonopy_disp.yaml",
+    force_sets_filename: str | os.PathLike = "FORCE_SETS",
     save_params: bool = False,
-    log_level=0,
-):
+    log_level: int = 0,
+) -> None:
     """Create FORCE_SETS from phonopy_disp.yaml and calculator output files.
 
     Reading disp.yaml instead of phonopy_disp.yaml is deprecated.
@@ -66,8 +40,8 @@ def create_FORCE_SETS(
     """
     if log_level > 0:
         if interface_mode:
-            print("Calculator interface: %s" % interface_mode)
-        print('Displacements were read from "%s".' % disp_filename)
+            print(f"Calculator interface: {interface_mode}")
+        print(f'Displacements were read from "{disp_filename}".')
         if disp_filename == "disp.yaml":
             print("")
             print("NOTE:")
@@ -83,22 +57,23 @@ def create_FORCE_SETS(
             print("")
         if force_sets_zero_mode:
             print(
-                "Forces in %s are subtracted from forces in all "
-                "other files." % force_filenames[0]
+                f'Forces in "{force_filenames[0]}" are subtracted from forces in all '
+                "other files."
             )
 
     if disp_filename == "disp.yaml":
-        if interface_mode == "wien2k":
-            disp_dataset, supercell = parse_disp_yaml(
-                filename=disp_filename, return_cell=True
-            )
-        else:
-            disp_dataset = parse_disp_yaml(filename=disp_filename)
+        disp_dataset, supercell = parse_disp_yaml(
+            filename=disp_filename, return_cell=True
+        )
+        if save_params:
+            raise RuntimeError('"disp.yaml" cannot be used with --save-params option.')
     elif phpy_yaml is not None:
         supercell = phpy_yaml.supercell
         disp_dataset = phpy_yaml.dataset
     else:
         raise RuntimeError("Could not read displacement dataset.")
+
+    assert disp_dataset is not None
 
     if "natom" in disp_dataset:  # type-1 dataset
         num_atoms = disp_dataset["natom"]
@@ -110,58 +85,108 @@ def create_FORCE_SETS(
         dataset_type = 2
     else:
         raise RuntimeError(
-            "Number of atoms could not be retrieved from %s" % disp_filename
+            f'Number of atoms could not be retrieved from "{disp_filename}"'
         )
-    if force_sets_zero_mode:
-        num_displacements += 1
 
-    if not check_number_of_force_files(
-        num_displacements, force_filenames, disp_filename
+    if log_level > 0:
+        print(f"  Number of supercell files: {len(force_filenames)}")
+        print(f'  Number of displacements in "{disp_filename}": {num_displacements}')
+
+    if "first_atoms" in disp_dataset and not check_number_of_force_files(
+        num_displacements,
+        force_filenames,
+        disp_filename,
+        force_sets_zero_mode=force_sets_zero_mode,
+        log_level=log_level,
     ):
         force_sets = []
-    elif interface_mode == "wien2k":
-        calc_dataset = get_calc_dataset_wien2k(
-            force_filenames,
-            supercell,
-            disp_dataset,
-            wien2k_P1_mode=wien2k_P1_mode,
-            symmetry_tolerance=symmetry_tolerance,
-            verbose=(log_level > 0),
-        )
-        force_sets = calc_dataset["forces"]
     else:
-        calc_dataset = get_calc_dataset(
-            interface_mode,
-            num_atoms,
-            force_filenames,
-            verbose=(log_level > 0),
-        )
-        force_sets = calc_dataset["forces"]
+        site_indices = None
+        if interface_mode == "wien2k":
+            calc_dataset = get_calc_dataset_wien2k(
+                force_filenames,
+                supercell,
+                disp_dataset,
+                wien2k_P1_mode=wien2k_P1_mode,
+                symmetry_tolerance=symmetry_tolerance,
+                verbose=(log_level > 0),
+            )
+            force_sets = calc_dataset["forces"]
+        else:
+            # The supercell in the yaml is the one given to the calculator.
+            # With the merge scheme of site mixture, it has more atoms than
+            # the sites of the dataset, and site_indices maps the atoms to
+            # the sites.
+            num_atoms_in_file = num_atoms
+            if supercell is not None:
+                num_atoms_in_file = len(supercell)
+                if supercell.has_weighted_species and (
+                    phpy_yaml is None or phpy_yaml.site_mixture_scheme != "split"
+                ):
+                    _, site_indices = merge_weighted_species(supercell)
+            calc_dataset = get_calc_dataset(
+                interface_mode,
+                num_atoms_in_file,
+                force_filenames,
+                verbose=(log_level > 0),
+            )
+            force_sets = calc_dataset["forces"]
+            if "points" in calc_dataset:
+                range_start = int(force_sets_zero_mode)
+                assert supercell is not None
+                if filename := check_agreements_of_displacements(
+                    supercell,
+                    disp_dataset,
+                    calc_dataset["points"][range_start:],
+                    force_filenames[range_start:],
+                    site_indices=site_indices,
+                ):
+                    raise RuntimeError(
+                        "Displacements don't match with atomic positions in "
+                        f'"{filename}".'
+                    )
+                if force_sets_zero_mode:
+                    if check_agreement_of_supercell_positions(
+                        supercell, calc_dataset["points"][0]
+                    ):
+                        raise RuntimeError(
+                            "Supercell doesn't match with atomic positions in "
+                            f'"{force_filenames[0]}".'
+                        )
+
+    if log_level > 0 and "first_atoms" not in disp_dataset:
+        if len(force_filenames) - force_sets_zero_mode * 1 < num_displacements:
+            print("** Number of supercell files is less than displacements. **")
 
     if interface_mode == "lammps":
+        assert supercell is not None
         rotate_lammps_forces(force_sets, supercell.cell, verbose=(log_level > 0))
 
     if force_sets:
+        energies = calc_dataset.get("supercell_energies")
         if force_sets_zero_mode:
             force_sets = _subtract_residual_forces(force_sets)
-        if dataset_type == 1:
-            for forces, disp in zip(force_sets, disp_dataset["first_atoms"]):
-                disp["forces"] = forces
-        elif dataset_type == 2:
-            disp_dataset["forces"] = np.array(force_sets, dtype="double", order="C")
-        else:
-            raise RuntimeError("Force sets could not be found.")
+            if energies is not None:
+                energies = energies[1:]
 
-        if "supercell_energies" in calc_dataset:
-            energies = np.array(calc_dataset["supercell_energies"], dtype="double")
-            if dataset_type == 1:
-                for energy, disp in zip(energies, disp_dataset["first_atoms"]):
+        if dataset_type == 1:
+            dataset = copy.deepcopy(disp_dataset)
+            for forces, disp in zip(force_sets, dataset["first_atoms"], strict=True):
+                disp["forces"] = forces
+            if energies is not None:
+                for energy, disp in zip(energies, dataset["first_atoms"], strict=True):
                     disp["supercell_energy"] = energy
-            elif dataset_type == 2:
-                disp_dataset["supercell_energies"] = energies
+        elif dataset_type == 2:
+            dataset = {
+                "displacements": disp_dataset["displacements"][: len(force_sets)],
+                "forces": force_sets,
+            }
+            if energies is not None:
+                dataset["supercell_energies"] = energies
 
         if save_params:
-            phpy_yaml.dataset = disp_dataset
+            assert phpy_yaml is not None
+            phpy_yaml.dataset = dataset
             nac_params = get_nac_params(primitive=phpy_yaml.primitive)
             if nac_params:
                 phpy_yaml.nac_params = nac_params
@@ -171,34 +196,88 @@ def create_FORCE_SETS(
             if log_level > 0:
                 print(f'"{yaml_filename}" has been created.')
         else:
-            write_FORCE_SETS(disp_dataset, filename=force_sets_filename)
+            if dataset_type == 2 and site_indices is not None:
+                # Type-2 FORCE_SETS has one displacement and one force of an
+                # atom on each line. The displacements of the sites are given
+                # to their atoms.
+                dataset = {
+                    "displacements": dataset["displacements"][:, site_indices],
+                    "forces": dataset["forces"],
+                }
+            write_FORCE_SETS(dataset, filename=force_sets_filename)
             if log_level > 0:
                 print(f'"{force_sets_filename}" has been created.')
 
     else:
         if log_level > 0:
-            print("%s could not be created." % force_sets_filename)
+            print(f'"{force_sets_filename}" could not be created.')
 
 
-def check_number_of_force_files(num_displacements, force_filenames, disp_filename):
+def check_number_of_force_files(
+    num_displacements: int,
+    force_filenames: Sequence[str | os.PathLike],
+    disp_filename: str | os.PathLike,
+    force_sets_zero_mode: bool = False,
+    log_level: int = 0,
+) -> bool:
     """Verify number of supercell force files.
 
     This function is public because being used from phono3py.
 
     """
-    if num_displacements != len(force_filenames):
-        print("")
-        print("Number of files to be read (%d) don't match to" % len(force_filenames))
-        print(
-            "the number of displacements (%d) in %s."
-            % (num_displacements, disp_filename)
-        )
+    num_force_filenames = len(force_filenames) - int(force_sets_zero_mode)
+    if num_displacements != num_force_filenames:
+        if log_level > 0:
+            print(f"Number of files to be read ({num_force_filenames}) don't match to")
+            print(
+                f"the number of displacements ({num_displacements}) in "
+                f'"{disp_filename}".'
+            )
         return False
-    else:
-        return True
+    return True
 
 
-def _subtract_residual_forces(force_sets):
-    for i in range(1, len(force_sets)):
-        force_sets[i] -= force_sets[0]
-    return force_sets[1:]
+def check_agreements_of_displacements(
+    supercell: PhonopyAtoms,
+    dataset: DisplacementDataset,
+    all_points: Sequence[NDArray[np.double]],
+    force_filenames: Sequence[str | os.PathLike],
+    site_indices: NDArray[np.int64] | None = None,
+) -> str | os.PathLike | None:
+    """Check agreements of displacements.
+
+    Length of force_filenames can be less than that of displacements in dataset.
+
+    With the merge scheme of site mixture, the displacements in dataset are of
+    the sites, and site_indices gives the site of each atom of supercell.
+
+    """
+    displacements = get_displacements_and_forces(dataset)[0][
+        : len(force_filenames)
+    ] @ np.linalg.inv(supercell.cell)
+    if site_indices is not None:
+        displacements = displacements[:, site_indices]
+    ref_positions = supercell.scaled_positions
+    for disp, points, filename in zip(
+        displacements, all_points, force_filenames, strict=True
+    ):
+        diff = ref_positions + disp - points
+        diff -= np.rint(diff)
+        if (np.linalg.norm(diff @ supercell.cell, axis=1) > 1e-5).any():
+            return filename
+    return None
+
+
+def check_agreement_of_supercell_positions(
+    supercell: PhonopyAtoms, points: NDArray[np.double]
+) -> bool:
+    """Check agreement of supercell positions."""
+    diff = supercell.scaled_positions - points
+    diff -= np.rint(diff)
+    return (np.linalg.norm(diff @ supercell.cell, axis=1) > 1e-5).any()
+
+
+def _subtract_residual_forces(
+    force_sets: list[NDArray[np.double]],
+) -> list[NDArray[np.double]]:
+    return [fs - force_sets[0] for fs in force_sets[1:]]

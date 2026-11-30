@@ -1,531 +1,514 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Phonopy class."""
-
-# Copyright (C) 2015 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
 
 from __future__ import annotations
 
 import copy
+import lzma
+import os
 import sys
-import textwrap
 import warnings
-from collections.abc import Sequence
-from typing import Any, Literal, Optional, Union
+from collections.abc import Callable, Sequence
+from typing import Any, Literal, cast
 
 import numpy as np
+from numpy.typing import NDArray
 
+from phonopy._lang import c_use_openmp, log_dispatch, resolve_lang
 from phonopy.exception import ForcesetsNotFoundError
 from phonopy.harmonic.displacement import (
-    directions_to_displacement_dataset,
-    get_least_displacements,
-    get_random_displacements_dataset,
+    DisplacementDataset,
+    Type1DisplacementDataset,
+    Type2DisplacementDataset,
+    estimate_number_of_snapshots,
+    generate_random_displacements,
+    generate_systematic_displacements,
 )
 from phonopy.harmonic.dynamical_matrix import (
     DynamicalMatrix,
-    DynamicalMatrixGL,
+    NacParams,
     get_dynamical_matrix,
 )
 from phonopy.harmonic.dynmat_to_fc import DynmatToForceConstants
 from phonopy.harmonic.force_constants import (
     cutoff_force_constants,
-    set_tensor_symmetry_PJ,
     show_drift_force_constants,
     symmetrize_compact_force_constants,
     symmetrize_force_constants,
+    symmetrize_force_constants_by_space_group,
 )
-from phonopy.harmonic.force_constants import get_fc2 as get_phonopy_fc2
-from phonopy.interface.calculator import get_default_physical_units
+from phonopy.interface.calculator import StructureInfo
 from phonopy.interface.fc_calculator import get_fc2
+from phonopy.interface.mlp import PhonopyMLP
 from phonopy.interface.phonopy_yaml import PhonopyYaml
-from phonopy.interface.pypolymlp import (
-    PypolymlpParams,
-    develop_mlp_by_pypolymlp,
-    evalulate_polymlp,
-    load_polymlp,
-)
+from phonopy.interface.pypolymlp import PypolymlpParams
+from phonopy.interface.symfc import symmetrize_by_projector
 from phonopy.phonon.animation import write_animation
-from phonopy.phonon.band_structure import BandStructure, get_band_qpoints_by_seekpath
-from phonopy.phonon.dos import ProjectedDos, TotalDos, PAMDos, get_dos_frequency_range
-from phonopy.phonon.pam import calculate_pam, plot_pam_data, write_pam_data, plot_pam_bands_from_data
+from phonopy.phonon.band_structure import (
+    BandStructure,
+    BandStructureDict,
+    get_band_qpoints_by_seekpath,
+)
+from phonopy.phonon.dos import (
+    PAMDos,
+    ProjectedDos,
+    ProjectedDosDict,
+    TotalDos,
+    TotalDosDict,
+    get_dos_frequency_range,
+)
 from phonopy.phonon.group_velocity import GroupVelocity
 from phonopy.phonon.irreps import IrReps
-from phonopy.phonon.mesh import IterMesh, Mesh
+from phonopy.phonon.mesh import IterMesh, IterMeshDict, Mesh, MeshDict
 from phonopy.phonon.modulation import Modulation
 from phonopy.phonon.moment import PhononMoment
-from phonopy.phonon.qpoints import QpointsPhonon
+from phonopy.phonon.pam import (
+    calculate_pam,
+    plot_pam_bands_from_data,
+    plot_pam_data,
+    resolve_frequency_unit,
+    write_pam_data,
+)
+from phonopy.phonon.plot import (
+    plot_band_structure,
+    plot_band_structure_and_dos,
+    plot_projected_dos,
+    plot_thermal_displacements,
+    plot_thermal_properties,
+    plot_total_dos,
+)
+from phonopy.phonon.qpoints import QpointsDict, QpointsPhonon
 from phonopy.phonon.random_displacements import RandomDisplacements
 from phonopy.phonon.thermal_displacement import (
     ThermalDisplacementMatrices,
+    ThermalDisplacementMatricesDict,
     ThermalDisplacements,
 )
-from phonopy.phonon.thermal_properties import ThermalProperties
+from phonopy.phonon.thermal_properties import ThermalProperties, ThermalPropertiesDict
+from phonopy.physical_units import get_calculator_physical_units
 from phonopy.spectrum.dynamic_structure_factor import DynamicStructureFactor
 from phonopy.structure.atoms import PhonopyAtoms
 from phonopy.structure.cells import (
     Primitive,
     Supercell,
     get_primitive,
-    get_primitive_matrix,
+    get_primitive_matrix_with_auto,
     get_supercell,
-    guess_primitive_matrix,
     isclose,
+    merge_weighted_species,
     shape_supercell_matrix,
+    warn_if_primitive_matrix_auto_changed_cell,
 )
-from phonopy.structure.dataset import forces_in_dataset, get_displacements_and_forces
-from phonopy.structure.grid_points import length2mesh
+from phonopy.structure.dataset import forces_in_dataset
 from phonopy.structure.symmetry import Symmetry, symmetrize_borns_and_epsilon
-from phonopy.units import VaspToTHz
-from phonopy.version import __version__
 
 
 class Phonopy:
-    """Phonopy main API given as a class.
+    """Phonopy main API.
 
-    Attributes
-    ----------
-    version : str
-    unitcell : PhonopyAtoms
-    primitive : Primitive
-    supercell : Supercell
-    symmetry : Symmetry
-        Symmetry of supercell.
-    primitive_symmetry : Symmetry
-        Symmetry of primitive cell.
-    supercell_matrix : ndarray
-        shape=(3, 3), dtype='intc', order='C'.
-    primitive_matrix : ndarray
-        shape=(3, 3), dtype='double', order='C'.
-    unit_conversion_factor : float
-        Phonon frequency unit conversion factor.
-    calculator : str
-    dataset : dict
-    displacements : ndarray or list of list (getter) and array-like (setter).
-    forces : ndarray (getter) or array_like (setter).
-    force_constants : ndarray (getter) and array_like (setter).
-    nac_params : dict (Deprecated)
-    supercells_with_displacements : list of PhonopyAtoms.
-    dynamical_matrix : DynamicalMatrix
+    A ``Phonopy`` instance is created from a unit cell and a supercell
+    matrix. It manages displacement generation, force-constant
+    construction, and derived phonon quantities such as band structure,
+    mesh sampling, DOS, thermal properties, group velocity, irreducible
+    representations, modulations, dynamic structure factor, and finite-
+    temperature random displacements.
 
-    qpoints : QpointsPhonon
-    band_structure : BandStructure
-    mesh : Mesh or IterMesh
-    thermal_properties : ThermalProperties
-    thermal_displacements : ThermalDisplacements
-    thermal_displacement_matrix : ThermalDisplacementMatrices
-    random_displacements : RandomDisplacements
-    dynamic_structure_factor : DynamicStructureFactor.
-    irreps : IrReps
-    moment : PhononMoment
-    total_dos : TotalDos
-    pam_dos : PAMDos
+    Most attributes are exposed as ``@property`` accessors documented
+    individually below. See :ref:`phonopy_module` for a tutorial-style
+    overview of the typical workflow.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from phonopy import Phonopy
+    >>> from phonopy.structure.atoms import PhonopyAtoms
+    >>> a = 5.404
+    >>> unitcell = PhonopyAtoms(
+    ...     symbols=["Si"] * 8,
+    ...     cell=np.eye(3) * a,
+    ...     scaled_positions=[
+    ...         [0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0],
+    ...         [0.25, 0.25, 0.25], [0.25, 0.75, 0.75],
+    ...         [0.75, 0.25, 0.75], [0.75, 0.75, 0.25],
+    ...     ],
+    ... )
+    >>> phonon = Phonopy(unitcell, supercell_matrix=[2, 2, 2])
+    >>> phonon.generate_displacements(distance=0.03)
+    >>> # Obtain forces by running an external calculator on
+    >>> # phonon.supercells_with_displacements, then:
+    >>> # phonon.forces = sets_of_forces
+    >>> # phonon.produce_force_constants()
+    >>> # phonon.run_mesh([20, 20, 20])
+    >>> # phonon.run_thermal_properties(t_step=10, t_max=1000, t_min=0)
+
     """
 
     def __init__(
         self,
-        unitcell,
-        supercell_matrix: Optional[Union[Sequence, np.ndarray]] = None,
-        primitive_matrix: Optional[Union[str, Sequence, np.ndarray]] = None,
-        nac_params=None,
-        factor=VaspToTHz,
-        frequency_scale_factor=None,
-        dynamical_matrix_decimals=None,
-        force_constants_decimals=None,
-        group_velocity_delta_q=None,
-        symprec=1e-5,
-        is_symmetry=True,
-        store_dense_svecs=False,
-        use_SNF_supercell=False,
-        calculator=None,
-        log_level=0,
+        unitcell: PhonopyAtoms,
+        supercell_matrix: Sequence[int]
+        | Sequence[Sequence[int]]
+        | NDArray
+        | None = None,
+        primitive_matrix: Literal["P", "F", "I", "A", "C", "R", "auto"]
+        | Sequence[Sequence[float]]
+        | NDArray
+        | None = "auto",
+        group_velocity_delta_q: float | None = None,  # REMOVE-AT-V5
+        symprec: float = 1e-5,
+        is_symmetry: bool = True,
+        distinguish_symbol_index: bool = False,
+        use_SNF_supercell: bool = False,
+        hermitianize_dynamical_matrix: bool | None = None,  # REMOVE-AT-V5
+        calculator: str | None = None,
+        log_level: int = 0,
+        lang: Literal["C", "Rust"] = "Rust",
+        site_mixture_scheme: Literal["merge", "split"] = "merge",
     ):
-        """Init Phonopy API."""
+        """Init method.
+
+        Parameters
+        ----------
+        unitcell : PhonopyAtoms
+            Input unit cell.
+        supercell_matrix : array_like, optional
+            Transformation matrix to the supercell from the unit cell.
+            ``shape=(3, 3)``, ``dtype=int``.
+        primitive_matrix : str or array_like, optional
+            Transformation matrix to the primitive cell from the unit
+            cell. ``shape=(3, 3)``, ``dtype=float``. Default is
+            ``"auto"``, which guesses the primitive matrix from crystal
+            symmetry. To use the unit cell as the primitive cell
+            (identity transformation), pass ``"P"``. ``None`` is treated
+            the same as ``"auto"``.
+        group_velocity_delta_q : float, optional
+            Deprecated.  Delta-q distance to calculate group velocity by
+            finite difference.  Group velocities are calculated with the
+            analytical derivative of the dynamical matrix by default.  To
+            use finite difference, use
+            :class:`~phonopy.phonon.group_velocity.GroupVelocity` with
+            ``q_length``.
+        symprec : float, optional
+            Symmetry search precision. Default is 1e-5.
+        is_symmetry : bool, optional
+            Whether to search symmetry of the supercell. Default is
+            True.
+        distinguish_symbol_index : bool, optional
+            When True, atoms whose symbols differ only in the numeric
+            suffix ("Cl" vs "Cl1") are treated as distinct species in
+            the symmetry search and in the automatic primitive matrix
+            determination. By default (False) the suffix is a
+            calculator-facing label that does not affect symmetry.
+            Default is False.
+        use_SNF_supercell : bool, optional
+            Build the supercell with the SNF algorithm when True.
+            Default is False. The SNF algorithm is faster than the
+            original one, but the order of atoms in the supercell can
+            be different. Backward compatibility with old data (e.g.,
+            force constants) is therefore not guaranteed.
+        hermitianize_dynamical_matrix : bool, optional
+            Deprecated. The dynamical matrix is always Hermitianized,
+            i.e., ``D <- (D + D^H) / 2``. To obtain it without
+            Hermitianization, use ``hermitianize`` of
+            :func:`~phonopy.harmonic.dynamical_matrix.get_dynamical_matrix`.
+        calculator : str, optional
+            Calculator name such as ``'vasp'``, ``'qe'``, etc. Default
+            is None.
+        log_level : int, optional
+            Log level. Default is 0.
+        lang : Literal["C", "Rust"], optional
+            Backend implementation for compute-heavy kernels. ``"C"``
+            uses the existing C extension; ``"Rust"`` selects the
+            experimental phonors backend. Default is ``"Rust"``.
+        site_mixture_scheme : Literal["merge", "split"], optional
+            [Experimental] Scheme of site mixture for a unit cell with
+            weighted species. With ``"merge"``, co-located atoms are merged
+            into one site, and the input atoms are kept in ``unmerged_*``.
+            Default is ``"merge"``.
+
+        """
+        lang = resolve_lang(lang)
+        log_dispatch(lang, "Phonopy.__init__")
         self._symprec = symprec
-        self._factor = factor
-        self._frequency_scale_factor = frequency_scale_factor
         self._is_symmetry = is_symmetry
-        self._calculator = calculator
-        self._store_dense_svecs = store_dense_svecs
-        if int(self.version.split(".")[0]) > 2 and not store_dense_svecs:
+        self._distinguish_symbol_index = distinguish_symbol_index
+        # REMOVE-AT-V5
+        self._hermitianize_dynamical_matrix = True
+        if hermitianize_dynamical_matrix is not None:
             warnings.warn(
-                (
-                    "store_dense_svecs=False is not supported in Phonopy v3"
-                    "and later versions."
-                ),
+                "hermitianize_dynamical_matrix of Phonopy is deprecated. The "
+                "dynamical matrix is always Hermitianized. To obtain it without "
+                "Hermitianization, use hermitianize of "
+                "phonopy.harmonic.dynamical_matrix.get_dynamical_matrix.",
                 DeprecationWarning,
                 stacklevel=2,
             )
-            self._store_dense_svecs = True
+            self._hermitianize_dynamical_matrix = hermitianize_dynamical_matrix
+        self._calculator = calculator
+        self._lang: Literal["C", "Rust"] = lang
+
+        self._unit_conversion_factor = get_calculator_physical_units(
+            interface_mode=self._calculator
+        ).factor
+        self._unit_conversion_factor_overridden = False
         self._use_SNF_supercell = use_SNF_supercell
         self._log_level = log_level
 
-        # Create supercell and primitive cell
-        self._unitcell = unitcell.copy()
-        self._supercell_matrix = self._shape_supercell_matrix(supercell_matrix)
-        if isinstance(primitive_matrix, str):
-            self._primitive_matrix = self._set_primitive_matrix(primitive_matrix)
-        elif primitive_matrix is not None:
-            self._primitive_matrix = np.array(
-                primitive_matrix, dtype="double", order="c"
+        # Create supercell and primitive cell. Unmerged cells are made only
+        # with the merge scheme of site mixture.
+        if unitcell.has_mixtures:
+            raise ValueError(
+                "A cell with merged mixed-species sites cannot be given to "
+                "Phonopy. Give the cell with the weighted atoms of the input "
+                "structure and site_mixture_scheme."
             )
+        if site_mixture_scheme not in ("merge", "split"):
+            raise ValueError(
+                'site_mixture_scheme must be "merge" or "split", got '
+                f'"{site_mixture_scheme}".'
+            )
+        self._site_mixture_scheme: Literal["merge", "split"] = site_mixture_scheme
+        self._unmerged_unitcell: PhonopyAtoms | None = None
+        if site_mixture_scheme == "merge" and unitcell.has_weighted_species:
+            self._unmerged_unitcell = unitcell.copy()
+            self._unitcell, _ = merge_weighted_species(unitcell, symprec=symprec)
         else:
-            self._primitive_matrix = None
-        self._supercell = None
-        self._primitive = None
+            self._unitcell = unitcell.copy()
+        self._supercell_matrix = shape_supercell_matrix(supercell_matrix)
+        self._primitive_matrix = get_primitive_matrix_with_auto(
+            self._unitcell,
+            primitive_matrix,
+            symprec=self._symprec,
+            distinguish_symbol_index=self._distinguish_symbol_index,
+        )
+        warn_if_primitive_matrix_auto_changed_cell(
+            primitive_matrix, self._primitive_matrix
+        )
+        self._supercell: Supercell
+        self._primitive: Primitive
+        self._unmerged_supercell: Supercell | None = None
+        self._unmerged_primitive: Primitive | None = None
+        # Site indices for unmerged_supercell
+        self._unmerged_site_indices: NDArray[np.int64] | None = None
         self._build_supercell()
         self._build_primitive_cell()
 
         # Set supercell and primitive symmetry
-        self._symmetry: Optional[Symmetry] = None
-        self._primitive_symmetry: Optional[Symmetry] = None
+        self._symmetry: Symmetry
+        self._primitive_symmetry: Symmetry
         self._search_symmetry()
         self._search_primitive_symmetry()
 
         # displacements
-        self._dataset = None
+        self._dataset: DisplacementDataset | None = None
         self._supercells_with_displacements = None
 
         # set_force_constants or set_forces
         self._force_constants = None
-        self._force_constants_decimals = force_constants_decimals
 
         # set_dynamical_matrix
         self._dynamical_matrix = None
-        if nac_params is not None:
-            warnings.warn(
-                (
-                    "Phonopy class instanciation with nac_params is deprecated. "
-                    "Use Phonopy.nac_params attribute instead."
-                ),
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        self._nac_params = nac_params
-        self._dynamical_matrix_decimals = dynamical_matrix_decimals
+
+        # NAC parameters
+        self._nac_params: NacParams | None = None
 
         # MLP
         self._mlp = None
-        self._mlp_dataset = None
+        self._mlp_dataset: Type2DisplacementDataset | None = None
 
-        # set_band_structure
         self._band_structure = None
-
-        # set_mesh
         self._mesh = None
-
-        # set_tetrahedron_method
-        self._tetrahedron_method = None
-
-        # set_thermal_properties
         self._thermal_properties = None
-
-        # set_thermal_displacements
         self._thermal_displacements = None
-
-        # set_thermal_displacement_matrices
         self._thermal_displacement_matrices = None
-
-        # set_dynamic_structure_factor
         self._dynamic_structure_factor = None
-
-        # set_partial_DOS
         self._pdos = None
-
-        # set_total_DOS
         self._total_dos = None
-
-        # set_modulation
+        self._pam_dos: PAMDos | None = None
         self._modulation = None
-
-        # set_character_table
         self._irreps = None
+        self._random_displacements: RandomDisplacements | None = None
+        self._moment = None
+        self._qpoints = None
 
-        # set_group_velocity
         self._group_velocity = None
+        # REMOVE-AT-V5
         self._gv_delta_q = group_velocity_delta_q
+        if group_velocity_delta_q is not None:
+            warnings.warn(
+                "group_velocity_delta_q of Phonopy is deprecated. Group "
+                "velocities are calculated with the analytical derivative of "
+                "the dynamical matrix. To use finite difference, use "
+                "phonopy.phonon.group_velocity.GroupVelocity with q_length.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
     @property
     def version(self) -> str:
-        """Return phonopy release version number.
-
-        str
-            Phonopy release version number
-
-        """
-        return __version__
-
-    def get_version(self):
         """Return phonopy release version number."""
-        warnings.warn(
-            "Phonopy.get_version() is deprecated." "Use Phonopy.version attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.version
+        from phonopy import __version__
+
+        return __version__
 
     @property
     def primitive(self) -> Primitive:
-        """Return primitive cell.
-
-        Primitive
-            Primitive cell.
-
-        """
-        return self._primitive
-
-    def get_primitive(self):
         """Return primitive cell."""
-        warnings.warn(
-            "Phonopy.get_primitive() is deprecated." "Use Phonopy.primitive attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.primitive
+        return self._primitive
 
     @property
     def unitcell(self) -> PhonopyAtoms:
         """Return input unit cell.
 
-        PhonopyAtoms
-            Input unit cell.
+        With the merge scheme of site mixture, this is the cell of sites.
 
         """
         return self._unitcell
 
-    def get_unitcell(self):
-        """Return input unit cell."""
-        warnings.warn(
-            "Phonopy.get_unitcell() is deprecated." "Use Phonopy.unitcell attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.unitcell
-
-    def set_unitcell(self, unitcell):
-        """Set input unit cell."""
-        warnings.warn(
-            "Phonopy.set_unitcell() is deprecated."
-            "No way to set unit cell will be provided.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self._unitcell = unitcell
-        self._build_supercell()
-        self._build_primitive_cell()
-        self._search_symmetry()
-        self._search_primitive_symmetry()
-        self._dataset = None
-
     @property
     def supercell(self) -> Supercell:
-        """Return supercell.
-
-        Supercell
-            Supercell.
-
-        """
+        """Return supercell."""
         return self._supercell
 
-    def get_supercell(self):
-        """Return supercell."""
-        warnings.warn(
-            "Phonopy.get_supercell() is deprecated." "Use Phonopy.supercell attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.supercell
+    @property
+    def site_mixture_scheme(self) -> Literal["merge", "split"]:
+        """Return scheme of site mixture, "merge" or "split"."""
+        return self._site_mixture_scheme
+
+    @property
+    def unmerged_unitcell(self) -> PhonopyAtoms | None:
+        """Return input unit cell with the merge scheme of site mixture, or None."""
+        return self._unmerged_unitcell
+
+    @property
+    def unmerged_primitive(self) -> Primitive | None:
+        """Return primitive cell of ``unmerged_unitcell``, or None."""
+        return self._unmerged_primitive
+
+    @property
+    def unmerged_supercell(self) -> Supercell | None:
+        """Return supercell of ``unmerged_unitcell``, or None.
+
+        Forces given to phonopy are on the atoms of this cell. The site in
+        ``supercell`` of each atom is kept in ``_unmerged_site_indices``.
+
+        """
+        return self._unmerged_supercell
 
     @property
     def symmetry(self) -> Symmetry:
-        """Return symmetry of supercell.
-
-        Symmetry
-            Symmetry of supercell.
-
-        """
+        """Return symmetry of the supercell."""
         return self._symmetry
-
-    def get_symmetry(self):
-        """Return symmetry of supercell."""
-        warnings.warn(
-            "Phonopy.get_symmetry() is deprecated." "Use Phonopy.symmetry attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.symmetry
 
     @property
     def primitive_symmetry(self) -> Symmetry:
-        """Return symmetry of primitive cell.
-
-        Symmetry
-            Symmetry of primitive cell.
-
-        """
+        """Return symmetry of the primitive cell."""
         return self._primitive_symmetry
 
-    def get_primitive_symmetry(self):
-        """Return symmetry of primitive cell."""
-        warnings.warn(
-            "Phonopy.get_primitive_symmetry() is deprecated."
-            "Use Phonopy.primitive_symmetry attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.primitive_symmetry
-
     @property
-    def supercell_matrix(self) -> np.ndarray:
-        """Return transformation matrix to supercell cell from unit cell.
+    def supercell_matrix(self) -> NDArray[np.int64]:
+        """Return transformation matrix to supercell from unit cell.
 
-        ndarray
-            Supercell matrix with respect to unit cell.
-            shape=(3, 3), dtype='intc', order='C'.
+        Supercell matrix with respect to the unit cell.
+        ``shape=(3, 3)``, ``dtype='int64'``, ``order='C'``.
 
         """
         return self._supercell_matrix
 
-    def get_supercell_matrix(self):
-        """Return transformation matrix to supercell cell from unit cell."""
-        warnings.warn(
-            "Phonopy.get_supercell_matrix() is deprecated."
-            "Use Phonopy.supercell_matrix attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.supercell_matrix
-
     @property
-    def primitive_matrix(self) -> np.ndarray:
+    def primitive_matrix(self) -> NDArray[np.double]:
         """Return transformation matrix to primitive cell from unit cell.
 
-        ndarray
-            Primitive matrix with respect to unit cell.
-            shape=(3, 3), dtype='double', order='C'.
+        Primitive matrix with respect to the unit cell.
+        ``shape=(3, 3)``, ``dtype='double'``, ``order='C'``.
 
         """
         return self._primitive_matrix
-
-    def get_primitive_matrix(self):
-        """Return transformation matrix to primitive cell from unit cell."""
-        warnings.warn(
-            "Phonopy.get_primitive_matrix() is deprecated."
-            "Use Phonopy.primitive_matrix attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.primitive_matrix
 
     @property
     def unit_conversion_factor(self) -> float:
         """Return phonon frequency unit conversion factor.
 
-        float
-            Phonon frequency unit conversion factor. This factor
-            converts sqrt(<force>/<distance>/<AMU>)/2pi/1e12 to the
-            other favorite phonon frequency unit. Normally this factor
-            is recommended to be that converts to THz (ordinary
-            frequency) to calculate a variety of phonon properties
-            that assumes that input phonon frequencies have THz unit.
+        This factor converts ``sqrt(<force> / <distance> / <AMU>) / 2pi /
+        1e12`` to another preferred phonon frequency unit. It should
+        convert to THz (ordinary frequency) when calculating various
+        phonon properties that assume input phonon frequencies are in
+        THz units. When only frequencies are necessary as output, this
+        factor may be used to get results in other units. The default
+        frequency conversion factor is the one to THz for displacements
+        in Angstroms and forces in eV/Angstrom.
 
         """
-        return self._factor
+        return self._unit_conversion_factor
 
-    def get_unit_conversion_factor(self):
-        """Return phonon frequency unit conversion factor."""
-        warnings.warn(
-            "Phonopy.get_unit_conversion_factor() is deprecated."
-            "Use Phonopy.unit_conversion_factor attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.unit_conversion_factor
+    @unit_conversion_factor.setter
+    def unit_conversion_factor(self, unit_conversion_factor: float):
+        self._unit_conversion_factor = unit_conversion_factor
+        self._unit_conversion_factor_overridden = True
+        self._invalidate_derived("factor")
 
     @property
-    def calculator(self) -> str:
-        """Return calculator name.
-
-        str
-            Calculator name such as 'vasp', 'qe', etc.
-
-        """
+    def calculator(self) -> str | None:
+        """Return calculator name such as ``'vasp'``, ``'qe'``, etc."""
         return self._calculator
 
     @property
-    def dataset(self) -> dict:
+    def lang(self) -> Literal["C", "Rust"]:
+        """Return the selected backend implementation.
+
+        Literal["C", "Rust"]
+            "C" uses the C extension; "Rust" uses the experimental
+            phonors backend.
+
+        """
+        return self._lang
+
+    @property
+    def dataset(self) -> DisplacementDataset | None:
         """Return displacement-force dataset.
 
         Dataset containing information of displacements in supercells.
-        This optionally contains energies and forces of respective supercells.
+        This optionally contains energies and forces of respective
+        supercells. The format is either one of two types.
 
-        dataset : dict
-            The format can be either one of two types
+        **Type 1. One atomic displacement in each supercell**::
 
-            Type 1. One atomic displacement in each supercell:
-                {'natom': number of atoms in supercell,
-                 'first_atoms': [
-                   {'number': atom index of displaced atom,
-                    'displacement': displacement in Cartesian coordinates,
-                    'forces': forces on atoms in supercell,
-                    'supercell_energy': energy of supercell},
-                   {...}, ...]}
-            Elements of the list accessed by 'first_atoms' corresponds to each
-            displaced supercell. Each displaced supercell contains only one
-            displacement. dict['first_atoms']['forces'] gives atomic forces in
-            each displaced supercell.
+            {'natom': number of atoms in supercell,
+             'first_atoms': [
+               {'number': atom index of displaced atom,
+                'displacement': displacement in Cartesian coordinates,
+                'forces': forces on atoms in supercell,
+                'supercell_energy': energy of supercell},
+               {...}, ...]}
 
-            Type 2. All atomic displacements in each supercell:
-                {'displacements': ndarray, dtype='double', order='C',
-                                  shape=(supercells, natom, 3)
-                 'forces': ndarray, dtype='double', order='C',
-                                  shape=(supercells, natom, 3),
-                 'supercell_energies': ndarray, dtype='double'}
+        Elements of the list accessed by ``'first_atoms'`` correspond to
+        each displaced supercell. Each displaced supercell contains only
+        one displacement. ``dict['first_atoms']['forces']`` gives atomic
+        forces in each displaced supercell.
 
-            To set in type 2, displacements and forces can be given by numpy
-            array with different shape but that can be reshaped to
-            (supercells, natom, 3).
+        **Type 2. All atomic displacements in each supercell**::
+
+            {'displacements': ndarray, dtype='double', order='C',
+                              shape=(supercells, natom, 3),
+             'forces': ndarray, dtype='double', order='C',
+                              shape=(supercells, natom, 3),
+             'supercell_energies': ndarray, dtype='double'}
+
+        To set in type 2, displacements and forces can be given by numpy
+        arrays with different shape that can be reshaped to
+        ``(supercells, natom, 3)``.
 
         """
         return self._dataset
 
     @dataset.setter
-    def dataset(self, dataset):
+    def dataset(self, dataset: DisplacementDataset | None) -> None:
         if dataset is None:
             self._dataset = None
         elif "first_atoms" in dataset:
             self._dataset = copy.deepcopy(dataset)
         elif "displacements" in dataset:
-            self._dataset = {}
+            self._dataset = None
             self.displacements = dataset["displacements"]
             if "forces" in dataset:
                 self.forces = dataset["forces"]
@@ -535,102 +518,77 @@ class Phonopy:
             raise RuntimeError("Data format of dataset is wrong.")
 
         self._supercells_with_displacements = None
+        self._invalidate_derived("dataset_inputs")
 
     @property
-    def mlp_dataset(self) -> Optional[dict]:
-        """Return displacement-force dataset.
+    def mlp_dataset(self) -> Type2DisplacementDataset | None:
+        """Return displacement-force dataset used to train an MLP.
 
-        The supercell matrix is equal to that of usual displacement-force
-        dataset. Only type 2 format is supported. "displacements",
-        "forces", and "supercell_energies" should be contained.
+        The supercell matrix matches that of the usual
+        displacement-force dataset. Only the type-2 format is supported;
+        the dict must contain ``"displacements"``, ``"forces"``, and
+        ``"supercell_energies"``.
 
         """
         return self._mlp_dataset
 
     @mlp_dataset.setter
-    def mlp_dataset(self, mlp_dataset: dict):
-        if not isinstance(mlp_dataset, dict):
-            raise TypeError("mlp_dataset has to be a dictionary.")
+    def mlp_dataset(self, mlp_dataset: Type2DisplacementDataset | None) -> None:
+        if mlp_dataset is None:
+            self._mlp_dataset = None
+            return
         if "displacements" not in mlp_dataset:
             raise RuntimeError("Displacements have to be given.")
         if "forces" not in mlp_dataset:
             raise RuntimeError("Forces have to be given.")
-        if "supercell_energy" in mlp_dataset:
+        if "supercell_energies" not in mlp_dataset:
             raise RuntimeError("Supercell energies have to be given.")
         if len(mlp_dataset["displacements"]) != len(mlp_dataset["forces"]):
             raise RuntimeError("Length of displacements and forces are different.")
-        if len(mlp_dataset["displacements"]) != len(mlp_dataset["supercell_energies"]):
+        if len(mlp_dataset["displacements"]) != len(
+            mlp_dataset["supercell_energies"]  # type: ignore[typeddict-item]
+        ):
             raise RuntimeError(
                 "Length of displacements and supercell_energies are different."
             )
         self._mlp_dataset = mlp_dataset
 
     @property
-    def mlp(self) -> Optional[Any]:
-        """Return MLP instance."""
+    def mlp(self) -> PhonopyMLP | None:
+        """Setter and getter of the ``PhonopyMLP`` machine-learning potential."""
         return self._mlp
 
-    @property
-    def displacement_dataset(self):
-        """Return dataset to store displacements and forces."""
-        warnings.warn(
-            "Phonopy.displacement_dataset attribute is deprecated."
-            "Use Phonopy.dataset attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.dataset
-
-    def get_displacement_dataset(self):
-        """Return dataset to store displacements and forces."""
-        warnings.warn(
-            "Phonopy.get_displacement_dataset() is deprecated."
-            "Use Phonopy.dataset attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.dataset
-
-    def set_displacement_dataset(self, displacement_dataset):
-        """Set displacements."""
-        warnings.warn(
-            "Phonopy.set_displacement_dataset() is deprecated."
-            "Use Phonopy.dataset attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.dataset = displacement_dataset
+    @mlp.setter
+    def mlp(self, mlp: PhonopyMLP | None) -> None:
+        self._mlp = mlp
 
     @property
-    def displacements(self) -> Union[np.ndarray, list]:
+    def displacements(self) -> NDArray[np.double] | list:
         """Getter and setter of displacements in supercells.
 
-        There are two types of displacement dataset. See the docstring
-        of dataset about types 1 and 2 for the displacement dataset formats.
-        Displacements set returned depends on either type-1 or type-2 as
-        follows:
+        There are two types of displacement dataset; see the docstring
+        of :attr:`dataset` for the type-1 and type-2 formats. The
+        returned displacements depend on the dataset type:
 
-        Type-1, List of list
-            The internal list has 4 elements such as [32, 0.01, 0.0, 0.0]].
-            The first element is the supercell atom index starting with 0.
-            The remaining three elements give the displacement in Cartesian
+        **Type 1** (list of list)
+            Each inner list has 4 elements, e.g.
+            ``[32, 0.01, 0.0, 0.0]``. The first element is the
+            supercell atom index starting with 0; the remaining three
+            elements give the displacement in Cartesian coordinates.
+
+        **Type 2** (ndarray)
+            Displacements of all atoms in all supercells in Cartesian
             coordinates.
-        Type-2, array_like
-            Displacements of all atoms of all supercells in Cartesian
-            coordinates.
-            shape=(supercells, natom, 3)
-            dtype='double'
+            ``shape=(supercells, natom, 3)``, ``dtype='double'``.
 
-
-        For setter, only type-2 dataset format is allowed.
-
-        displacements : array_like
-            Atomic displacements of all atoms of all supercells.
-            Only all displacements in each supercell case (type-2) is
-            supported.
-            shape=(supercells, natom, 3), dtype='double', order='C'
+        The setter accepts only the type-2 format
+        (``shape=(supercells, natom, 3)``, ``dtype='double'``,
+        ``order='C'``).
 
         """
+        if self._dataset is None:
+            raise RuntimeError("Displacement-force dataset is not set.")
+
         disps = []
         if "first_atoms" in self._dataset:
             for disp in self._dataset["first_atoms"]:
@@ -642,95 +600,73 @@ class Phonopy:
         return disps
 
     @displacements.setter
-    def displacements(self, displacements):
+    def displacements(
+        self,
+        displacements: Sequence[Sequence[Sequence[float]]]
+        | Sequence[NDArray[np.double]]
+        | NDArray[np.double],
+    ) -> None:
         disp = np.array(displacements, dtype="double", order="C")
         if disp.ndim != 3 or disp.shape[1:] != (len(self._supercell), 3):
             raise RuntimeError("Array shape of displacements is incorrect.")
-        if self._dataset is None:
-            self._dataset = {}
-        if "first_atoms" in self._dataset:
+        if self._dataset is not None and "first_atoms" in self._dataset:
             raise RuntimeError(
                 "Setting displacements to type-1 dataset is not supported."
             )
-
-        self._dataset["displacements"] = disp
+        self._dataset = {"displacements": disp}
         self._supercells_with_displacements = None
-
-    def get_displacements(self):
-        """Return displacements in supercells."""
-        warnings.warn(
-            "Phonopy.get_displacements() is deprecated."
-            "Use Phonopy.displacements attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.displacements
+        self._invalidate_derived("dataset_inputs")
 
     @property
-    def force_constants(self) -> np.ndarray:
+    def force_constants(self) -> NDArray[np.double] | None:
         """Getter and setter of supercell force constants.
 
         Force constants matrix.
 
-        ndarray to get
-            There are two shapes:
-            full:
-                shape=(atoms in supercell, atoms in supercell, 3, 3)
-            compact:
-                shape=(atoms in primitive cell, atoms in supercell, 3, 3)
-            dtype='double', order='C'
+        **Getter** returns an ``ndarray`` with one of two shapes:
 
-        array_like to set
-            If this is given in own condiguous ndarray with order='C' and
-            dtype='double', internal copy of data is avoided. Therefore
-            some computational resources are saved.
-            shape=(atoms in supercell, atoms in supercell, 3, 3),
-            dtype='double'
+        - full: ``shape=(atoms in supercell, atoms in supercell, 3, 3)``
+        - compact: ``shape=(atoms in primitive cell, atoms in supercell, 3, 3)``
+
+        with ``dtype='double'``, ``order='C'``.
+
+        **Setter** accepts any array-like. If given as an own-contiguous
+        ndarray with ``order='C'`` and ``dtype='double'``, an internal
+        copy of the data is avoided and some computational resources are
+        saved. Expected shape is
+        ``(atoms in supercell, atoms in supercell, 3, 3)``,
+        ``dtype='double'``.
 
         """
         return self._force_constants
 
     @force_constants.setter
-    def force_constants(self, force_constants):
-        if type(force_constants) is np.ndarray:
-            fc_shape = force_constants.shape
-            if fc_shape[0] != fc_shape[1]:
-                if len(self._primitive) != fc_shape[0]:
-                    msg = (
-                        "Force constants shape disagrees with crystal "
-                        "structure setting. This may be due to "
-                        "PRIMITIVE_AXIS."
-                    )
-                    raise RuntimeError(msg)
+    def force_constants(self, force_constants: NDArray[np.double] | None) -> None:
+        if force_constants is None:
+            self._force_constants = None
+            self._invalidate_derived("dm_inputs")
+            return
 
-        self._force_constants = force_constants
+        self._force_constants = np.array(force_constants, dtype="double", order="C")
+        fc_shape = self._force_constants.shape
+        if fc_shape[0] != fc_shape[1]:
+            if len(self._primitive) != fc_shape[0]:
+                msg = (
+                    "Force constants shape disagrees with crystal "
+                    "structure setting. This may be due to "
+                    "PRIMITIVE_AXIS."
+                )
+                raise RuntimeError(msg)
+
+        self._invalidate_derived("dm_inputs")
         if self._primitive.masses is not None:
             self._set_dynamical_matrix()
 
-    def get_force_constants(self):
-        """Return supercell force constants."""
-        warnings.warn(
-            "Phonopy.get_force_constants() is deprecated."
-            "Use Phonopy.force_constants attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.force_constants
-
-    def set_force_constants(self, force_constants, show_drift=True):
-        """Set force constants."""
-        warnings.warn(
-            "Phonopy.set_force_constants() is deprecated."
-            "Use Phonopy.force_constants attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.force_constants = force_constants
-        if show_drift and self._log_level:
-            show_drift_force_constants(self._force_constants, primitive=self._primitive)
-
-    def set_force_constants_zero_with_radius(self, cutoff_radius):
+    def set_force_constants_zero_with_radius(self, cutoff_radius: float) -> None:
         """Set zero to force constants within cutoff radius."""
+        if self._force_constants is None:
+            raise RuntimeError("Force constants are not set.")
+
         cutoff_force_constants(
             self._force_constants,
             self._supercell,
@@ -738,128 +674,111 @@ class Phonopy:
             cutoff_radius,
             symprec=self._symprec,
         )
+        self._invalidate_derived("dm_inputs")
         if self._primitive.masses is not None:
             self._set_dynamical_matrix()
 
     @property
-    def supercell_energies(self) -> np.ndarray:
+    def supercell_energies(self) -> NDArray[np.double]:
         """Return energies of supercells.
 
         Returns
         -------
         ndarray
-            shape=(len(supercells),)
+            ``shape=(len(supercells),)``, ``dtype='double'``.
 
         """
         return self._get_forces_energies(target="supercell_energies")
 
     @supercell_energies.setter
-    def supercell_energies(self, set_of_energies):
+    def supercell_energies(
+        self, set_of_energies: Sequence[float] | NDArray[np.double]
+    ) -> None:
         self._set_forces_energies(set_of_energies, target="supercell_energies")
+        self._invalidate_derived("dataset_inputs")
 
     @property
-    def forces(self) -> np.ndarray:
+    def forces(self) -> NDArray[np.double]:
         """Return forces of supercells.
 
-        ndarray to get and array_like to set
-            A set of atomic forces in displaced supercells. The order of
-            displaced supercells has to match with that in displacement
-            dataset.
-            shape=(supercells with displacements, atoms in supercell, 3)
-            dtype='double', order='C'
+        A set of atomic forces in displaced supercells. The order of
+        displaced supercells has to match with that in the displacement
+        dataset.
 
-            [[[f_1x, f_1y, f_1z], [f_2x, f_2y, f_2z], ...], # first supercell
-             [[f_1x, f_1y, f_1z], [f_2x, f_2y, f_2z], ...], # second supercell
-             ...
-            ]
+        The getter returns an ``ndarray`` and the setter accepts any
+        array-like with::
+
+            shape=(supercells with displacements, atoms in supercell, 3),
+            dtype='double', order='C'.
+
+        That is::
+
+            [[[f_1x, f_1y, f_1z], [f_2x, f_2y, f_2z], ...],  # first supercell
+             [[f_1x, f_1y, f_1z], [f_2x, f_2y, f_2z], ...],  # second supercell
+             ...]
 
         """
         return self._get_forces_energies(target="forces")
 
     @forces.setter
-    def forces(self, sets_of_forces):
+    def forces(
+        self,
+        sets_of_forces: NDArray[np.double]
+        | Sequence[NDArray[np.double]]
+        | Sequence[Sequence[Sequence[float]]],
+    ) -> None:
         self._set_forces_energies(sets_of_forces, target="forces")
-
-    def set_forces(self, sets_of_forces):
-        """Set forces of supercells."""
-        warnings.warn(
-            "Phonopy.set_forces() is deprecated." "Use Phonopy.forces attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.forces = sets_of_forces
+        self._invalidate_derived("dataset_inputs")
 
     @property
-    def dynamical_matrix(self) -> DynamicalMatrix:
-        """Return DynamicalMatrix instance.
+    def dynamical_matrix(self) -> DynamicalMatrix | None:
+        """Return the ``DynamicalMatrix`` instance.
 
-        This is not dynamical matrices but the instance of DynamicalMatrix
-        class.
+        This is the dynamical-matrix builder object, not the matrix
+        itself. Call ``dm.run(q)`` and then access ``dm.dynamical_matrix``
+        to obtain the matrix at a given q-point.
 
         """
         return self._dynamical_matrix
 
-    def get_dynamical_matrix(self):
-        """Return DynamicalMatrix instance."""
-        warnings.warn(
-            "Phonopy.get_dynamical_matrix() is deprecated."
-            "Use Phonopy.dynamical_matrix attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.dynamical_matrix
-
     @property
-    def nac_params(self) -> dict:
+    def nac_params(self) -> NacParams | None:
         """Getter and setter of parameters for non-analytical term correction.
 
-        dict
-            Parameters used for non-analytical term correction
-            'born': ndarray
-                Born effective charges
-                shape=(primitive cell atoms, 3, 3), dtype='double', order='C'
-            'factor': float
-                Unit conversion factor
-            'dielectric': ndarray
-                Dielectric constant tensor
-                shape=(3, 3), dtype='double', order='C'
+        A ``dict`` (typed as :class:`NacParams`) with the following
+        entries:
+
+        ``'born'`` : ndarray
+            Born effective charges.
+            ``shape=(primitive cell atoms, 3, 3)``, ``dtype='double'``,
+            ``order='C'``.
+        ``'dielectric'`` : ndarray
+            Dielectric constant tensor.
+            ``shape=(3, 3)``, ``dtype='double'``, ``order='C'``.
+        ``'factor'`` : float, optional
+            Unit conversion factor. When omitted, the value for the
+            calculator interface is used.
+        ``'method'`` : str, optional
+            Method to calculate NAC, either ``'gonze'`` (default) or
+            ``'wang'``.
 
         """
         return self._nac_params
 
     @nac_params.setter
-    def nac_params(self, nac_params):
+    def nac_params(self, nac_params: NacParams | None) -> None:
         self._nac_params = nac_params
+        self._invalidate_derived("dm_inputs")
         if self._force_constants is not None:
             self._set_dynamical_matrix()
 
-    def get_nac_params(self):
-        """Return parameters for non-analytical term correction."""
-        warnings.warn(
-            "Phonopy.get_nac_params() is deprecated."
-            "Use Phonopy.nac_params attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.nac_params
-
-    def set_nac_params(self, nac_params):
-        """Set parameters for non-analytical term correction."""
-        warnings.warn(
-            "Phonopy.set_nac_params() is deprecated."
-            "Use Phonopy.nac_params attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.nac_params = nac_params
-
     @property
-    def supercells_with_displacements(self) -> Optional[list[PhonopyAtoms]]:
-        """Return supercells with displacements.
+    def supercells_with_displacements(self) -> list[PhonopyAtoms] | None:
+        """Return supercells with displacements as a list of ``PhonopyAtoms``.
 
-        list of PhonopyAtoms
-            Supercells with displacements generated by
-            Phonopy.generate_displacements.
+        Generated by :meth:`generate_displacements`. With the merge scheme of
+        site mixture, the atoms are those of ``unmerged_supercell``, and the
+        displacement of a site is given to every atom of the site.
 
         """
         if self._dataset is None:
@@ -869,269 +788,340 @@ class Phonopy:
                 self._build_supercells_with_displacements()
             return self._supercells_with_displacements
 
-    def get_supercells_with_displacements(self):
-        """Return supercells with displacements."""
-        warnings.warn(
-            "Phonopy.get_supercells_with_displacements() is deprecated."
-            "Use Phonopy.supercells_with_displacements attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.supercells_with_displacements
-
     @property
-    def mesh_numbers(self) -> np.ndarray:
-        """Return sampling mesh numbers in reciprocal space."""
+    def mesh_numbers(self) -> NDArray[np.int64] | None:
+        """Return sampling mesh numbers in reciprocal space.
+
+        ``shape=(3,)``, ``dtype='int64'``. ``None`` if ``run_mesh`` /
+        ``init_mesh`` has not been called.
+
+        """
         if self._mesh is None:
             return None
         else:
             return self._mesh.mesh_numbers
 
     @property
-    def qpoints(self) -> QpointsPhonon:
+    def qpoints(self) -> QpointsPhonon | None:
         """Return QpointsPhonon instance."""
         return self._qpoints
 
     @property
-    def band_structure(self) -> BandStructure:
+    def band_structure(self) -> BandStructure | None:
         """Return BandStructure instance."""
         return self._band_structure
 
     @property
-    def group_velocity(self) -> GroupVelocity:
+    def group_velocity(self) -> GroupVelocity | None:
         """Return GroupVelocity instance."""
         return self._group_velocity
 
     @property
-    def mesh(self) -> Union[Mesh, IterMesh]:
+    def mesh(self) -> Mesh | IterMesh | None:
         """Return Mesh or IterMesh instance."""
         return self._mesh
 
     @property
-    def random_displacements(self) -> RandomDisplacements:
+    def random_displacements(self) -> RandomDisplacements | None:
         """Return RandomDisplacements instance."""
         return self._random_displacements
 
     @property
-    def dynamic_structure_factor(self) -> DynamicStructureFactor:
+    def dynamic_structure_factor(self) -> DynamicStructureFactor | None:
         """Return DynamicStructureFactor instance."""
         return self._dynamic_structure_factor
 
     @property
-    def thermal_properties(self) -> ThermalProperties:
+    def thermal_properties(self) -> ThermalProperties | None:
         """Return ThermalProperties instance."""
         return self._thermal_properties
 
     @property
-    def thermal_displacements(self) -> ThermalDisplacements:
+    def thermal_displacements(self) -> ThermalDisplacements | None:
         """Return ThermalDisplacements instance."""
         return self._thermal_displacements
 
     @property
-    def thermal_displacement_matrices(self) -> ThermalDisplacementMatrices:
+    def thermal_displacement_matrices(self) -> ThermalDisplacementMatrices | None:
         """Return ThermalDisplacementMatrices instance."""
         return self._thermal_displacement_matrices
 
     @property
-    def irreps(self) -> IrReps:
+    def irreps(self) -> IrReps | None:
         """Return IrReps instance."""
         return self._irreps
 
     @property
-    def moment(self) -> PhononMoment:
+    def modulation(self) -> Modulation | None:
+        """Return Modulation instance."""
+        return self._modulation
+
+    @property
+    def moment(self) -> PhononMoment | None:
         """Return PhononMoment instance."""
         return self._moment
 
     @property
-    def total_dos(self) -> TotalDos:
+    def total_dos(self) -> TotalDos | None:
         """Return TotalDos instance."""
         return self._total_dos
 
     @property
-    def pam_dos(self) -> PAMDos:
-        """Return PAMDos instance for phonon angular momentum DOS."""
-        if not hasattr(self, "_pam_dos"):
-            raise RuntimeError("PAM DOS has not been run. Call run_pam_dos() first.")
-        return self._pam_dos
-
-    @property
-    def partial_dos(self):
-        """Return PartialDos instance."""
-        warnings.warn(
-            "Phonopy.partial_dos is deprecated." "Use Phonopy.projected_dos.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.projected_dos
-
-    @property
-    def projected_dos(self) -> ProjectedDos:
-        """Return ProjectedDOS instance."""
+    def projected_dos(self) -> ProjectedDos | None:
+        """Return ``ProjectedDos`` instance."""
         return self._pdos
 
     @property
-    def masses(self) -> np.ndarray:
-        """Getter and setter of masses of primitive cell atoms."""
+    def pam_dos(self) -> PAMDos | None:
+        """Return ``PAMDos`` instance."""
+        return self._pam_dos
+
+    @property
+    def masses(self) -> NDArray[np.double]:
+        """Getter and setter of masses of primitive cell atoms.
+
+        By setter, masses of supercell and unit cell atoms are also updated.
+
+        """
         return self._primitive.masses
 
     @masses.setter
-    def masses(self, masses):
+    def masses(self, masses: Sequence[float] | NDArray[np.double]) -> None:
         p_masses = np.array(masses)
-        self._primitive.set_masses(p_masses)
+        self._primitive.masses = p_masses
         p2p_map = self._primitive.p2p_map
         s_masses = p_masses[[p2p_map[x] for x in self._primitive.s2p_map]]
-        self._supercell.set_masses(s_masses)
+        self._supercell.masses = s_masses
         u2s_map = self._supercell.u2s_map
         u_masses = s_masses[u2s_map]
-        self._unitcell.set_masses(u_masses)
+        self._unitcell.masses = u_masses
+        self._invalidate_derived("dm_inputs")
         if self._force_constants is not None:
             self._set_dynamical_matrix()
 
-    def set_masses(self, masses):
-        """Set masses of primitive cell atoms."""
-        self.masses = masses
-
     def generate_displacements(
         self,
-        distance: Optional[float] = None,
-        is_plusminus: Union[str, bool] = "auto",
+        distance: float | None = None,
+        is_plusminus: Literal["auto"] | bool = "auto",
         is_diagonal: bool = True,
-        is_trigonal: bool = False,
-        number_of_snapshots: Optional[int] = None,
-        random_seed: Optional[int] = None,
-        temperature: Optional[float] = None,
-        cutoff_frequency: Optional[float] = None,
-        max_distance: Optional[float] = None,
-        is_random_distance: bool = False,
-        min_distance: Optional[float] = None,
+        is_trigonal: bool | None = None,
+        number_of_snapshots: int | Literal["auto"] | None = None,
+        random_seed: int | None = None,
+        temperature: float | None = None,
+        cutoff_frequency: float | None = None,
+        max_distance: float | None = None,
+        distance_sampling: Literal["supercell", "atom"] = "supercell",
+        number_estimation_factor: float | None = None,
+        sampling_matrix: Literal["symmetric", "eigenvector"] | None = None,
     ) -> None:
-        """Generate displacement dataset.
+        """Generate displacement dataset and store it in Phonopy.dataset.
 
-        There are two modes, finite difference method with systematic
-        displacements and fitting approach between arbitrary displacements and
-        their forces. The default approach is the finite difference method that
-        is built-in phonopy. The fitting approach requires external force
-        constant calculator.
+        This method selects one of three generators and stores its result;
+        the generators hold the details of each mode.
 
-        The random displacement supercells are created by setting positive
-        integer values 'number_of_snapshots' keyword argument. Unless this is
-        specified, systematic displacements are created for the finite
-        difference method as the default behaviour.
+        Systematic displacements for the built-in finite-difference method
+        are the default. Random displacements, which require an external
+        force-constants calculator (symfc, ALM), are selected by giving
+        ``number_of_snapshots``, and come in two flavours: random directions
+        at a fixed or randomly drawn distance, or displacements sampled from
+        the canonical ensemble of harmonic phonons at ``temperature``. The
+        latter needs force constants to be set already.
+
+        See Also
+        --------
+        phonopy.harmonic.displacement.generate_systematic_displacements
+        phonopy.harmonic.displacement.generate_random_displacements
+        phonopy.harmonic.displacement.estimate_number_of_snapshots
+        Phonopy.init_random_displacements
+        Phonopy.get_random_displacements_at_temperature
 
         Parameters
         ----------
         distance : float, optional
-            Displacement distance. Unit is the same as that used for crystal
-            structure. Default is 0.01. For random direction and distance
-            displacements generation, this value is used when `max_distance` is
-            unspecified.
+            Displacement distance in the unit of the crystal structure.
+            Default is 0.01. With ``max_distance`` and without
+            ``temperature``, it is the floor of the random distance rather
+            than the distance itself.
         is_plusminus : 'auto', True, or False, optional
-            For each atom, displacement of one direction (False), both
-            direction, i.e., one directiona and its opposite direction (True),
-            and both direction if symmetry requires ('auto'). Default is 'auto'.
+            For each atom, generate displacements in one direction (False),
+            in both directions (True), or in both directions only when
+            symmetry requires it (``'auto'``). Default is ``'auto'``.
         is_diagonal : bool, optional
-            Displacements are made only along basis vectors (False) and can be
-            made not being along basis vectors if the number of displacements
-            can be reduced by symmetry (True). Default is True.
+            Systematic displacements only. When False, displace only along
+            basis vectors. Default is True.
         is_trigonal : bool, optional
-            Existing only testing purpose. Default is False.
-        number_of_snapshots : int or None, optional
-            Number of snapshots of supercells with random displacements. Random
-            displacements are generated displacing all atoms in random
-            directions with a fixed displacement distance specified by
-            'distance' parameter, i.e., all atoms in supercell are displaced
-            with the same displacement distance in direct space. Default is
-            None.
+            Deprecated.  Developer only.  Default is None.
+        number_of_snapshots : int, "auto", or None, optional
+            Number of supercells with random displacements. When ``"auto"``,
+            it is estimated with symfc. None selects systematic
+            displacements. Default is None.
         random_seed : int or None, optional
-            Random seed for random displacements generation. Default is None.
+            Random seed, used when in ``[0, 2**32)``. Default is None.
         temperature : float or None, optional
-            With given temperature, random displacements at temperature is
-            generated by sampling probability distribution from canonical
-            ensemble of harmonic oscillators (harmonic phonons). Default is
+            When given, random displacements are sampled from the canonical
+            ensemble of harmonic phonons at this temperature. Default is
             None.
         cutoff_frequency : float or None, optional
-            In random displacements generation from canonical ensemble of
-            harmonic phonons, phonon occupation number is used to determine the
-            deviation of the distribution function. To avoid too large
-            deviation, this value is used to exclude the phonon modes whose
-            absolute frequency are smaller than this value. Default is None.
+            Finite-temperature generation only. Phonon modes whose absolute
+            frequencies are below this value are excluded. Default is None.
         max_distance : float or None, optional
-            In random displacements generation from canonical ensemble of
-            harmonic phonons, displacements larger than max distance are
-            renormalized to the max distance, i.e., a disptalcement d is shorten
-            by d -> d / |d| * max_distance if |d| > max_distance. In random
-            direction and distance displacements generation, this value is is
-            specified.
-        is_random_distance : bool, optional
-            Random direction displacements are generated also with random
-            amplitudes. The maximum value is defined by `distance` and minimum
-            value is given by `min_distance`. Default is False.
-        min_distance : float or None, optional
-            In random direction displacements generation with random distance
-            (`is_random_distance=True`), the minimum distance is given by this
-            value.
+            Upper bound of the displacement distance. With ``temperature``,
+            a displacement longer than this is renormalized to it; without
+            ``temperature``, one distance per supercell is drawn from
+            ``[0, max_distance)`` and floored at ``distance``. Default is
+            None.
+        distance_sampling : "supercell" or "atom", optional
+            Unit the random distance is drawn for. Requires ``max_distance``
+            and is incompatible with ``temperature``, which already draws per
+            atom. With "atom" the distance is drawn per atom rather than per
+            supercell, uniformly over ``[distance, max_distance)`` and without
+            the weight at ``distance``. Default is "supercell".
+        number_estimation_factor : float, optional
+            Safety factor on the symfc estimate used by
+            ``number_of_snapshots="auto"``. Default is None.
+        sampling_matrix : str or None, optional
+            Used only when ``temperature`` is given. Either ``'symmetric'``
+            or ``'eigenvector'``; see
+            :class:`~phonopy.phonon.random_displacements.RandomDisplacements`.
+            Default is None, corresponding to ``'symmetric'``.
 
         """
-        if number_of_snapshots is not None and number_of_snapshots > 0:
-            if random_seed is not None and random_seed >= 0 and random_seed < 2**32:
+        if is_trigonal is not None:
+            # REMOVE-AT-V5
+            warnings.warn(
+                "is_trigonal of generate_displacements is deprecated. It is a "
+                "developer-only parameter.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        if distance_sampling == "atom" and max_distance is None:
+            raise ValueError('distance_sampling="atom" requires max_distance.')
+        if number_of_snapshots is not None and (
+            number_of_snapshots == "auto" or number_of_snapshots > 0
+        ):
+            if number_of_snapshots == "auto":
+                _number_of_snapshots = estimate_number_of_snapshots(
+                    self._supercell,
+                    self._symmetry,
+                    max_distance=max_distance,
+                    number_estimation_factor=number_estimation_factor,
+                )
+            else:
+                _number_of_snapshots = number_of_snapshots
+            if random_seed is not None and 0 <= random_seed < 2**32:
                 _random_seed = random_seed
-                displacement_dataset = {"random_seed": _random_seed}
             else:
                 _random_seed = None
-                displacement_dataset = {}
             if temperature is None:
-                if max_distance is None:
-                    if distance is None:
-                        _distance = 0.01
-                    else:
-                        _distance = distance
-                else:
-                    _distance = max_distance
-                d = get_random_displacements_dataset(
-                    number_of_snapshots,
-                    len(self._supercell),
-                    _distance,
-                    random_seed=_random_seed,
+                self.dataset = generate_random_displacements(
+                    self._supercell,
+                    _number_of_snapshots,
+                    distance=distance,
                     is_plusminus=(is_plusminus is True),
-                    is_random_distance=is_random_distance,
-                    min_distance=min_distance,
+                    random_seed=_random_seed,
+                    max_distance=max_distance,
+                    distance_sampling=distance_sampling,
                 )
-                displacement_dataset["displacements"] = d
             else:
-                self.init_random_displacements(
-                    cutoff_frequency=cutoff_frequency, max_distance=max_distance
+                if distance_sampling == "atom":
+                    raise ValueError(
+                        'distance_sampling="atom" is incompatible with '
+                        "temperature; the canonical ensemble already gives "
+                        "each atom its own displacement."
+                    )
+                displacement_dataset, random_displacements = (
+                    self._generate_finite_temperature_displacement_dataset(
+                        _number_of_snapshots,
+                        temperature=temperature,
+                        is_plusminus=is_plusminus,
+                        random_seed=_random_seed,
+                        cutoff_frequency=cutoff_frequency,
+                        max_distance=max_distance,
+                        sampling_matrix=sampling_matrix,
+                    )
                 )
-                d = self.get_random_displacements_at_temperature(
-                    temperature,
-                    number_of_snapshots,
-                    is_plusminus=(is_plusminus is True),
-                    random_seed=_random_seed,
-                )
-                displacement_dataset["displacements"] = d
+                self.dataset = displacement_dataset
+                # The self.dataset assignment above clears
+                # self._random_displacements via _invalidate_derived. Restore
+                # the finite-temperature instance so callers can read its
+                # q-points, frequencies, and integrated modes.
+                self._random_displacements = random_displacements
         else:
-            if distance is None:
-                _distance = 0.01
-            else:
-                _distance = distance
-            displacement_directions = get_least_displacements(
+            self.dataset = generate_systematic_displacements(
+                self._supercell,
                 self._symmetry,
+                distance=distance,
                 is_plusminus=is_plusminus,
                 is_diagonal=is_diagonal,
-                is_trigonal=is_trigonal,
+                is_trigonal=bool(is_trigonal),  # REMOVE-AT-V5
                 log_level=self._log_level,
             )
-            displacement_dataset = directions_to_displacement_dataset(
-                displacement_directions, _distance, self._supercell
-            )
-        self.dataset = displacement_dataset
+
+    def _generate_finite_temperature_displacement_dataset(
+        self,
+        number_of_snapshots: int,
+        temperature: float,
+        is_plusminus: Literal["auto"] | bool,
+        random_seed: int | None,
+        cutoff_frequency: float | None,
+        max_distance: float | None,
+        sampling_matrix: Literal["symmetric", "eigenvector"] | None = None,
+    ) -> tuple[Type2DisplacementDataset, RandomDisplacements]:
+        """Build a type-2 dataset of random displacements at finite temperature.
+
+        This is a helper for :meth:`generate_displacements`; see there for
+        the meaning of the parameters.
+
+        Returns
+        -------
+        tuple[Type2DisplacementDataset, RandomDisplacements]
+            The generated type-2 displacement dataset and the
+            RandomDisplacements instance used to create it.
+
+        Note
+        ----
+        This method sets self._random_displacements as a side effect:
+        init_random_displacements creates the instance and
+        get_random_displacements_at_temperature runs it. The instance
+        returned here is that same object.
+
+        IMPORTANT: the caller must put the returned instance back into
+        self._random_displacements *after* assigning self.dataset. That
+        assignment triggers _invalidate_derived, which resets
+        self._random_displacements to None. Without the restore, the
+        q-points, frequencies, and integrated modes computed here are
+        lost, and Phonopy.random_displacements returns None even though
+        generation succeeded.
+
+        """
+        self.init_random_displacements(
+            cutoff_frequency=cutoff_frequency,
+            max_distance=max_distance,
+            sampling_matrix=sampling_matrix,
+        )
+        d = self.get_random_displacements_at_temperature(
+            temperature,
+            number_of_snapshots,
+            is_plusminus=(is_plusminus is True),
+            random_seed=random_seed,
+        )
+        assert self._random_displacements is not None
+        dataset: Type2DisplacementDataset = {"displacements": d}
+        if random_seed is not None:
+            dataset["random_seed"] = random_seed
+        return dataset, self._random_displacements
 
     def produce_force_constants(
         self,
-        forces=None,
-        calculate_full_force_constants=True,
-        fc_calculator=None,
-        fc_calculator_options=None,
-        show_drift=True,
+        forces: NDArray[np.double]
+        | Sequence[NDArray[np.double]]
+        | Sequence[Sequence[Sequence[float]]]
+        | None = None,  # deprecated, use Phonopy.forces setter instead
+        calculate_full_force_constants: bool = True,
+        fc_calculator: Literal["traditional", "symfc", "alm"] | None = None,
+        fc_calculator_options: str | None = None,
+        show_drift: bool = True,
+        fc_calculator_log_level: int | None = None,
     ) -> None:
         """Compute supercell force constants from forces-displacements dataset.
 
@@ -1143,23 +1133,50 @@ class Phonopy:
         Parameters
         ----------
         forces : array_like, optional
-            See docstring of Phonopy.forces. Default is None.
-        calculate_full_force_constants : Bool, optional
-            With setting True, full force constants matrix is stored.
-            With setting False, compact force constants matrix is stored.
-            For more detail, see docstring of Phonopy.force_constants.
+            Deprecated. Use the :attr:`forces` setter instead. Default
+            is None.
+        calculate_full_force_constants : bool, optional
+            When True, the full force-constants matrix is stored. When
+            False, the compact force-constants matrix is stored. See
+            the docstring of :attr:`force_constants` for details.
             Default is True.
-        fc_calculator : str, optional
+        fc_calculator : {"traditional", "symfc", "alm", None}, optional
+            Force constants calculator backend. ``"traditional"`` uses
+            phonopy's built-in least-squares fit. ``"symfc"`` and
+            ``"alm"`` delegate to external packages. Default is None
+            (use the traditional backend).
         fc_calculator_options : str, optional
-            External force constants calculator is used. Currently,
-            'alm' is supported. See more detail at the docstring of
-            phonopy.interface.fc_calculator.get_fc2. Default is None.
-        show_drift : Bool, optional
-            With setting
+            Backend-specific options string passed to the chosen
+            ``fc_calculator``. See the docstring of
+            :func:`phonopy.interface.fc_calculator.get_fc2`. Default is
+            None.
+        show_drift : bool, optional
+            Display residual translational drift of force constants
+            after computation. Default is True.
+        fc_calculator_log_level : int, optional
+            Log level for the force-constants calculator. Default is
+            None (use the Phonopy instance's ``log_level``).
 
         """
+        # REMOVE-AT-V5
         if forces is not None:
+            warnings.warn(
+                (
+                    "forces parameter of produce_force_constants is deprecated. "
+                    "Use Phonopy.forces setter instead."
+                ),
+                DeprecationWarning,
+                stacklevel=2,
+            )
             self.forces = forces
+
+        if self._dataset is None:
+            raise RuntimeError("Displacement dataset is not set.")
+
+        if fc_calculator_log_level is None:
+            fc_log_level = self._log_level
+        else:
+            fc_log_level = fc_calculator_log_level
 
         # A primitive check if 'forces' key is in displacement_dataset.
         if "first_atoms" in self._dataset:
@@ -1169,93 +1186,139 @@ class Phonopy:
         elif "forces" not in self._dataset:
             raise ForcesetsNotFoundError("Force sets are not yet set.")
 
-        if calculate_full_force_constants:
-            self._run_force_constants_from_forces(
-                fc_calculator=fc_calculator,
-                fc_calculator_options=fc_calculator_options,
-                decimals=self._force_constants_decimals,
-            )
-        else:
-            self._run_force_constants_from_forces(
-                distributed_atom_list=self._primitive.p2s_map,
-                fc_calculator=fc_calculator,
-                fc_calculator_options=fc_calculator_options,
-                decimals=self._force_constants_decimals,
-            )
+        self._run_force_constants_from_forces(
+            is_compact_fc=not calculate_full_force_constants,
+            fc_calculator=fc_calculator,
+            fc_calculator_options=fc_calculator_options,
+            log_level=fc_log_level,
+        )
 
         if show_drift and self._log_level:
-            show_drift_force_constants(self._force_constants, primitive=self._primitive)
+            assert self._force_constants is not None
+            show_drift_force_constants(
+                self._force_constants, primitive=self._primitive, lang=self._lang
+            )
 
+        self._invalidate_derived("dm_inputs")
         if self._primitive.masses is not None:
             self._set_dynamical_matrix()
 
-    def symmetrize_force_constants(self, level=1, show_drift=True) -> None:
+    def symmetrize_force_constants(
+        self, level: int = 1, show_drift: bool = True, use_symfc_projector: bool = False
+    ) -> None:
         """Symmetrize force constants.
 
-        This applies translational and permutation symmetries successfully,
-        but not simultaneously.
+        Two schemes are available.
+
+        - Default (``use_symfc_projector=False``): translational and
+          permutation symmetries are applied successively, not
+          simultaneously. The resulting force constants can break
+          space-group symmetry slightly.
+        - ``use_symfc_projector=True``: the symfc projector imposes
+          the symmetry operations of ``Phonopy.symmetry``, translational,
+          and permutation symmetries simultaneously in a single shot.
+          With magnetic moments, the projector imposes the space group
+          operations extracted from the magnetic space group. With
+          ``is_symmetry=False``, ``Phonopy.symmetry`` has only lattice
+          translations, and the projector does not impose the space group.
 
         Parameters
         ----------
         level : int, optional
-            Application of translational and permulation symmetries is
-            repeated by this number. Default is 1.
-        show_drift : bool, optioanl
+            Number of times the successive (translation -> permutation)
+            application is repeated. Only used when
+            ``use_symfc_projector=False``. Default is 1.
+        show_drift : bool, optional
+            Display residual drift when True. Default is True.
+        use_symfc_projector : bool, optional
+            If True, force constants are symmetrized by the symfc
+            projector instead of the traditional approach. Default is
+            False.
+
+        """
+        if self._force_constants is None:
+            raise RuntimeError("Force constants have not been produced yet.")
+
+        if use_symfc_projector:
+            self._force_constants = symmetrize_by_projector(
+                self._supercell,
+                self._force_constants,
+                2,
+                primitive=self._primitive,
+                log_level=self._log_level,
+                symmetry=self._symmetry,
+            )
+        else:
+            if self._force_constants.shape[0] == self._force_constants.shape[1]:
+                symmetrize_force_constants(
+                    self._force_constants, level=level, lang=self._lang
+                )
+            else:
+                symmetrize_compact_force_constants(
+                    self._force_constants,
+                    self._primitive,
+                    level=level,
+                    lang=self._lang,
+                )
+
+        if show_drift and self._log_level:
+            if use_symfc_projector:
+                print("Max drift after symmetrization by symfc projector: ", end="")
+            else:
+                print("Max drift after traditional symmetrization: ", end="")
+            show_drift_force_constants(
+                self._force_constants,
+                primitive=self._primitive,
+                values_only=True,
+                lang=self._lang,
+            )
+
+        self._invalidate_derived("dm_inputs")
+        if self._primitive.masses is not None:
+            self._set_dynamical_matrix()
+
+    def symmetrize_force_constants_by_space_group(
+        self, show_drift: bool = True
+    ) -> None:
+        """Symmetrize force constants using space group operations.
+
+        All space group operations of the supercell, including pure
+        translations, are applied to force constants, and the results are
+        averaged.
+
+        Parameters
+        ----------
+        show_drift : bool, optional
             Drift forces are displayed when True. Default is True.
 
         """
         if self._force_constants is None:
             raise RuntimeError("Force constants have not been produced yet.")
 
-        if self._force_constants.shape[0] == self._force_constants.shape[1]:
-            symmetrize_force_constants(self._force_constants, level=level)
-        else:
-            symmetrize_compact_force_constants(
-                self._force_constants, self._primitive, level=level
-            )
-        if show_drift and self._log_level:
-            sys.stdout.write("Max drift after symmetrization by translation: ")
-            show_drift_force_constants(
-                self._force_constants, primitive=self._primitive, values_only=True
-            )
-
-        if self._primitive.masses is not None:
-            self._set_dynamical_matrix()
-
-    def symmetrize_force_constants_by_space_group(self, show_drift=True) -> None:
-        """Symmetrize force constants using space group operations.
-
-        Space group operations except for pure translations are applied
-        to force constants.
-
-        Parameters
-        ----------
-        show_drift : bool, optioanl
-            Drift forces are displayed when True. Default is True.
-
-        """
-        set_tensor_symmetry_PJ(
-            self._force_constants,
-            self._supercell.cell.T,
-            self._supercell.scaled_positions,
-            self._symmetry,
+        symmetrize_force_constants_by_space_group(
+            self._force_constants, self._supercell.cell, self._symmetry
         )
 
         if show_drift and self._log_level:
             sys.stdout.write("Max drift after symmetrization by space group: ")
             show_drift_force_constants(
-                self._force_constants, primitive=self._primitive, values_only=True
+                self._force_constants,
+                primitive=self._primitive,
+                values_only=True,
+                lang=self._lang,
             )
 
+        self._invalidate_derived("dm_inputs")
         if self._primitive.masses is not None:
             self._set_dynamical_matrix()
 
     def develop_mlp(
         self,
-        params: Optional[Union[PypolymlpParams, dict, str]] = None,
+        params: PypolymlpParams | dict | str | None = None,
         test_size: float = 0.1,
-    ):
-        """Develop MLP of pypolymlp.
+        log_level: int | None = None,
+    ) -> None:
+        """Develop machine learning potential.
 
         Parameters
         ----------
@@ -1263,7 +1326,7 @@ class Phonopy:
             Parameters for developing MLP. Default is None. When dict is given,
             PypolymlpParams instance is created from the dict.
         test_size : float, optional
-            Training and test data are splitted by this ratio. test_size=0.1
+            Training and test data are split by this ratio. test_size=0.1
             means the first 90% of the data is used for training and the rest
             is used for test. Default is 0.1.
 
@@ -1271,20 +1334,39 @@ class Phonopy:
         if self._mlp_dataset is None:
             raise RuntimeError("MLP dataset is not set.")
 
-        self._mlp = develop_mlp_by_pypolymlp(
+        if log_level is None:
+            self._mlp = PhonopyMLP(log_level=self._log_level)
+        else:
+            self._mlp = PhonopyMLP(log_level=log_level)
+        self._mlp.develop(
             self._mlp_dataset,
             self._supercell,
             params=params,
             test_size=test_size,
-            log_level=self._log_level,
         )
 
-    def load_mlp(self, filename: str = "phonopy.pmlp"):
-        """Load machine learning potential of pypolymlp."""
-        self._mlp = load_polymlp(filename=filename)
+    def save_mlp(
+        self, filename: str | os.PathLike | None = None, optimal: bool = True
+    ) -> None:
+        """Save machine learning potential.
+
+        With `optimal` False, every MLP fitted over the regularization
+        parameters is written rather than only the best one. This requires
+        pypolymlp>=0.21.0.
+
+        """
+        if self._mlp is None:
+            raise RuntimeError("MLP is not developed yet.")
+
+        self._mlp.save(filename=filename, optimal=optimal)
+
+    def load_mlp(self, filename: str | os.PathLike | None = None) -> None:
+        """Load machine learning potential."""
+        self._mlp = PhonopyMLP(log_level=self._log_level)
+        self._mlp.load(filename=filename)
 
     def evaluate_mlp(self):
-        """Evaluate machine learning potential of pypolymlp.
+        """Evaluate machine learning potential.
 
         This method calculates the supercell energies and forces from the MLP
         for the displacements in self._dataset of type 2. The results are stored
@@ -1292,7 +1374,7 @@ class Phonopy:
 
         The displacements may be generated by the produce_force_constants method
         with number_of_snapshots > 0. With MLP, a small distance parameter, such
-        as 0.001, can be numerically stable for the computation of force
+        as 0.01, can be numerically stable for the computation of force
         constants.
 
         """
@@ -1302,9 +1384,7 @@ class Phonopy:
         if self.supercells_with_displacements is None:
             raise RuntimeError("Displacements are not set. Run generate_displacements.")
 
-        energies, forces, _ = evalulate_polymlp(
-            self._mlp, self.supercells_with_displacements
-        )
+        energies, forces, _ = self._mlp.evaluate(self.supercells_with_displacements)
         self.supercell_energies = energies
         self.forces = forces
 
@@ -1313,98 +1393,138 @@ class Phonopy:
     #####################
 
     # Single q-point
-    def get_dynamical_matrix_at_q(self, q) -> np.ndarray:
+    def get_dynamical_matrix_at_q(
+        self, q: Sequence[float] | NDArray[np.double]
+    ) -> NDArray[np.cdouble]:
         """Calculate dynamical matrix at a given q-point.
 
         Parameters
         ----------
-        q: array_like
-            A q-vector.
-            shape=(3,), dtype='double'
+        q : array_like
+            A q-vector. ``shape=(3,)``, ``dtype='double'``.
 
         Returns
         -------
-        dynamical_matrix: ndarray
-            Dynamical matrix.
-            shape=(bands, bands)
-            dtype=complex of "c%d" % (np.dtype('double').itemsize * 2)
-            order='C'
+        ndarray
+            Dynamical matrix. ``shape=(bands, bands)``, complex dtype
+            (``"c%d" % (np.dtype('double').itemsize * 2)``),
+            ``order='C'``.
+
+        .. deprecated::
+            Use ``run_qpoints([q], with_dynamical_matrices=True)`` and
+            the ``dynamical_matrices`` attribute of the returned
+            ``QpointsPhonon`` object instead.
 
         """
+        # REMOVE-AT-V5
+        warnings.warn(
+            "get_dynamical_matrix_at_q() is deprecated. Use "
+            "run_qpoints([q], with_dynamical_matrices=True); the returned "
+            "QpointsPhonon object provides dynamical_matrices[0].",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._set_dynamical_matrix()
         if self._dynamical_matrix is None:
             msg = "Dynamical matrix has not yet built."
             raise RuntimeError(msg)
 
         self._dynamical_matrix.run(q)
+        assert self._dynamical_matrix.dynamical_matrix is not None
         return self._dynamical_matrix.dynamical_matrix
 
-    def get_frequencies(self, q) -> np.ndarray:
+    def get_frequencies(
+        self, q: Sequence[float] | NDArray[np.double]
+    ) -> NDArray[np.double]:
         """Calculate phonon frequencies at a given q-point.
 
         Parameters
         ----------
-        q: array_like
-            A q-vector.
-            shape=(3,), dtype='double'
+        q : array_like
+            A q-vector. ``shape=(3,)``, ``dtype='double'``.
 
         Returns
         -------
-        frequencies: ndarray
-            Phonon frequencies. Imaginary frequenies are represented by
-            negative real numbers.
-            shape=(bands, ), dtype='double'
+        ndarray
+            Phonon frequencies. Imaginary frequencies are represented by
+            negative real numbers. ``shape=(bands,)``, ``dtype='double'``.
+
+        .. deprecated::
+            Use ``run_qpoints([q])`` and the ``frequencies`` attribute
+            of the returned ``QpointsPhonon`` object instead.
 
         """
+        # REMOVE-AT-V5
+        warnings.warn(
+            "get_frequencies() is deprecated. Use run_qpoints([q]); the "
+            "returned QpointsPhonon object provides frequencies[0].",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._set_dynamical_matrix()
         if self._dynamical_matrix is None:
             msg = "Dynamical matrix has not yet built."
             raise RuntimeError(msg)
 
         self._dynamical_matrix.run(q)
-        dm = self._dynamical_matrix.get_dynamical_matrix()
+        dm = self._dynamical_matrix.dynamical_matrix
         frequencies = []
-        for eig in np.linalg.eigvalsh(dm).real:
+        for eig in np.linalg.eigvalsh(dm).real:  # type: ignore
             if eig < 0:
                 frequencies.append(-np.sqrt(-eig))
             else:
                 frequencies.append(np.sqrt(eig))
 
-        return np.array(frequencies) * self._factor
+        return (
+            np.array(frequencies, dtype="double", order="C")
+            * self._unit_conversion_factor
+        )
 
-    def get_frequencies_with_eigenvectors(self, q) -> np.ndarray:
+    def get_frequencies_with_eigenvectors(
+        self, q: Sequence[float] | NDArray[np.double]
+    ) -> tuple[NDArray[np.double], NDArray[np.cdouble]]:
         """Calculate phonon frequencies and eigenvectors at a given q-point.
 
         Parameters
         ----------
-        q: array_like
-            A q-vector.
-            shape=(3,)
+        q : array_like
+            A q-vector. ``shape=(3,)``.
 
         Returns
         -------
-        (frequencies, eigenvectors)
+        frequencies : ndarray
+            Phonon frequencies. Imaginary frequencies are represented by
+            negative real numbers. ``shape=(bands,)``, ``dtype='double'``,
+            ``order='C'``.
+        eigenvectors : ndarray
+            Phonon eigenvectors. ``shape=(bands, bands)``, complex
+            dtype (``"c%d" % (np.dtype('double').itemsize * 2)``),
+            ``order='C'``.
 
-        frequencies: ndarray
-            Phonon frequencies. Imaginary frequenies are represented by
-            negative real numbers.
-            shape=(bands, ), dtype='double', order='C'
-        eigenvectors: ndarray
-            Phonon eigenvectors.
-            shape=(bands, bands)
-            dtype=complex of "c%d" % (np.dtype('double').itemsize * 2)
-            order='C'
+        .. deprecated::
+            Use ``run_qpoints([q], with_eigenvectors=True)`` and the
+            ``frequencies`` / ``eigenvectors`` attributes of the
+            returned ``QpointsPhonon`` object instead.
 
         """
+        # REMOVE-AT-V5
+        warnings.warn(
+            "get_frequencies_with_eigenvectors() is deprecated. Use "
+            "run_qpoints([q], with_eigenvectors=True); the returned "
+            "QpointsPhonon object provides frequencies[0] and "
+            "eigenvectors[0].",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._set_dynamical_matrix()
         if self._dynamical_matrix is None:
             msg = "Dynamical matrix has not yet built."
             raise RuntimeError(msg)
 
         self._dynamical_matrix.run(q)
-        dm = self._dynamical_matrix.get_dynamical_matrix()
+        dm = self._dynamical_matrix.dynamical_matrix
         frequencies = []
-        eigvals, eigenvectors = np.linalg.eigh(dm)
+        eigvals, eigenvectors = np.linalg.eigh(dm)  # type: ignore
         frequencies = []
         for eig in eigvals:
             if eig < 0:
@@ -1412,47 +1532,54 @@ class Phonopy:
             else:
                 frequencies.append(np.sqrt(eig))
 
-        return np.array(frequencies) * self._factor, eigenvectors
+        return np.array(
+            frequencies, dtype="double", order="C"
+        ) * self._unit_conversion_factor, eigenvectors
 
     # Band structure
     def run_band_structure(
         self,
-        paths,
-        with_eigenvectors=False,
-        with_group_velocities=False,
-        is_band_connection=False,
-        path_connections=None,
-        labels=None,
-        is_legacy_plot=False,
-    ) -> None:
+        paths: Sequence[NDArray[np.double]] | Sequence[Sequence[float]],
+        with_eigenvectors: bool = False,
+        with_group_velocities: bool = False,
+        is_band_connection: bool = False,
+        path_connections: Sequence[bool] | None = None,
+        labels: Sequence[str] | None = None,
+        is_legacy_plot: bool = False,
+    ) -> BandStructure:
         """Run phonon band structure calculation.
 
         Parameters
         ----------
-        paths : List of array_like
-            Sets of qpoints that can be passed to phonopy.set_band_structure().
-            Numbers of qpoints can be different.
-            shape of each array_like : (qpoints, 3)
+        paths : list of array_like
+            Sets of q-points defining each band path. The number of
+            q-points can differ between paths. Each array has shape
+            ``(qpoints, 3)``.
         with_eigenvectors : bool, optional
-            Flag whether eigenvectors are calculated or not. Default is False.
+            Whether eigenvectors are calculated. Default is False.
         with_group_velocities : bool, optional
-            Flag whether group velocities are calculated or not. Default is
-            False.
+            Whether group velocities are calculated. Default is False.
         is_band_connection : bool, optional
-            Flag whether each band is connected or not. This is achieved by
-            comparing similarity of eigenvectors of neghboring poins. Sometimes
-            this fails. Default is False.
-        path_connections : List of bool, optional
-            This is only used in graphical plot of band structure and gives
-            whether each path is connected to the next path or not,
-            i.e., if False, there is a jump of q-points. Number of elements is
-            the same at that of paths. Default is None.
-        labels : List of str, optional
-            This is only used in graphical plot of band structure and gives
-            labels of end points of each path. The number of labels is equal
-            to (2 - np.array(path_connections)).sum().
-        is_legacy_plot: bool, optional
-            This makes the old style band structure plot. Default is False.
+            Whether to connect bands across neighboring q-points by
+            comparing the similarity of their eigenvectors. This
+            sometimes fails. Default is False.
+        path_connections : list of bool, optional
+            Used only when plotting; indicates whether each path is
+            connected to the next path (i.e., False means there is a
+            jump of q-points between them). The number of elements
+            matches that of ``paths``. Default is None.
+        labels : list of str, optional
+            Used only when plotting; labels of the end points of each
+            path. The number of labels equals
+            ``(2 - np.array(path_connections)).sum()``.
+        is_legacy_plot : bool, optional
+            Use the old-style band-structure plot. Default is False.
+
+        Returns
+        -------
+        BandStructure
+            The calculated band structure. The same object is also
+            accessible through the ``band_structure`` property.
 
         """
         if self._dynamical_matrix is None:
@@ -1475,172 +1602,101 @@ class Phonopy:
             path_connections=path_connections,
             labels=labels,
             is_legacy_plot=is_legacy_plot,
-            factor=self._factor,
+            factor=self._unit_conversion_factor,
         )
+        return self._band_structure
 
-    def set_band_structure(
-        self,
-        bands,
-        is_eigenvectors=False,
-        is_band_connection=False,
-        path_connections=None,
-        labels=None,
-        is_legacy_plot=False,
-    ):
-        """Calculate phonon band structure."""
-        warnings.warn(
-            "Phonopy.set_band_structure() is deprecated. "
-            "Use Phonopy.run_band_structure().",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
-        if self._group_velocity is None:
-            with_group_velocities = False
-        else:
-            with_group_velocities = True
-        self.run_band_structure(
-            bands,
-            with_eigenvectors=is_eigenvectors,
-            with_group_velocities=with_group_velocities,
-            is_band_connection=is_band_connection,
-            path_connections=path_connections,
-            labels=labels,
-            is_legacy_plot=is_legacy_plot,
-        )
-
-    def get_band_structure_dict(self) -> dict:
+    def get_band_structure_dict(self) -> BandStructureDict:
         """Return calculated band structures.
 
         Returns
         -------
         dict
-            keys: qpoints, distances, frequencies, eigenvectors, and
-                  group_velocities
-            Each dict value is a list containing properties on number of paths.
-            The number of q-points on one path can be different from that on
-            the other path. Each set of properties on a path is ndarray and is
-            explained as below:
+            Keys are ``qpoints``, ``distances``, ``frequencies``,
+            ``eigenvectors``, and ``group_velocities``. Each value is a
+            list containing the property along one band path. The number
+            of q-points along one path can be different from that of
+            other paths. Each per-path entry is an ``ndarray``:
 
-            qpoints[i]: ndarray
-                q-points in reduced coordinates of reciprocal space without
-                2pi.
-                shape=(q-points, 3), dtype='double'
-            distances[i]: ndarray
+            ``qpoints[i]`` : ndarray
+                q-points in reduced coordinates of reciprocal space
+                without 2 pi.
+                ``shape=(q-points, 3)``, ``dtype='double'``.
+            ``distances[i]`` : ndarray
                 Distances in reciprocal space along paths.
-                shape=(q-points,), dtype='double'
-            frequencies[i]: ndarray
-                Phonon frequencies. Imaginary frequenies are represented by
-                negative real numbers.
-                shape=(q-points, bands), dtype='double'
-            eigenvectors[i]: ndarray
-                Phonon eigenvectors. None if eigenvectors are not stored.
-                shape=(q-points, bands, bands)
-                dtype=complex of "c%d" % (np.dtype('double').itemsize * 2)
-                order='C'
-            group_velocities[i]: ndarray
-                Phonon group velocities. None if group velocities are not
-                calculated.
-                shape=(q-points, bands, 3), dtype='double'
+                ``shape=(q-points,)``, ``dtype='double'``.
+            ``frequencies[i]`` : ndarray
+                Phonon frequencies. Imaginary frequencies are represented
+                by negative real numbers.
+                ``shape=(q-points, bands)``, ``dtype='double'``.
+            ``eigenvectors[i]`` : ndarray
+                Phonon eigenvectors. ``None`` if eigenvectors are not
+                stored.
+                ``shape=(q-points, bands, bands)``,
+                ``dtype=complex`` (``"c%d" % (np.dtype('double').itemsize * 2)``),
+                ``order='C'``.
+            ``group_velocities[i]`` : ndarray
+                Phonon group velocities. ``None`` if group velocities
+                are not calculated.
+                ``shape=(q-points, bands, 3)``, ``dtype='double'``.
+
+        .. deprecated::
+            Use the ``band_structure`` property instead.
 
         """
+        # REMOVE-AT-V6
+        warnings.warn(
+            "get_band_structure_dict() is deprecated. Use the band_structure "
+            "property to access the BandStructure result object; its "
+            "qpoints, distances, frequencies, eigenvectors, and "
+            "group_velocities attributes replace the dict keys.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if self._band_structure is None:
             msg = "Phonopy.run_band_structure() has to be done."
             raise RuntimeError(msg)
 
-        retdict = {
-            "qpoints": self._band_structure.qpoints,
-            "distances": self._band_structure.distances,
-            "frequencies": self._band_structure.frequencies,
-            "eigenvectors": self._band_structure.eigenvectors,
-            "group_velocities": self._band_structure.group_velocities,
-        }
-
-        return retdict
-
-    def get_band_structure(self):
-        """Return calculated band structures.
-
-        Returns
-        -------
-        (q-points, distances, frequencies, eigenvectors)
-
-        Each tuple element is a list containing properties on number of paths.
-        The number of q-points on one path can be different from that on the
-        other path. Each set of properties on a path is ndarray and is
-        explained as below:
-
-        q-points[i]: ndarray
-            q-points in reduced coordinates of reciprocal space without 2pi.
-            shape=(q-points, 3), dtype='double'
-        distances[i]: ndarray
-            Distances in reciprocal space along paths.
-            shape=(q-points,), dtype='double'
-        frequencies[i]: ndarray
-            Phonon frequencies. Imaginary frequenies are represented by
-            negative real numbers.
-            shape=(q-points, bands), dtype='double'
-        eigenvectors[i]: ndarray
-            Phonon eigenvectors. None if eigenvectors are not stored.
-            shape=(q-points, bands, bands)
-            dtype=complex of "c%d" % (np.dtype('double').itemsize * 2)
-            order='C'
-        group_velocities[i]: ndarray
-            Phonon group velocities. None if group velocities are not
-            calculated.
-            shape=(q-points, bands, 3), dtype='double'
-
-        """
-        warnings.warn(
-            "Phonopy.get_band_structure() is deprecated. "
-            "Use Phonopy.get_band_structure_dict().",
-            DeprecationWarning,
-            stacklevel=2,
+        return BandStructureDict(
+            qpoints=self._band_structure.qpoints,
+            distances=self._band_structure.distances,
+            frequencies=self._band_structure.frequencies,
+            eigenvectors=self._band_structure.eigenvectors,
+            group_velocities=self._band_structure.group_velocities,
         )
-
-        if self._band_structure is None:
-            msg = "run_band_structure has to be done."
-            raise RuntimeError(msg)
-
-        retvals = (
-            self._band_structure.qpoints,
-            self._band_structure.distances,
-            self._band_structure.frequencies,
-            self._band_structure.eigenvectors,
-        )
-        return retvals
 
     def auto_band_structure(
         self,
-        npoints=101,
-        with_eigenvectors=False,
-        with_group_velocities=False,
-        plot=False,
-        write_yaml=False,
-        filename="band.yaml",
-    ):
+        npoints: int = 101,
+        with_eigenvectors: bool = False,
+        with_group_velocities: bool = False,
+        plot: bool = False,
+        write_yaml: bool = False,
+        filename: str | os.PathLike = "band.yaml",
+    ) -> Any | None:
         """Conveniently calculate and draw band structure.
+
+        See the docstring of :meth:`run_band_structure` for the
+        parameters ``with_eigenvectors`` (default False) and
+        ``with_group_velocities`` (default False).
 
         Parameters
         ----------
-        See docstring of ``Phonopy.run_band_structure`` for the parameters of
-        ``with_eigenvectors`` (default is False) and ``with_group_velocities``
-        (default is False).
-
         npoints : int, optional
-            Number of q-points in each segment of band struture paths.
-            The number includes end points. Default is 101.
-        plot : Bool, optional
-            With setting True, band structure is plotted using matplotlib and
-            the matplotlib module (plt) is returned. To watch the result,
-            usually ``show()`` has to be called. Default is False.
-        write_yaml : Bool
-            With setting True, ``band.yaml`` like file is written out. The
+            Number of q-points in each segment of the band-structure
+            paths. The number includes end points. Default is 101.
+        plot : bool, optional
+            When True, band structure is plotted using matplotlib and
+            the matplotlib module (``plt``) is returned. To watch the
+            result, usually ``show()`` has to be called. Default is
+            False.
+        write_yaml : bool, optional
+            When True, a ``band.yaml`` like file is written out. The
             file name can be specified with the ``filename`` parameter.
             Default is False.
         filename : str, optional
-            File name used to write ``band.yaml`` like file. Default is
-            ``band.yaml``.
+            File name used to write the ``band.yaml`` like file. Default
+            is ``band.yaml``.
 
         """
         bands, labels, path_connections = get_band_qpoints_by_seekpath(
@@ -1659,38 +1715,27 @@ class Phonopy:
         if plot:
             return self.plot_band_structure()
 
-    def plot_band_structure(self):
+    def plot_band_structure(self) -> Any:
         """Plot calculated band structure.
 
         Returns
         -------
-        matplotlib.pyplot.
+        matplotlib.pyplot
+            The ``matplotlib.pyplot`` module. Call ``.show()`` on it to
+            display the figure.
 
         """
-        import matplotlib.pyplot as plt
-
         if self._band_structure is None:
-            msg = "run_band_structure has to be done."
-            raise RuntimeError(msg)
+            raise RuntimeError("run_band_structure has to be done.")
 
-        if self._band_structure.is_legacy_plot:
-            fig, axs = plt.subplots(1, 1)
-        else:
-            from mpl_toolkits.axes_grid1 import ImageGrid
+        return plot_band_structure(self._band_structure)
 
-            n = len([x for x in self._band_structure.path_connections if not x])
-            fig = plt.figure()
-            axs = ImageGrid(
-                fig,
-                111,  # similar to subplot(111)
-                nrows_ncols=(1, n),
-                axes_pad=0.11,
-                label_mode="L",
-            )
-        self._band_structure.plot(axs)
-        return plt
-
-    def write_hdf5_band_structure(self, comment=None, filename="band.hdf5") -> None:
+    def write_hdf5_band_structure(
+        self,
+        comment: dict | None = None,
+        filename: str | os.PathLike = "band.hdf5",
+        compression: Literal["gzip", "lzf"] | int | None = None,
+    ) -> None:
         """Write band structure in hdf5 format.
 
         Parameters
@@ -1701,10 +1746,16 @@ class Phonopy:
             Default is ``band.hdf5``.
 
         """
-        self._band_structure.write_hdf5(comment=comment, filename=filename)
+        assert self._band_structure is not None
+        self._band_structure.write_hdf5(
+            comment=comment, filename=filename, compression=compression
+        )
 
     def write_yaml_band_structure(
-        self, comment=None, filename=None, compression=None
+        self,
+        comment: dict | None = None,
+        filename: str | os.PathLike | None = None,
+        compression: Literal["gzip", "lzma"] | None = None,
     ) -> None:
         """Write band structure in yaml.
 
@@ -1712,30 +1763,34 @@ class Phonopy:
         ----------
         comment : dict
             Data structure dumped in YAML and the dumped YAML text is put
-            at the beggining of the file.
+            at the beginning of the file.
         filename : str
             Default filename is 'band.yaml' when compression=None.
-            With compression, an extention of filename is added such as
+            With compression, an extension of filename is added such as
             'band.yaml.xz'.
         compression : None, 'gzip', or 'lzma'
-            None gives usual text file. 'gzip and 'lzma' compresse yaml
-            text in respective compression methods.
+            None gives a plain text file. ``'gzip'`` and ``'lzma'``
+            compress the yaml text with the respective compression
+            method.
 
         """
+        if self._band_structure is None:
+            raise RuntimeError("run_band_structure has to be done.")
+
         self._band_structure.write_yaml(
             comment=comment, filename=filename, compression=compression
         )
 
     def init_mesh(
         self,
-        mesh=100.0,
-        shift=None,
-        is_time_reversal=True,
-        is_mesh_symmetry=True,
-        with_eigenvectors=False,
-        with_group_velocities=False,
-        is_gamma_center=False,
-        use_iter_mesh=False,
+        mesh: float | Sequence[int] | NDArray[np.int64] = 100.0,
+        shift: Sequence[float] | NDArray[np.double] | None = None,
+        is_time_reversal: bool = True,
+        is_mesh_symmetry: bool = True,
+        with_eigenvectors: bool = False,
+        with_group_velocities: bool = False,
+        is_gamma_center: bool = False,
+        use_iter_mesh: bool = False,
     ) -> None:
         """Initialize mesh sampling phonon calculation without starting to run.
 
@@ -1747,61 +1802,45 @@ class Phonopy:
         ----------
         mesh: array_like or float, optional
             Mesh numbers along a, b, c axes when array_like object is given.
-            dtype='intc', shape=(3,)
-            When float value is given, uniform mesh is generated following
-            VASP convention by
-                N = max(1, nint(l * |a|^*))
-            where 'nint' is the function to return the nearest integer. In this
-            case, it is forced to set is_gamma_center=True.
+            ``dtype='int64'``, ``shape=(3,)``.
+            When a float value is given, a uniform mesh is generated
+            following the VASP convention by
+            ``N = max(1, nint(l * norm(a*)))``,
+            where ``nint`` is the function that returns the nearest
+            integer and ``a*`` is each reciprocal basis vector. In this
+            case, ``is_gamma_center=True`` is enforced.
             Default value is 100.0.
-        shift: array_like, optional
-            Mesh shifts along a*, b*, c* axes with respect to neighboring grid
-            points from the original mesh (Monkhorst-Pack or Gamma center).
-            0.5 gives half grid shift. Normally 0 or 0.5 is given.
-            Otherwise q-points symmetry search is not performed.
+        shift : array_like, optional
+            Mesh shifts along a*, b*, c* axes with respect to neighboring
+            grid points from the original mesh (Monkhorst-Pack or Gamma
+            center). 0.5 gives a half-grid shift. Normally 0 or 0.5 is
+            given; otherwise q-point symmetry search is not performed.
             Default is None (no additional shift).
-            dtype='double', shape=(3, )
-        is_time_reversal: bool, optional
-            Time reversal symmetry is considered in symmetry search. By this,
-            inversion symmetry is always included. Default is True.
-        is_mesh_symmetry: bool, optional
-            Wheather symmetry search is done or not. Default is True
-        with_eigenvectors: bool, optional
-            Eigenvectors are stored by setting True. Default False.
+            ``shape=(3,)``, ``dtype='double'``.
+        is_time_reversal : bool, optional
+            Whether to include time-reversal symmetry in the symmetry
+            search. Default is True.
+        is_mesh_symmetry : bool, optional
+            Whether mesh symmetry search is performed. Default is True.
+        with_eigenvectors : bool, optional
+            Store eigenvectors when True. Default is False.
         with_group_velocities : bool, optional
-            Group velocities are calculated by setting True. Default is
-            False.
-        is_gamma_center: bool, default False
-            Uniform mesh grids are generated centring at Gamma point but not
-            the Monkhorst-Pack scheme. When type(mesh) is float, this parameter
-            setting is ignored and it is forced to set is_gamma_center=True.
-        use_iter_mesh: bool
-            Use IterMesh instead of Mesh class not to store phonon properties
-            in its instance to save memory consumption. This is used with
-            ThermalDisplacements and ThermalDisplacementMatrices.
-            Default is False.
+            Calculate group velocities when True. Default is False.
+        is_gamma_center : bool, optional
+            Generate a uniform mesh centered at Gamma instead of using
+            the Monkhorst-Pack scheme. When ``mesh`` is given as a float
+            (length measure), this setting is ignored and
+            ``is_gamma_center=True`` is enforced. Default is False.
+        use_iter_mesh : bool, optional
+            Use ``IterMesh`` instead of ``Mesh`` so that phonon
+            properties are not stored on the instance, saving memory.
+            Used with ``ThermalDisplacements`` and
+            ``ThermalDisplacementMatrices``. Default is False.
 
         """
         if self._dynamical_matrix is None:
             msg = "Dynamical matrix has not yet built."
             raise RuntimeError(msg)
-
-        _mesh = np.array(mesh)
-        mesh_nums = None
-        if _mesh.shape:
-            if _mesh.shape == (3,):
-                mesh_nums = mesh
-                _is_gamma_center = is_gamma_center
-        else:
-            if self._primitive_symmetry is not None:
-                rots = self._primitive_symmetry.pointgroup_operations
-                mesh_nums = length2mesh(mesh, self._primitive.cell, rotations=rots)
-            else:
-                mesh_nums = length2mesh(mesh, self._primitive.cell)
-            _is_gamma_center = True
-        if mesh_nums is None:
-            msg = "mesh has inappropriate type."
-            raise TypeError(msg)
 
         if with_group_velocities:
             if self._group_velocity is None:
@@ -1810,45 +1849,57 @@ class Phonopy:
         else:
             group_velocity = None
 
+        # Mesh / IterMesh accept a float (length) or a 3-tuple of ints and
+        # handle the float -> mesh-numbers conversion internally.
         if use_iter_mesh:
             self._mesh = IterMesh(
                 self._dynamical_matrix,
-                mesh_nums,
+                mesh,
                 shift=shift,
                 is_time_reversal=is_time_reversal,
                 is_mesh_symmetry=is_mesh_symmetry,
                 with_eigenvectors=with_eigenvectors,
                 is_gamma_center=is_gamma_center,
                 rotations=self._primitive_symmetry.pointgroup_operations,
-                factor=self._factor,
+                primitive_symmetry=self._primitive_symmetry,
+                factor=self._unit_conversion_factor,
+                lang=self._lang,
             )
         else:
             self._mesh = Mesh(
                 self._dynamical_matrix,
-                mesh_nums,
+                mesh,
                 shift=shift,
                 is_time_reversal=is_time_reversal,
                 is_mesh_symmetry=is_mesh_symmetry,
                 with_eigenvectors=with_eigenvectors,
-                is_gamma_center=_is_gamma_center,
+                is_gamma_center=is_gamma_center,
                 group_velocity=group_velocity,
                 rotations=self._primitive_symmetry.pointgroup_operations,
-                factor=self._factor,
+                primitive_symmetry=self._primitive_symmetry,
+                factor=self._unit_conversion_factor,
+                lang=self._lang,
             )
 
     def run_mesh(
         self,
-        mesh=100.0,
-        shift=None,
-        is_time_reversal=True,
-        is_mesh_symmetry=True,
-        with_eigenvectors=False,
-        with_group_velocities=False,
-        is_gamma_center=False,
-    ) -> None:
+        mesh: float | Sequence[int] | NDArray[np.int64] = 100.0,
+        shift: Sequence[float] | NDArray[np.double] | None = None,
+        is_time_reversal: bool = True,
+        is_mesh_symmetry: bool = True,
+        with_eigenvectors: bool = False,
+        with_group_velocities: bool = False,
+        is_gamma_center: bool = False,
+    ) -> Mesh:
         """Run mesh sampling phonon calculation.
 
         See the parameter details in Phonopy.init_mesh.
+
+        Returns
+        -------
+        Mesh
+            The calculated mesh sampling result. The same object is
+            also accessible through the ``mesh`` property.
 
         """
         self.init_mesh(
@@ -1860,215 +1911,93 @@ class Phonopy:
             with_group_velocities=with_group_velocities,
             is_gamma_center=is_gamma_center,
         )
+        assert isinstance(self._mesh, Mesh)
         self._mesh.run()
+        return self._mesh
 
-    def set_mesh(
-        self,
-        mesh,
-        shift=None,
-        is_time_reversal=True,
-        is_mesh_symmetry=True,
-        is_eigenvectors=False,
-        is_gamma_center=False,
-        run_immediately=True,
-    ):
-        """Run or initialize phonon calculations on sampling mesh grids.
-
-        Parameters
-        ----------
-        mesh: array_like
-            Mesh numbers along a, b, c axes.
-            dtype='intc'
-            shape=(3,)
-        shift: array_like, optional, default None (no shift)
-            Mesh shifts along a*, b*, c* axes with respect to neighboring grid
-            points from the original mesh (Monkhorst-Pack or Gamma center).
-            0.5 gives half grid shift. Normally 0 or 0.5 is given.
-            Otherwise q-points symmetry search is not performed.
-            dtype='double'
-            shape=(3, )
-        is_time_reversal: bool, optional, default True
-            Time reversal symmetry is considered in symmetry search. By this,
-            inversion symmetry is always included.
-        is_mesh_symmetry: bool, optional, default True
-            Wheather symmetry search is done or not.
-        is_eigenvectors: bool, optional, default False
-            Eigenvectors are stored by setting True.
-        is_gamma_center: bool, default False
-            Uniform mesh grids are generated centring at Gamma point but not
-            the Monkhorst-Pack scheme.
-        run_immediately: bool, default True
-            With True, phonon calculations are performed immediately, which is
-            usual usage.
-
-        """
-        warnings.warn(
-            "Phonopy.set_mesh is deprecated. " "Use Phonopy.run_mesh.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
-        if self._group_velocity is None:
-            with_group_velocities = False
-        else:
-            with_group_velocities = True
-        if run_immediately:
-            self.run_mesh(
-                mesh,
-                shift=shift,
-                is_time_reversal=is_time_reversal,
-                is_mesh_symmetry=is_mesh_symmetry,
-                with_eigenvectors=is_eigenvectors,
-                with_group_velocities=with_group_velocities,
-                is_gamma_center=is_gamma_center,
-            )
-        else:
-            self.init_mesh(
-                mesh,
-                shift=shift,
-                is_time_reversal=is_time_reversal,
-                is_mesh_symmetry=is_mesh_symmetry,
-                with_eigenvectors=is_eigenvectors,
-                with_group_velocities=with_group_velocities,
-                is_gamma_center=is_gamma_center,
-            )
-
-    def get_mesh_dict(self) -> dict:
+    def get_mesh_dict(self) -> MeshDict | IterMeshDict:
         """Return phonon properties calculated by mesh sampling.
 
         Returns
         -------
         dict
-            keys: qpoints, weights, frequencies, eigenvectors, and
-                  group_velocities
+            Keys are ``qpoints``, ``weights``, ``frequencies``,
+            ``eigenvectors``, and ``group_velocities``.
 
-            Each value for the corresponding key is explained as below.
-
-            qpoints: ndarray
-                q-points in reduced coordinates of reciprocal lattice
-                dtype='double'
-                shape=(ir-grid points, 3)
-            weights: ndarray
-                Geometric q-point weights. Its sum is the number of grid
-                points.
-                dtype='intc'
-                shape=(ir-grid points,)
-            frequencies: ndarray
-                Phonon frequencies at ir-grid points. Imaginary frequenies are
-                represented by negative real numbers.
-                dtype='double'
-                shape=(ir-grid points, bands)
-            eigenvectors: ndarray
-                Phonon eigenvectors at ir-grid points. See the data structure
-                at np.linalg.eigh.
-                shape=(ir-grid points, bands, bands)
-                dtype=complex of "c%d" % (np.dtype('double').itemsize * 2)
-                order='C'
-            group_velocities: ndarray
+            ``qpoints`` : ndarray
+                q-points in reduced coordinates of the reciprocal
+                lattice. ``shape=(ir-grid points, 3)``,
+                ``dtype='double'``.
+            ``weights`` : ndarray
+                Geometric q-point weights. The sum equals the number of
+                grid points. ``shape=(ir-grid points,)``,
+                ``dtype='int64'``.
+            ``frequencies`` : ndarray
+                Phonon frequencies at ir-grid points. Imaginary
+                frequencies are represented by negative real numbers.
+                ``shape=(ir-grid points, bands)``, ``dtype='double'``.
+            ``eigenvectors`` : ndarray
+                Phonon eigenvectors at ir-grid points. See the data
+                structure of ``np.linalg.eigh``.
+                ``shape=(ir-grid points, bands, bands)``, complex dtype
+                (``"c%d" % (np.dtype('double').itemsize * 2)``),
+                ``order='C'``.
+            ``group_velocities`` : ndarray
                 Phonon group velocities at ir-grid points.
-                dtype='double'
-                shape=(ir-grid points, bands, 3)
+                ``shape=(ir-grid points, bands, 3)``, ``dtype='double'``.
+
+        .. deprecated::
+            Use the ``mesh`` property instead.
 
         """
-        if self._mesh is None:
-            msg = "run_mesh has to be done."
-            raise RuntimeError(msg)
-
-        retdict = {
-            "qpoints": self._mesh.qpoints,
-            "weights": self._mesh.weights,
-            "frequencies": self._mesh.frequencies,
-            "eigenvectors": self._mesh.eigenvectors,
-            "group_velocities": self._mesh.group_velocities,
-        }
-
-        return retdict
-
-    def get_mesh(self):
-        """Return phonon properties calculated by mesh sampling."""
+        # REMOVE-AT-V6
         warnings.warn(
-            "Phonopy.get_mesh() is deprecated. " "Use Phonopy.get_mesh_dict().",
+            "get_mesh_dict() is deprecated. Use the mesh property to access "
+            "the Mesh result object; its qpoints, weights, frequencies, "
+            "eigenvectors, and group_velocities attributes replace the dict "
+            "keys.",
             DeprecationWarning,
             stacklevel=2,
         )
-
-        if self._mesh is None:
-            msg = "run_mesh has to be done."
+        if isinstance(self._mesh, Mesh):
+            return MeshDict(
+                qpoints=self._mesh.qpoints,
+                weights=self._mesh.weights,
+                frequencies=self._mesh.frequencies,
+                eigenvectors=self._mesh.eigenvectors,
+                group_velocities=self._mesh.group_velocities,
+            )
+        elif isinstance(self._mesh, IterMesh):
+            return IterMeshDict(
+                qpoints=self._mesh.qpoints,
+                weights=self._mesh.weights,
+            )
+        else:
+            msg = "Mesh is not initialized."
             raise RuntimeError(msg)
 
-        mesh_dict = self.get_mesh_dict()
-
-        return (
-            mesh_dict["qpoints"],
-            mesh_dict["weights"],
-            mesh_dict["frequencies"],
-            mesh_dict["eigenvectors"],
-        )
-
-    def get_mesh_grid_info(self):
-        """Return grid point information of mesh sampling."""
-        warnings.warn(
-            "Phonopy.get_mesh_grid_info() is deprecated. "
-            "Use attributes of phonon.mesh instance.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        if self._mesh is None:
-            msg = "run_mesh has to be done."
-            raise RuntimeError(msg)
-
-        return (
-            self._mesh.grid_address,
-            self._mesh.ir_grid_points,
-            self._mesh.grid_mapping_table,
-        )
-
-    def write_hdf5_mesh(self) -> None:
+    def write_hdf5_mesh(
+        self,
+        compression: Literal["gzip", "lzf"] | int | None = None,
+    ) -> None:
         """Write mesh calculation results in hdf5 format."""
-        self._mesh.write_hdf5()
+        if not isinstance(self._mesh, Mesh):
+            msg = "Mesh is not initialized."
+            raise RuntimeError(msg)
+        self._mesh.write_hdf5(compression=compression)
 
     def write_yaml_mesh(self) -> None:
         """Write mesh calculation results in yaml format."""
+        if not isinstance(self._mesh, Mesh):
+            msg = "Mesh is not initialized."
+            raise RuntimeError(msg)
         self._mesh.write_yaml()
 
-    # Sampling mesh:
-    # Solving dynamical matrices at q-points one-by-one as an iterator
-    def set_iter_mesh(
-        self,
-        mesh,
-        shift=None,
-        is_time_reversal=True,
-        is_mesh_symmetry=True,
-        is_eigenvectors=False,
-        is_gamma_center=False,
-    ):
-        """Create an IterMesh instance.
-
-        See set_mesh method.
-
-        """
-        warnings.warn(
-            "Phonopy.set_iter_mesh() is deprecated. "
-            "Use Phonopy.run_mesh() with use_iter_mesh=True.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
-        self.run_mesh(
-            mesh=mesh,
-            shift=shift,
-            is_time_reversal=is_time_reversal,
-            is_mesh_symmetry=is_mesh_symmetry,
-            with_eigenvectors=is_eigenvectors,
-            is_gamma_center=is_gamma_center,
-            use_iter_mesh=True,
-        )
-
     # Plot band structure and DOS (PDOS) together
-    def plot_band_structure_and_dos(self, pdos_indices=None):
+    def plot_band_structure_and_dos(
+        self, pdos_indices: Sequence[Sequence[int]] | None = None
+    ) -> Any:
         """Plot band structure and DOS."""
-        import matplotlib.pyplot as plt
-
         if self._total_dos is None and pdos_indices is None:
             msg = "run_total_dos has to be done."
             raise RuntimeError(msg)
@@ -2079,76 +2008,27 @@ class Phonopy:
             msg = "run_band_structure has to be done."
             raise RuntimeError(msg)
 
-        if self._band_structure.is_legacy_plot:
-            import matplotlib.gridspec as gridspec
-
-            # plt.figure(figsize=(10, 6))
-            gs = gridspec.GridSpec(1, 2, width_ratios=[3, 1])
-            ax2 = plt.subplot(gs[0, 1])
-            if pdos_indices is None:
-                self._total_dos.plot(ax2, ylabel="", draw_grid=False, flip_xy=True)
-            else:
-                self._pdos.plot(
-                    ax2, indices=pdos_indices, ylabel="", draw_grid=False, flip_xy=True
-                )
-            ax2.set_xlim((0, None))
-            plt.setp(ax2.get_yticklabels(), visible=False)
-
-            ax1 = plt.subplot(gs[0, 0], sharey=ax2)
-            self._band_structure.plot(ax1)
-
-            plt.subplots_adjust(wspace=0.03)
-            plt.tight_layout()
-        else:
-            from mpl_toolkits.axes_grid1 import ImageGrid
-
-            n = len([x for x in self._band_structure.path_connections if not x]) + 1
-            fig = plt.figure()
-            axs = ImageGrid(
-                fig,
-                111,  # similar to subplot(111)
-                nrows_ncols=(1, n),
-                axes_pad=0.11,
-                label_mode="L",
-            )
-            self._band_structure.plot(axs[:-1])
-
-            if pdos_indices is None:
-                self._total_dos.plot(
-                    axs[-1], xlabel="", ylabel="", draw_grid=False, flip_xy=True
-                )
-            else:
-                self._pdos.plot(
-                    axs[-1],
-                    indices=pdos_indices,
-                    xlabel="",
-                    ylabel="",
-                    draw_grid=False,
-                    flip_xy=True,
-                )
-            xlim = axs[-1].get_xlim()
-            ylim = axs[-1].get_ylim()
-            aspect = (xlim[1] - xlim[0]) / (ylim[1] - ylim[0]) * 3
-            axs[-1].set_aspect(aspect)
-            axs[-1].axhline(y=0, linestyle=":", linewidth=0.5, color="b")
-            axs[-1].set_xlim((0, None))
-
-        return plt
+        return plot_band_structure_and_dos(
+            self._band_structure,
+            total_dos=self._total_dos,
+            projected_dos=self._pdos,
+            pdos_indices=pdos_indices,
+        )
 
     # Sampling at q-points
     def run_qpoints(
         self,
-        q_points,
-        with_eigenvectors=False,
-        with_group_velocities=False,
-        with_dynamical_matrices=False,
-        nac_q_direction=None,
-    ) -> None:
+        q_points: Sequence[Sequence[float]] | NDArray[np.double],
+        with_eigenvectors: bool = False,
+        with_group_velocities: bool = False,
+        with_dynamical_matrices: bool = False,
+        nac_q_direction: Sequence[float] | NDArray[np.double] | None = None,
+    ) -> QpointsPhonon:
         """Run phonon calculation at specified q-points.
 
         Parameters
         ----------
-        q_points: array_like or float, optional
+        q_points: array_like
             q-points in reduced coordinates.
             dtype='double', shape=(q-points, 3)
         with_eigenvectors: bool, optional
@@ -2158,12 +2038,18 @@ class Phonopy:
         with_dynamical_matrices : bool, optional
             Calculated dynamical matrices are stored by setting True.
             Default is False.
-        nac_q_direction : array_like
-            q-point direction from Gamma-point in fractional coordinates of
-            reciprocal basis vectors. Only the direction is used, i.e.,
-            (q_direction / |q_direction|) is computed and used. This parameter
-            is activated only at q=(0, 0, 0).
-            shape=(3,), dtype='double'
+        nac_q_direction : array_like, optional
+            q-point direction from Gamma-point in fractional coordinates
+            of reciprocal basis vectors. Only the direction is used, i.e.,
+            ``q_direction / norm(q_direction)`` is computed and used. This
+            parameter is activated only at q=(0, 0, 0).
+            ``shape=(3,)``, ``dtype='double'``.
+
+        Returns
+        -------
+        QpointsPhonon
+            The calculated phonons at the q-points. The same object is
+            also accessible through the ``qpoints`` property.
 
         """
         if self._dynamical_matrix is None:
@@ -2184,467 +2070,132 @@ class Phonopy:
             with_eigenvectors=with_eigenvectors,
             group_velocity=group_velocity,
             with_dynamical_matrices=with_dynamical_matrices,
-            factor=self._factor,
+            factor=self._unit_conversion_factor,
+            lang=self._lang,
         )
+        return self._qpoints
 
-    def set_qpoints_phonon(
-        self,
-        q_points,
-        nac_q_direction=None,
-        is_eigenvectors=False,
-        write_dynamical_matrices=False,
-    ):
-        """Run phonon calculation at specified q-points."""
-        warnings.warn(
-            "Phonopy.set_qpoints_phonon() is deprecated. " "Use Phonopy.run_qpoints().",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        if self._group_velocity is None:
-            with_group_velocities = False
-        else:
-            with_group_velocities = True
-        self.run_qpoints(
-            q_points,
-            with_eigenvectors=is_eigenvectors,
-            with_group_velocities=with_group_velocities,
-            with_dynamical_matrices=write_dynamical_matrices,
-            nac_q_direction=nac_q_direction,
-        )
-
-    def get_qpoints_dict(self) -> dict:
+    def get_qpoints_dict(self) -> QpointsDict:
         """Return calculated phonon properties at q-points.
 
         Returns
         -------
         dict
-            keys: frequencies, eigenvectors, and dynamical_matrices
+            Keys are ``frequencies``, ``eigenvectors``,
+            ``group_velocities``, and ``dynamical_matrices``.
 
-            frequencies : ndarray
-                Phonon frequencies. Imaginary frequenies are represented by
-                negative real numbers.
-                shape=(qpoints, bands), dtype='double'
-            eigenvectors : ndarray
-                Phonon eigenvectors. None if eigenvectors are not stored.
-                shape=(qpoints, bands, bands)
-                dtype=complex of "c%d" % (np.dtype('double').itemsize * 2)
-                order='C'
-            group_velocities : ndarray
-                Phonon group velocities. None if group velocities are not
-                calculated.
-                shape=(qpoints, bands, 3), dtype='double'
-            dynamical_matrices : ndarray
+            ``frequencies`` : ndarray
+                Phonon frequencies. Imaginary frequencies are represented
+                by negative real numbers.
+                ``shape=(qpoints, bands)``, ``dtype='double'``.
+            ``eigenvectors`` : ndarray or None
+                Phonon eigenvectors. ``None`` if eigenvectors are not
+                stored. ``shape=(qpoints, bands, bands)``, complex dtype
+                (``"c%d" % (np.dtype('double').itemsize * 2)``),
+                ``order='C'``.
+            ``group_velocities`` : ndarray or None
+                Phonon group velocities. ``None`` if group velocities
+                are not calculated.
+                ``shape=(qpoints, bands, 3)``, ``dtype='double'``.
+            ``dynamical_matrices`` : ndarray
                 Dynamical matrices at q-points.
-                shape=(qpoints, bands, bands), dtype='double'
+                ``shape=(qpoints, bands, bands)``, ``dtype='double'``.
+
+        .. deprecated::
+            Use the ``qpoints`` property instead.
 
         """
+        # REMOVE-AT-V6
+        warnings.warn(
+            "get_qpoints_dict() is deprecated. Use the qpoints property to "
+            "access the Qpoints result object; its frequencies, eigenvectors, "
+            "group_velocities, and dynamical_matrices attributes replace the "
+            "dict keys.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if self._qpoints is None:
             msg = "Phonopy.run_qpoints() has to be done."
             raise RuntimeError(msg)
 
-        return {
-            "frequencies": self._qpoints.frequencies,
-            "eigenvectors": self._qpoints.eigenvectors,
-            "group_velocities": self._qpoints.group_velocities,
-            "dynamical_matrices": self._qpoints.dynamical_matrices,
-        }
-
-    def get_qpoints_phonon(self):
-        """Return phonon properties calculated at q-points."""
-        warnings.warn(
-            "Phonopy.get_qpoints_phonon() is deprecated. "
-            "Use Phonopy.run_get_qpoints_dict().",
-            DeprecationWarning,
-            stacklevel=2,
+        return QpointsDict(
+            frequencies=self._qpoints.frequencies,
+            eigenvectors=self._qpoints.eigenvectors,
+            group_velocities=self._qpoints.group_velocities,
+            dynamical_matrices=self._qpoints.dynamical_matrices,
         )
-        qpt = self.get_qpoints_dict()
-        return (qpt["frequencies"], qpt["eigenvectors"])
 
-    def write_hdf5_qpoints_phonon(self) -> None:
+    def write_hdf5_qpoints_phonon(
+        self,
+        compression: Literal["gzip", "lzf"] | int | None = None,
+    ) -> None:
         """Write phonon properties calculated at q-points in hdf5 format."""
-        self._qpoints.write_hdf5()
+        if self._qpoints is None:
+            msg = "Phonopy.run_qpoints() has to be done."
+            raise RuntimeError(msg)
+        self._qpoints.write_hdf5(compression=compression)
 
     def write_yaml_qpoints_phonon(self) -> None:
         """Write phonon properties calculated at q-points in yaml format."""
+        if self._qpoints is None:
+            msg = "Phonopy.run_qpoints() has to be done."
+            raise RuntimeError(msg)
         self._qpoints.write_yaml()
 
     # DOS
     def run_total_dos(
         self,
-        sigma=None,
-        freq_min=None,
-        freq_max=None,
-        freq_pitch=None,
-        use_tetrahedron_method=True,
-    ) -> None:
+        sigma: float | None = None,
+        freq_min: float | None = None,
+        freq_max: float | None = None,
+        freq_pitch: float | None = None,
+        use_tetrahedron_method: bool = True,
+        smearing_function: Literal["Normal", "Cauchy"] = "Normal",
+    ) -> TotalDos:
         """Run total DOS calculation.
 
         Parameters
         ----------
         sigma : float, optional
-            Smearing width for smearing method. Default is None
+            Smearing width for the smearing method. Default is None.
         freq_min, freq_max, freq_pitch : float, optional
-            Minimum and maximum frequencies in which range DOS is computed
-            with the specified interval (freq_pitch).
-            Defaults are None and they are automatically determined.
-        use_tetrahedron_method : float, optional
-            Use tetrahedron method when this is True. When sigma is set,
-            smearing method is used.
+            Minimum and maximum frequencies of the frequency range in
+            which DOS is computed, and the sampling interval
+            (``freq_pitch``). Defaults are None and they are
+            automatically determined.
+        use_tetrahedron_method : bool, optional
+            Use the tetrahedron method when True. When ``sigma`` is
+            set, the smearing method is used instead. Default is True.
+        smearing_function : {"Normal", "Cauchy"}, optional
+            Distribution used by the smearing method. "Normal" is a normal
+            distribution and "Cauchy" is a Cauchy (Lorentzian) distribution.
+            Default is "Normal".
+
+        Returns
+        -------
+        TotalDos
+            The calculated total DOS. The same object is also
+            accessible through the ``total_dos`` property.
 
         """
         if self._mesh is None:
             msg = "run_mesh has to be done before DOS calculation."
             raise RuntimeError(msg)
+        if isinstance(self._mesh, IterMesh):
+            msg = "IterMesh is not supported for DOS calculation."
+            raise RuntimeError(msg)
 
         total_dos = TotalDos(
-            self._mesh, sigma=sigma, use_tetrahedron_method=use_tetrahedron_method
+            self._mesh,
+            sigma=sigma,
+            use_tetrahedron_method=use_tetrahedron_method,
+            smearing_function=smearing_function,
+            lang=self._lang,
         )
         total_dos.set_draw_area(freq_min, freq_max, freq_pitch)
         total_dos.run()
         self._total_dos = total_dos
-
-    def run_pam_dos(
-        self,
-        sigma=None,
-        freq_min=None,
-        freq_max=None,
-        freq_pitch=None,
-        use_tetrahedron_method=True,
-        temperature=0,
-        int_pamdos=False,
-        threshold=1e-5
-    ) -> None:
-        """Calculate the phonon angular momentum–resolved DOS.
-        
-        Parameters
-        ----------
-        sigma : float, optional
-            Smearing width (default: None).
-        freq_min, freq_max, freq_pitch : float, optional
-            Frequency range and sampling pitch.
-        use_tetrahedron_method : bool, optional
-            Use tetrahedron method when sigma is None.
-        """
-        if self._mesh is None:
-            msg = "run_mesh has to be done before DOS calculation."
-            raise RuntimeError(msg)
-
-        pam_dos = PAMDos(
-            self._mesh, sigma=sigma, use_tetrahedron_method=use_tetrahedron_method, temperature=temperature, threshold=threshold, freq_min=freq_min, freq_max=freq_max,
-        )
-        pam_dos.set_draw_area(freq_min, freq_max, freq_pitch)
-        pam_dos.run(int_pamdos)
-        self._pam_dos = pam_dos
-
-    def plot_pam_dos(
-        self, xlabel=None, ylabel=None, with_tight_frequency_range=False
-    ):
-        """Plot total DOS.
-
-        xlabel : str, optional
-            x-label of plot. Default is None, which puts a default x-label.
-        ylabel : str, optional
-            y-label of plot. Default is None, which puts a default y-label.
-        with_tight_frequency_range : bool, optional
-            Plot with tight frequency range. Default is False.
-
-        """
-        if self._pam_dos is None:
-            msg = "run_pam_dos has to be done before plotting " "total DOS."
-            raise RuntimeError(msg)
-
-        import matplotlib.pyplot as plt
-
-        fig, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
-        self._pam_dos.plot_pam_dos(axes, xlabel=xlabel, ylabel=ylabel, draw_grid=True)
-        if with_tight_frequency_range:
-            fmin, fmax = get_dos_frequency_range(
-                self._pam_dos.frequency_points, self._pam_dos.dos
-            )
-            axes.set_xlim(fmin, fmax)
-	# Adjust layout for better spacing
-        plt.tight_layout()
-
-        return plt
-
-    def write_pam_dos(self, filename="pam_dos.dat") -> None:
-        """Write PAM projected DOS to text file."""
-        self._pam_dos.write_pam_dos(filename=filename)
-
-    def run_pam_from_yaml(self, yaml_file: str = "band.yaml", temperature: float = 0.0):
-        """
-        Calculate phonon angular momentum (PAM) from a YAML file.
-        
-        Parameters
-        ----------
-        yaml_file : str, optional
-            Path to the YAML file with phonon data (default: "band.yaml").
-        temperature : float, optional
-            Temperature in Kelvin (default: 0.0).
-        
-        Returns
-        -------
-        tuple :
-            (Jxyz, distances, frequencies, segment_nqpoint, labels)
-            where Jxyz is the PAM array (shape: (3, nqpts, nbnds)),
-            distances is a 1D array of cumulative path distances,
-            frequencies is a 2D array (nqpts x nbnds),
-            segment_nqpoint is a list of q-point counts per segment,
-            and labels is a list of high-symmetry labels (if available).
-        """
-        return calculate_pam(yaml_file=yaml_file, temp=temperature)
-    
-    def plot_pam_bands(self, distances: np.ndarray,
-                 frequencies: np.ndarray,
-                 Jxyz: np.ndarray,
-                 segment_nqpoint,
-                 labels=None,
-                 direction: str = 'a',
-                 plt_type: str = 'scatter',
-                 normalization: str = 'per_direction',
-                 layout: str = 'v',
-                 figsize=None,
-                 band_index: int = None,
-                 pam_cmap: str = 'seismic'):
-        fig=plot_pam_data(distances=distances,
-                 frequencies=frequencies,
-                 Jxyz=Jxyz,
-                 segment_nqpoint=segment_nqpoint,
-                 labels=labels,
-                 direction=direction,
-                 plt_type=plt_type,
-                 normalization=normalization,
-                 layout=layout,
-                 figsize=figsize,
-                 band_index=band_index,
-                 cmap=pam_cmap)
-        return fig
-        
-    def plot_pam_from_yaml(self, yaml_file: str = "band.yaml", temperature: float = 0.0,
-                           direction: str = 'a', plt_type: str = 'scatter',
-                           normalization: str = 'per_direction', layout: str = 'v',
-                           figsize: tuple = None, band_index: int = None, pam_cmap: str = 'seismic'):
-        """
-        Plot phonon angular momentum (PAM) using data from a YAML file.
-        
-        Parameters
-        ----------
-        yaml_file : str, optional
-            Path to the YAML file (default: "band.yaml").
-        temperature : float, optional
-            Temperature in Kelvin (default: 0.0).
-        direction : str, optional
-            'a' to plot all three components, or one of 'x', 'y', 'z' for a single component.
-        plt_type : str, optional
-            Plot type, either 'scatter' (default) or 'colormap'.
-        normalization : str, optional
-            Normalization method: 'per_direction' (default) or 'all'.
-        layout : str, optional
-            Layout of subplots: 'v' (vertical, default) or 'h' (horizontal).
-        figsize : tuple, optional
-            Figure size. If None, default sizes are used.
-        figname : str, optional
-            Output figure filename (default: "pam.png").
-        band_index : int, optional
-            If specified, only that band (index) is plotted.
-        pam_cmap : str, optional
-            If specified, uses that cmap for the plot.
-            
-        Returns
-        -------
-        matplotlib.figure.Figure
-            The figure object containing the PAM plot.
-        """
-        Jxyz, distances, frequencies, segment_nqpoint, labels = self.run_pam_from_yaml(
-            yaml_file=yaml_file, temperature=temperature)
-        fig = plot_pam_data(distances, frequencies, Jxyz, segment_nqpoint,
-                            labels=labels, direction=direction, plt_type=plt_type,
-                            normalization=normalization, layout=layout,
-                            figsize=figsize, band_index=band_index, cmap=pam_cmap)
-        return fig
-    
-    def write_pam_bands(self, output_file: str,
-                   distances: np.ndarray,
-                   frequencies: np.ndarray,
-                   Jxyz: np.ndarray,
-                   segment_nqpoint) -> None:
-        write_pam_data(output_file=output_file,
-                   distances=distances,
-                   frequencies=frequencies,
-                   Jxyz=Jxyz,
-                   segment_nqpoint=segment_nqpoint)
-        
-    
-    def write_pam_from_yaml(self, yaml_file: str = "band.yaml", output_file: str = "pam_data.txt", temperature: float = 0.0):
-        """
-        Write the phonon angular momentum (PAM) data to a text file using data from a YAML file.
-        
-        The file will contain columns for Distance, Frequency, Jx, Jy, and Jz.
-        
-        Parameters
-        ----------
-        yaml_file : str, optional
-            Path to the YAML file with phonon data (default: "band.yaml").
-        output_file : str, optional
-            Filename for the output data (default: "pam_data.txt").
-        temperature : float, optional
-            Temperature in Kelvin (default: 0.0).
-        """
-        Jxyz, distances, frequencies, segment_nqpoint, labels = self.run_pam_from_yaml(
-            yaml_file=yaml_file, temperature=temperature)
-        write_pam_data(output_file, distances, frequencies, Jxyz, segment_nqpoint)
-        return Jxyz, distances, frequencies, segment_nqpoint, labels
-
-    def plot_band_structure_and_pam_dos(
-        self, 
-        yaml_file: str = "band.yaml",
-        temperature: float = 0.0,
-        axes_to_plot: list = ['x', 'y', 'z'],  # ['x', 'y', 'z'] or subset
-        plt_type: str = 'scatter',
-        normalization: str = 'per_direction',
-        figsize: tuple = None,
-        pam_cmap: str = 'seismic'
-    ):
-        """Plot band structure with PAM projections alongside PAM-DOS.
-        
-        Efficiently creates a combined visualization with one PAM calculation.
-        
-        Parameters
-        ----------
-        yaml_file : str, optional
-            Path to the YAML file with phonon data (default: "band.yaml").
-        temperature : float, optional
-            Temperature in Kelvin (default: 0.0).
-        axes_to_plot : list, optional
-            List of axes to plot, e.g. ['x', 'y', 'z'] or ['x']. Default is all axes.
-        plt_type : str, optional
-            Plot type for PAM band structure: 'scatter' or 'colormap' (default: 'scatter').
-        normalization : str, optional
-            Normalization method: 'per_direction' or 'all' (default: 'per_direction').
-        figsize : tuple, optional
-            Figure size. If None, a default size is used.
-        pam_cmap : str, optional
-            cmap used to plot the pam.
-
-        Returns
-        -------
-        matplotlib.pyplot
-            The matplotlib.pyplot module containing the figure.
-        """
-        import matplotlib.pyplot as plt
-        import matplotlib.gridspec as gridspec
-        import numpy as np
-        from mpl_toolkits.axes_grid1 import make_axes_locatable
-        
-        # If axes_to_plot is not specified, use all three axes
-        if axes_to_plot is None:
-            axes_to_plot = ['x', 'y', 'z']
-        
-        # Check if PAM DOS calculation has been run
-        if not hasattr(self, '_pam_dos') or self._pam_dos is None:
-            self.run_pam_dos(temperature=temperature)
-        
-        # Calculate PAM data once
-        Jxyz, distances, frequencies, segment_nqpoint, labels = self.run_pam_from_yaml(
-            yaml_file=yaml_file, temperature=temperature)
-        
-        # Create figure with one row per selected axis, two columns (band, DOS)
-        n_rows = len(axes_to_plot)
-        if figsize is None:
-            figsize = (12, 4 * n_rows)
-        
-        fig = plt.figure(figsize=figsize)
-        gs = gridspec.GridSpec(n_rows, 2, width_ratios=[3, 1])
-        
-        # Dictionary to map axis names to indices
-        axis_dict = {'x': 0, 'y': 1, 'z': 2}
-        
-        # Create plots for each selected axis
-        for i, axis in enumerate(axes_to_plot):
-            axis_idx = axis_dict[axis]
-            
-            # Create band structure subplot
-            ax_band = plt.subplot(gs[i, 0])
-            
-            # Plot PAM bands using pre-calculated data
-            _, _, s_m = plot_pam_bands_from_data(
-                Jxyz, 
-                distances, 
-                frequencies, 
-                segment_nqpoint, 
-                labels=labels,
-                direction=axis,
-                plt_type=plt_type,
-                normalization=normalization,
-                ax=ax_band,
-                cmap=pam_cmap
-            )
-            
-            # Add colorbar
-            divider = make_axes_locatable(ax_band)
-            cax = divider.append_axes('right', size='2%', pad=0.05)
-            cbar = plt.colorbar(s_m, cax=cax)
-            cbar.set_label(f'J{axis}/ℏ')
-            
-            # Create DOS subplot
-            ax_dos = plt.subplot(gs[i, 1], sharey=ax_band)
-            
-            # Extract DOS data for this axis
-            freqs = self._pam_dos.frequency_points
-            pos_dos = self._pam_dos.dos_positive[axis_idx]
-            neg_dos = self._pam_dos.dos_negative[axis_idx]
-            
-            # Plot DOS manually (since plot_pam_dos plots all three axes)
-            line_pos, = ax_dos.plot(pos_dos, freqs, color='red', linestyle='-', label=f'J{axis} > 0')
-            line_neg, = ax_dos.plot(-neg_dos, freqs, color='blue', linestyle='--', label=f'J{axis} < 0')
-
-            # Add grid and zero line
-            ax_dos.grid(True, ls='--', lw=0.5, color='gray', alpha=0.5)
-            ax_dos.axvline(x=0, ls='-', lw=0.5, color='k', alpha=0.6)
-            
-            # Set axis properties
-            ax_dos.set_xlabel('DOS')
-            ax_dos.set_title(f'J{axis} DOS')
-            # Ensure y-tick labels are hidden *after* potential adjustments
-            ax_dos.tick_params(axis='y', which='both', left=False, right=False, labelleft=False)
-
-            # Set x-axis limits based on the plotted data for this component
-            current_max_dos = max(np.max(pos_dos), np.max(neg_dos))
-            # Add a small buffer, avoid division by zero if max is 0
-            lim = current_max_dos * 1.1 if current_max_dos > 1e-9 else 1.0
-            ax_dos.set_xlim(-lim, lim)
-
-            # Re-apply shared y-limits just in case (optional, sharey should handle this)
-            # ax_dos.set_ylim(ax_band.get_ylim())
-
-            # Add legend
-            ax_dos.legend(loc='upper right', fontsize='small')
-        
-        plt.tight_layout()
-        return plt
-
-    def set_total_DOS(
-        self,
-        sigma=None,
-        freq_min=None,
-        freq_max=None,
-        freq_pitch=None,
-        tetrahedron_method=False,
-    ):
-        """Run total DOS calculation."""
-        warnings.warn(
-            "Phonopy.set_total_DOS() is deprecated. " "Use Phonopy.run_total_DOS()",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
-        self.run_total_dos(
-            sigma=sigma,
-            freq_min=freq_min,
-            freq_max=freq_max,
-            freq_pitch=freq_pitch,
-            use_tetrahedron_method=tetrahedron_method,
-        )
+        return self._total_dos
 
     def auto_total_dos(
         self,
@@ -2658,7 +2209,7 @@ class Phonopy:
         with_tight_frequency_range=False,
         write_dat=False,
         filename="total_dos.dat",
-    ) -> None:
+    ) -> Any | None:
         """Conveniently calculate and draw total DOS."""
         self.run_mesh(
             mesh=mesh,
@@ -2676,7 +2227,7 @@ class Phonopy:
                 with_tight_frequency_range=with_tight_frequency_range,
             )
 
-    def get_total_dos_dict(self) -> dict:
+    def get_total_dos_dict(self) -> TotalDosDict:
         """Return total DOS.
 
         Returns
@@ -2689,137 +2240,158 @@ class Phonopy:
         total_dos:
             shape=(frequency_sampling_points, ), dtype='double'
 
-        """
-        return {
-            "frequency_points": self._total_dos.frequency_points,
-            "total_dos": self._total_dos.dos,
-        }
-
-    def get_total_DOS(self):
-        """Return total DOS.
-
-        Returns
-        -------
-        A tuple with (frequency_points, total_dos).
-
-        frequency_points: ndarray
-            shape=(frequency_sampling_points, ), dtype='double'
-        total_dos:
-            shape=(frequency_sampling_points, ), dtype='double'
+        .. deprecated::
+            Use the ``total_dos`` property instead.
 
         """
+        # REMOVE-AT-V6
         warnings.warn(
-            "Phonopy.get_total_DOS() is deprecated. "
-            "Use Phonopy.get_total_dos_dict().",
+            "get_total_dos_dict() is deprecated. Use the total_dos property "
+            "to access the TotalDos result object; its frequency_points and "
+            "dos attributes replace the dict keys.",
             DeprecationWarning,
             stacklevel=2,
         )
-
-        dos = self.get_total_dos_dict()
-
-        return dos["frequency_points"], dos["total_dos"]
-
-    def set_Debye_frequency(self, freq_max_fit=None) -> None:
-        """Calculate Debye frequency on top of total DOS."""
-        self._total_dos.set_Debye_frequency(
-            len(self._primitive), freq_max_fit=freq_max_fit
+        if self._total_dos is None:
+            msg = "run_total_dos has to be done before getting total DOS."
+            raise RuntimeError(msg)
+        assert self._total_dos.dos is not None
+        return TotalDosDict(
+            frequency_points=self._total_dos.frequency_points,
+            total_dos=self._total_dos.dos,
         )
 
-    def get_Debye_frequency(self) -> float:
-        """Return Debye frequency."""
-        return self._total_dos.get_Debye_frequency()
+    def set_Debye_frequency(self, freq_max_fit: float | None = None) -> None:
+        """Calculate Debye frequency on top of total DOS.
 
-    def plot_total_DOS(self):
-        """Plot total DOS."""
+        .. deprecated::
+            After ``run_total_dos()``, call
+            ``total_dos.run_debye_frequency(num_atoms)`` instead.
+
+        """
+        # REMOVE-AT-V5
         warnings.warn(
-            "Phonopy.plot_total_DOS() is deprecated. "
-            "Use Phonopy.plot_total_dos() (lowercase on DOS).",
+            "set_Debye_frequency() is deprecated. After run_total_dos(), call "
+            "total_dos.run_debye_frequency(num_atoms) and read "
+            "total_dos.debye_frequency.",
             DeprecationWarning,
             stacklevel=2,
         )
-        return self.plot_total_dos()
+        if self._total_dos is None:
+            msg = "run_total_dos has to be done before getting total DOS."
+            raise RuntimeError(msg)
+        self._total_dos.run_debye_frequency(freq_max_fit=freq_max_fit)
+
+    def get_Debye_frequency(self) -> float | None:
+        """Return Debye frequency.
+
+        .. deprecated::
+            Use ``total_dos.debye_frequency`` instead.
+
+        """
+        # REMOVE-AT-V5
+        warnings.warn(
+            "get_Debye_frequency() is deprecated. Use the total_dos property "
+            "and read its debye_frequency attribute instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if self._total_dos is None:
+            msg = "run_total_dos has to be done before getting total DOS."
+            raise RuntimeError(msg)
+        return self._total_dos.debye_frequency
 
     def plot_total_dos(
-        self, xlabel=None, ylabel=None, with_tight_frequency_range=False
-    ):
+        self,
+        xlabel: str | None = None,
+        ylabel: str | None = None,
+        with_tight_frequency_range: bool = False,
+    ) -> Any:
         """Plot total DOS.
 
+        Parameters
+        ----------
         xlabel : str, optional
-            x-label of plot. Default is None, which puts a default x-label.
+            x-label of the plot. Default is None, which puts a default
+            x-label.
         ylabel : str, optional
-            y-label of plot. Default is None, which puts a default y-label.
+            y-label of the plot. Default is None, which puts a default
+            y-label.
         with_tight_frequency_range : bool, optional
-            Plot with tight frequency range. Default is False.
+            Plot with a tight frequency range. Default is False.
 
         """
         if self._total_dos is None:
-            msg = "run_total_dos has to be done before plotting " "total DOS."
+            msg = "run_total_dos has to be done before plotting total DOS."
             raise RuntimeError(msg)
 
-        import matplotlib.pyplot as plt
-
-        fig, ax = plt.subplots()
-        self._total_dos.plot(ax, xlabel=xlabel, ylabel=ylabel, draw_grid=False)
-        if with_tight_frequency_range:
-            fmin, fmax = get_dos_frequency_range(
-                self._pdos.frequency_points, self._total_dos.dos
-            )
-            ax.set_xlim(fmin, fmax)
-        ax.set_ylim((0, None))
-
-        return plt
-
-    def write_total_DOS(self, filename="total_dos.dat"):
-        """Write total DOS to text file."""
-        warnings.warn(
-            "Phonopy.write_total_DOS() is deprecated. "
-            "Use Phonopy.write_total_dos() (lowercase on DOS).",
-            DeprecationWarning,
-            stacklevel=2,
+        return plot_total_dos(
+            self._total_dos,
+            xlabel=xlabel,
+            ylabel=ylabel,
+            with_tight_frequency_range=with_tight_frequency_range,
         )
-        self.write_total_dos(filename=filename)
 
-    def write_total_dos(self, filename="total_dos.dat") -> None:
+    def write_total_dos(self, filename: str | os.PathLike = "total_dos.dat") -> None:
         """Write total DOS to text file."""
+        if self._total_dos is None:
+            msg = "run_total_dos has to be done before writing total DOS."
+            raise RuntimeError(msg)
         self._total_dos.write(filename=filename)
 
     # PDOS
     def run_projected_dos(
         self,
-        sigma=None,
-        freq_min=None,
-        freq_max=None,
-        freq_pitch=None,
-        use_tetrahedron_method=True,
-        direction=None,
-        xyz_projection=False,
-    ) -> None:
+        sigma: float | None = None,
+        freq_min: float | None = None,
+        freq_max: float | None = None,
+        freq_pitch: float | None = None,
+        use_tetrahedron_method: bool = True,
+        direction: Sequence[float] | NDArray[np.double] | None = None,
+        xyz_projection: bool = False,
+        smearing_function: Literal["Normal", "Cauchy"] = "Normal",
+    ) -> ProjectedDos:
         """Run projected DOS calculation.
 
         Parameters
         ----------
         sigma : float, optional
-            Smearing width for smearing method. Default is None
+            Smearing width for the smearing method. Default is None.
         freq_min, freq_max, freq_pitch : float, optional
-            Minimum and maximum frequencies in which range DOS is computed
-            with the specified interval (freq_pitch).
-            Defaults are None and they are automatically determined.
-        use_tetrahedron_method : float, optional
-            Use tetrahedron method when this is True. When sigma is set,
-            smearing method is used.
+            Minimum and maximum frequencies of the frequency range in
+            which DOS is computed, and the sampling interval
+            (``freq_pitch``). Defaults are None and they are
+            automatically determined.
+        use_tetrahedron_method : bool, optional
+            Use the tetrahedron method when True. When ``sigma`` is
+            set, the smearing method is used instead. Default is True.
         direction : array_like, optional
-            Specific projection direction. This is specified three values
-            along basis vectors or the primitive cell. Default is None,
-            i.e., no projection.
+            Projection direction given as three values along the
+            primitive cell basis vectors. Default is None (no
+            projection).
         xyz_projection : bool, optional
-            This determines whether projected along Cartesian directions or
-            not. Default is False, i.e., no projection.
+            Whether to project along Cartesian directions. Default is
+            False.
+        smearing_function : {"Normal", "Cauchy"}, optional
+            Distribution used by the smearing method. "Normal" is a normal
+            distribution and "Cauchy" is a Cauchy (Lorentzian) distribution.
+            Default is "Normal".
+
+        Returns
+        -------
+        ProjectedDos
+            The calculated projected DOS. The same object is also
+            accessible through the ``projected_dos`` property.
 
         """
         self._pdos = None
 
         if self._mesh is None:
             msg = "run_mesh has to be done before PDOS calculation."
+            raise RuntimeError(msg)
+
+        if isinstance(self._mesh, IterMesh):
+            msg = "IterMesh does not support projected DOS calculation."
             raise RuntimeError(msg)
 
         if not self._mesh.with_eigenvectors:
@@ -2840,75 +2412,50 @@ class Phonopy:
             use_tetrahedron_method=use_tetrahedron_method,
             direction=direction_cart,
             xyz_projection=xyz_projection,
+            smearing_function=smearing_function,
+            lang=self._lang,
         )
         self._pdos.set_draw_area(freq_min, freq_max, freq_pitch)
         self._pdos.run()
-
-    def set_partial_DOS(
-        self,
-        sigma=None,
-        freq_min=None,
-        freq_max=None,
-        freq_pitch=None,
-        tetrahedron_method=False,
-        direction=None,
-        xyz_projection=False,
-    ):
-        """Run projected DOS calculation."""
-        warnings.warn(
-            "Phonopy.set_partial_DOS() is deprecated. "
-            "Use Phonopy.run_projected_dos()",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
-        self.run_projected_dos(
-            sigma=sigma,
-            freq_min=freq_min,
-            freq_max=freq_max,
-            freq_pitch=freq_pitch,
-            use_tetrahedron_method=tetrahedron_method,
-            direction=direction,
-            xyz_projection=xyz_projection,
-        )
+        return self._pdos
 
     def auto_projected_dos(
         self,
-        mesh=100.0,
-        is_time_reversal=True,
-        is_gamma_center=False,
-        plot=False,
-        pdos_indices=None,
-        legend=None,
-        legend_prop=None,
-        legend_frameon=True,
-        xlabel=None,
-        ylabel=None,
-        with_tight_frequency_range=False,
-        write_dat=False,
-        filename="projected_dos.dat",
-    ) -> None:
+        mesh: float | Sequence[int] | NDArray[np.int64] = 100.0,
+        is_time_reversal: bool = True,
+        is_gamma_center: bool = False,
+        plot: bool = False,
+        pdos_indices: Sequence[Sequence[int]] | None = None,
+        legend: Sequence[str] | None = None,
+        legend_prop: dict | None = None,
+        legend_frameon: bool = True,
+        xlabel: str | None = None,
+        ylabel: str | None = None,
+        with_tight_frequency_range: bool = False,
+        write_dat: bool = False,
+        filename: str | os.PathLike = "projected_dos.dat",
+    ) -> Any | None:
         """Conveniently calculate and draw projected DOS.
+
+        See the docstring of ``Phonopy.init_mesh`` for the parameters
+        ``mesh`` (default 100.0), ``is_time_reversal`` (default True), and
+        ``is_gamma_center`` (default False). See the docstring of
+        ``Phonopy.plot_projected_dos`` for ``pdos_indices``, ``legend``,
+        ``xlabel``, ``ylabel``, and ``with_tight_frequency_range``.
 
         Parameters
         ----------
-        See docstring of ``Phonopy.init_mesh`` for the parameters of ``mesh``
-        (default is 100.0), ``is_time_reversal`` (default is True), and
-        ``is_gamma_center`` (default is False). See docstring of
-        ``Phonopy.plot_projected_dos`` for the parameters ``pdos_indices``,
-        ``legend``, ``xlabel``, ``ylabel``, ``with_tight_frequency_range``.
-
-        plot : Bool, optional
+        plot : bool, optional
             With setting True, PDOS is plotted using matplotlib and the
-            matplotlib module (plt) is returned. To watch the result, usually
-            ``show()`` has to be called. Default is False.
-        write_dat : Bool
-            With setting True, ``projected_dos.dat`` like file is written out.
-            The  file name can be specified with the ``filename`` parameter.
-            Default is False.
+            matplotlib module (``plt``) is returned. To watch the result,
+            usually ``show()`` has to be called. Default is False.
+        write_dat : bool, optional
+            With setting True, a ``projected_dos.dat`` like file is
+            written out. The file name can be specified with the
+            ``filename`` parameter. Default is False.
         filename : str, optional
-            File name used to write ``projected_dos.dat`` like file. Default is
-            ``projected_dos.dat``.
+            File name used to write the ``projected_dos.dat`` like file.
+            Default is ``projected_dos.dat``.
 
         """
         self.run_mesh(
@@ -2932,7 +2479,7 @@ class Phonopy:
                 with_tight_frequency_range=with_tight_frequency_range,
             )
 
-    def get_projected_dos_dict(self) -> dict:
+    def get_projected_dos_dict(self) -> ProjectedDosDict:
         """Return projected DOS.
 
         Projection is done to atoms and may be also done along directions
@@ -2948,70 +2495,46 @@ class Phonopy:
         projected_dos:
             shape=(projections, frequency_sampling_points), dtype='double'
 
-        """
-        return {
-            "frequency_points": self._pdos.frequency_points,
-            "projected_dos": self._pdos.projected_dos,
-        }
-
-    def get_partial_DOS(self):
-        """Return projected DOS.
-
-        Projection is done to atoms and may be also done along directions
-        depending on the parameters at run_partial_dos.
-
-        Returns
-        -------
-        A tuple with (frequency_points, partial_dos).
-
-        frequency_points: ndarray
-            shape=(frequency_sampling_points, ), dtype='double'
-        partial_dos:
-            shape=(projections, frequency_sampling_points), dtype='double'
+        .. deprecated::
+            Use the ``projected_dos`` property instead.
 
         """
+        # REMOVE-AT-V6
         warnings.warn(
-            "Phonopy.get_partial_DOS() is deprecated. "
-            "Use Phonopy.get_projected_dos_dict().",
+            "get_projected_dos_dict() is deprecated. Use the projected_dos "
+            "property to access the ProjectedDos result object; its "
+            "frequency_points and projected_dos attributes replace the dict "
+            "keys.",
             DeprecationWarning,
             stacklevel=2,
         )
-
-        pdos = self.get_projected_dos_dict()
-
-        return pdos["frequency_points"], pdos["projected_dos"]
-
-    def plot_partial_DOS(self, pdos_indices=None, legend=None):
-        """Plot projected DOS."""
-        warnings.warn(
-            "Phonopy.plot_partial_DOS() is deprecated. "
-            "Use Phonopy.plot_projected_dos() (lowercase on DOS).",
-            DeprecationWarning,
-            stacklevel=2,
+        if self._pdos is None:
+            msg = "run_projected_dos has to be done before getting projected DOS."
+            raise RuntimeError(msg)
+        return ProjectedDosDict(
+            frequency_points=self._pdos.frequency_points,
+            projected_dos=self._pdos.projected_dos,
         )
-
-        return self.plot_projected_dos(pdos_indices=pdos_indices, legend=legend)
 
     def plot_projected_dos(
         self,
-        pdos_indices=None,
-        legend=None,
-        legend_prop=None,
-        legend_frameon=True,
-        xlabel=None,
-        ylabel=None,
-        with_tight_frequency_range=False,
-    ):
+        pdos_indices: Sequence[Sequence[int]] | None = None,
+        legend: Sequence[str] | None = None,
+        legend_prop: dict | None = None,
+        legend_frameon: bool = True,
+        xlabel: str | None = None,
+        ylabel: str | None = None,
+        with_tight_frequency_range: bool = False,
+    ) -> Any:
         """Plot projected DOS.
 
         Parameters
         ----------
         pdos_indices : list of list, optional
             Sets of indices of atoms whose projected DOS are summed over.
-            The indices start with 0. An example is as follwos:
-                pdos_indices=[[0, 1], [2, 3, 4, 5]]
-            Default is None, which means
-                pdos_indices=[[i] for i in range(natom)]
+            The indices start with 0. An example is
+            ``pdos_indices=[[0, 1], [2, 3, 4, 5]]``. Default is None,
+            which means ``pdos_indices=[[i] for i in range(natom)]``.
         legend : list of instances such as str or int, optional
             The str(instance) are shown in legend.
             It has to be len(pdos_indices)==len(legend). Default is None.
@@ -3028,65 +2551,378 @@ class Phonopy:
             Plot with tight frequency range. Default is False.
 
         """
-        import matplotlib.pyplot as plt
+        if self._pdos is None:
+            msg = "run_projected_dos has to be done before plotting projected DOS."
+            raise RuntimeError(msg)
 
-        fig, ax = plt.subplots()
-        ax.xaxis.set_ticks_position("both")
-        ax.yaxis.set_ticks_position("both")
-        ax.xaxis.set_tick_params(which="both", direction="in")
-        ax.yaxis.set_tick_params(which="both", direction="in")
-
-        self._pdos.plot(
-            ax,
-            indices=pdos_indices,
+        return plot_projected_dos(
+            self._pdos,
+            pdos_indices=pdos_indices,
             legend=legend,
             legend_prop=legend_prop,
             legend_frameon=legend_frameon,
             xlabel=xlabel,
             ylabel=ylabel,
-            draw_grid=False,
+            with_tight_frequency_range=with_tight_frequency_range,
         )
 
-        if with_tight_frequency_range:
-            fmin, fmax = get_dos_frequency_range(
-                self._pdos.frequency_points, self._pdos.projected_dos.sum(axis=0)
-            )
-            ax.set_xlim(fmin, fmax)
-        ax.set_ylim((0, None))
+    def write_projected_dos(
+        self, filename: str | os.PathLike = "projected_dos.dat"
+    ) -> None:
+        """Write projected DOS to text file."""
+        if self._pdos is None:
+            msg = "run_projected_dos has to be done before writing projected DOS."
+            raise RuntimeError(msg)
+        self._pdos.write(filename=filename)
 
+    # PAM & PAM-DOS
+    def run_pam_dos(
+        self,
+        sigma: float | None = None,
+        freq_min: float | None = None,
+        freq_max: float | None = None,
+        freq_pitch: float | None = None,
+        use_tetrahedron_method: bool = True,
+        temperature: float = 0.0,
+        int_pamdos: bool = False,
+        threshold: float = 1e-5,
+        smearing_function: Literal["Normal", "Cauchy"] = "Normal",
+    ) -> PAMDos:
+        """Calculate the phonon angular momentum-resolved DOS.
+
+        Parameters
+        ----------
+        sigma : float, optional
+            Smearing width (default: None).
+        freq_min, freq_max, freq_pitch : float, optional
+            Frequency range and sampling pitch.
+        use_tetrahedron_method : bool, optional
+            Use tetrahedron method when sigma is None. Default is True.
+        temperature : float, optional
+            Temperature in Kelvin for PAM calculation. Default is 0.0.
+        int_pamdos : bool, optional
+            Integrate positive and negative PAM DOS and save results.
+        threshold : float, optional
+            Minimum |J| threshold for positive/negative PAM classification.
+        smearing_function : {"Normal", "Cauchy"}, optional
+            Smearing distribution when smearing method is used.
+
+        Returns
+        -------
+        PAMDos
+            The calculated PAM-resolved DOS object.
+
+        """
+        if self._mesh is None:
+            msg = "run_mesh has to be done before PAM DOS calculation."
+            raise RuntimeError(msg)
+
+        if isinstance(self._mesh, IterMesh):
+            msg = "IterMesh does not support PAM DOS calculation."
+            raise RuntimeError(msg)
+
+        if not self._mesh.with_eigenvectors:
+            msg = "run_mesh has to be called with with_eigenvectors=True."
+            raise RuntimeError(msg)
+
+        pam_dos = PAMDos(
+            self._mesh,
+            sigma=sigma,
+            use_tetrahedron_method=use_tetrahedron_method,
+            temperature=temperature,
+            threshold=threshold,
+            freq_min=freq_min,
+            freq_max=freq_max,
+            unit_conversion_factor=self._unit_conversion_factor,
+            calculator=self._calculator,
+            smearing_function=smearing_function,
+            lang=self._lang,
+        )
+        pam_dos.set_draw_area(freq_min, freq_max, freq_pitch)
+        pam_dos.run(int_pamdos=int_pamdos)
+        self._pam_dos = pam_dos
+        return self._pam_dos
+
+    def plot_pam_dos(
+        self,
+        xlabel: str | None = None,
+        ylabel: str | None = None,
+        with_tight_frequency_range: bool = False,
+    ) -> Any:
+        """Plot PAM-resolved DOS."""
+        if self._pam_dos is None:
+            msg = "run_pam_dos has to be done before plotting PAM DOS."
+            raise RuntimeError(msg)
+
+        import matplotlib.pyplot as plt
+
+        _, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
+        self._pam_dos.plot_pam_dos(axes, xlabel=xlabel, ylabel=ylabel, draw_grid=True)
+        if with_tight_frequency_range:
+            assert self._pam_dos.dos_positive is not None
+            assert self._pam_dos.dos_negative is not None
+            envelope = np.maximum(
+                self._pam_dos.dos_positive, self._pam_dos.dos_negative
+            ).max(axis=0)
+            fmin, fmax = get_dos_frequency_range(
+                self._pam_dos.frequency_points, envelope
+            )
+            axes[-1].set_xlim(fmin, fmax)
+        plt.tight_layout()
         return plt
 
-    def write_partial_DOS(self, filename="partial_dos.dat"):
-        """Write projected DOS to text file."""
-        warnings.warn(
-            "Phonopy.write_partial_DOS() is deprecated. "
-            "Use Phonopy.write_projected_dos() (lowercase on DOS).",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.write_projected_dos(filename=filename)
+    def write_pam_dos(self, filename: str | os.PathLike = "pam_dos.dat") -> None:
+        """Write PAM-resolved DOS to text file."""
+        if self._pam_dos is None:
+            msg = "run_pam_dos has to be done before writing PAM DOS."
+            raise RuntimeError(msg)
+        self._pam_dos.write_pam_dos(filename=filename)
 
-    def write_projected_dos(self, filename="projected_dos.dat") -> None:
-        """Write projected DOS to text file."""
-        self._pdos.write(filename=filename)
+    def run_pam_from_yaml(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        temperature: float = 0.0,
+        frequency_scale_factor: float | None = None,
+    ):
+        """Calculate phonon angular momentum (PAM) from a YAML file.
+
+        Frequencies are automatically converted to match
+        ``self.unit_conversion_factor`` (e.g. THz or cm⁻¹) unless
+        ``frequency_scale_factor`` is explicitly given.
+
+        """
+        return calculate_pam(
+            yaml_file=yaml_file,
+            temp=temperature,
+            unit_conversion_factor=self._unit_conversion_factor,
+            calculator=self._calculator,
+            frequency_scale_factor=frequency_scale_factor,
+        )
+
+    def plot_pam_bands(
+        self,
+        distances: np.ndarray,
+        frequencies: np.ndarray,
+        Jxyz: np.ndarray,
+        segment_nqpoint,
+        labels=None,
+        direction: str = "a",
+        plt_type: str = "scatter",
+        normalization: str = "per_direction",
+        layout: str = "v",
+        figsize=None,
+        band_index: int | None = None,
+        pam_cmap: str = "seismic",
+        ylabel: str | None = None,
+    ):
+        """Plot PAM along phonon bands."""
+        return plot_pam_data(
+            distances=distances,
+            frequencies=frequencies,
+            Jxyz=Jxyz,
+            segment_nqpoint=segment_nqpoint,
+            labels=labels,
+            direction=direction,
+            plt_type=plt_type,
+            normalization=normalization,
+            layout=layout,
+            figsize=figsize,
+            band_index=band_index,
+            cmap=pam_cmap,
+            ylabel=ylabel,
+            unit_conversion_factor=self._unit_conversion_factor,
+            calculator=self._calculator,
+        )
+
+    def plot_pam_from_yaml(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        temperature: float = 0.0,
+        direction: str = "a",
+        plt_type: str = "scatter",
+        normalization: str = "per_direction",
+        layout: str = "v",
+        figsize: tuple | None = None,
+        band_index: int | None = None,
+        pam_cmap: str = "seismic",
+        ylabel: str | None = None,
+        frequency_scale_factor: float | None = None,
+    ):
+        """Plot phonon angular momentum (PAM) using data from a YAML file."""
+        Jxyz, distances, frequencies, segment_nqpoint, labels = self.run_pam_from_yaml(
+            yaml_file=yaml_file,
+            temperature=temperature,
+            frequency_scale_factor=frequency_scale_factor,
+        )
+        return plot_pam_data(
+            distances,
+            frequencies,
+            Jxyz,
+            segment_nqpoint,
+            labels=labels,
+            direction=direction,
+            plt_type=plt_type,
+            normalization=normalization,
+            layout=layout,
+            figsize=figsize,
+            band_index=band_index,
+            cmap=pam_cmap,
+            ylabel=ylabel,
+            unit_conversion_factor=self._unit_conversion_factor,
+            calculator=self._calculator,
+        )
+
+    def write_pam_bands(
+        self,
+        output_file: str | os.PathLike,
+        distances: np.ndarray,
+        frequencies: np.ndarray,
+        Jxyz: np.ndarray,
+        segment_nqpoint,
+        frequency_unit: str | None = None,
+    ) -> None:
+        """Write PAM band data to a text file."""
+        if frequency_unit is None:
+            frequency_unit, _, _ = resolve_frequency_unit(
+                unit_conversion_factor=self._unit_conversion_factor,
+                calculator=self._calculator,
+            )
+        write_pam_data(
+            output_file=output_file,
+            distances=distances,
+            frequencies=frequencies,
+            Jxyz=Jxyz,
+            segment_nqpoint=segment_nqpoint,
+            frequency_unit=frequency_unit,
+        )
+
+    def write_pam_from_yaml(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        output_file: str | os.PathLike = "pam_data.txt",
+        temperature: float = 0.0,
+        frequency_scale_factor: float | None = None,
+    ):
+        """Calculate and write PAM data to a text file from a YAML file."""
+        Jxyz, distances, frequencies, segment_nqpoint, labels = self.run_pam_from_yaml(
+            yaml_file=yaml_file,
+            temperature=temperature,
+            frequency_scale_factor=frequency_scale_factor,
+        )
+        self.write_pam_bands(
+            output_file, distances, frequencies, Jxyz, segment_nqpoint
+        )
+        return Jxyz, distances, frequencies, segment_nqpoint, labels
+
+    def plot_band_structure_and_pam_dos(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        temperature: float = 0.0,
+        axes_to_plot: list[str] | None = None,
+        plt_type: str = "scatter",
+        normalization: str = "per_direction",
+        figsize: tuple | None = None,
+        pam_cmap: str = "seismic",
+        ylabel: str | None = None,
+        frequency_scale_factor: float | None = None,
+    ):
+        """Plot band structure with PAM projections alongside PAM-DOS."""
+        import matplotlib.gridspec as gridspec
+        import matplotlib.pyplot as plt
+        from mpl_toolkits.axes_grid1 import make_axes_locatable
+
+        if axes_to_plot is None:
+            axes_to_plot = ["x", "y", "z"]
+
+        if self._pam_dos is None:
+            self.run_pam_dos(temperature=temperature)
+        assert self._pam_dos is not None
+        assert self._pam_dos.dos_positive is not None
+        assert self._pam_dos.dos_negative is not None
+
+        Jxyz, distances, frequencies, segment_nqpoint, labels = self.run_pam_from_yaml(
+            yaml_file=yaml_file,
+            temperature=temperature,
+            frequency_scale_factor=frequency_scale_factor,
+        )
+
+        n_rows = len(axes_to_plot)
+        if figsize is None:
+            figsize = (12, 4 * n_rows)
+
+        plt.figure(figsize=figsize)
+        gs = gridspec.GridSpec(n_rows, 2, width_ratios=[3, 1])
+        axis_dict = {"x": 0, "y": 1, "z": 2}
+
+        for i, axis in enumerate(axes_to_plot):
+            axis_idx = axis_dict[axis]
+            ax_band = plt.subplot(gs[i, 0])
+
+            _, _, s_m = plot_pam_bands_from_data(
+                Jxyz,
+                distances,
+                frequencies,
+                segment_nqpoint,
+                labels=labels,
+                direction=axis,
+                plt_type=plt_type,
+                normalization=normalization,
+                ax=ax_band,
+                cmap=pam_cmap,
+                ylabel=ylabel,
+                unit_conversion_factor=self._unit_conversion_factor,
+                calculator=self._calculator,
+            )
+
+            divider = make_axes_locatable(ax_band)
+            cax = divider.append_axes("right", size="2%", pad=0.05)
+            cbar = plt.colorbar(s_m, cax=cax)
+            cbar.set_label(f"J{axis}/ℏ")
+
+            ax_dos = plt.subplot(gs[i, 1], sharey=ax_band)
+            freqs = self._pam_dos.frequency_points
+            pos_dos = self._pam_dos.dos_positive[axis_idx]
+            neg_dos = self._pam_dos.dos_negative[axis_idx]
+
+            ax_dos.plot(pos_dos, freqs, color="red", linestyle="-", label=f"J{axis} > 0")
+            ax_dos.plot(
+                -neg_dos, freqs, color="blue", linestyle="--", label=f"J{axis} < 0"
+            )
+            ax_dos.grid(True, ls="--", lw=0.5, color="gray", alpha=0.5)
+            ax_dos.axvline(x=0, ls="-", lw=0.5, color="k", alpha=0.6)
+            ax_dos.set_xlabel("DOS")
+            ax_dos.set_title(f"J{axis} DOS")
+            ax_dos.tick_params(
+                axis="y", which="both", left=False, right=False, labelleft=False
+            )
+
+            current_max_dos = max(float(np.max(pos_dos)), float(np.max(neg_dos)))
+            lim = current_max_dos * 1.1 if current_max_dos > 1e-9 else 1.0
+            ax_dos.set_xlim(-lim, lim)
+            ax_dos.legend(loc="upper right", fontsize="small")
+
+        plt.tight_layout()
+        return plt
 
     # Thermal property
     def run_thermal_properties(
         self,
-        t_min=0,
-        t_max=1000,
-        t_step=10,
-        temperatures=None,
-        cutoff_frequency=None,
-        pretend_real=False,
-        band_indices=None,
-        is_projection=False,
-    ) -> None:
+        t_min: float = 0,
+        t_max: float = 1000,
+        t_step: float = 10,
+        temperatures: Sequence[float] | NDArray[np.double] | None = None,
+        cutoff_frequency: float | None = None,
+        pretend_real: bool = False,
+        band_indices: Sequence[Sequence[int]] | None = None,
+        classical: bool = False,
+        exclude_gamma_acoustic: bool = False,
+    ) -> ThermalProperties:
         """Run calculation of thermal properties at constant volume.
 
-        In phonopy, imaginary frequencies are represented as negative real
-        value. Under this situation, `cutoff_frequency` is used to ignore
-        phonon modes that have frequencies less than `cutoff_frequency`.
+        In phonopy, an imaginary frequency is represented as a negative real
+        value. A phonon mode is included in the thermal properties only when
+        its frequency is larger than ``cutoff_frequency``, so imaginary modes
+        are excluded.
 
         Parameters
         ----------
@@ -3097,8 +2933,11 @@ class Phonopy:
             Temperature points where thermal properties are calculated.
             When this is set, t_min, t_max, and t_step are ignored.
         cutoff_frequency : float, optional
-            Ignore phonon modes whose frequencies are smaller than this value.
-            Default is None, which gives cutoff frequency as zero.
+            Frequency in THz. Phonon modes whose frequencies are not larger
+            than this value are excluded from the thermal properties. The
+            ``zero_point_energy`` of the result is summed over the positive
+            frequencies and is not affected. Default is None, which means
+            zero.
         pretend_real : bool, optional
             Use absolute value of phonon frequency when True. Default is False.
         band_indices : array_like, optional
@@ -3107,15 +2946,40 @@ class Phonopy:
             properties are calculated only including specified bands.
             Note that use of this results in unphysical values, and it is not
             recommended to use this feature. Default is None.
-        is_projection : bool, optional
-            When True, fractions of squeared eigenvector elements are
-            multiplied to mode thermal property quantities at respective phonon
-            modes. Note that use of this results in unphysical values, and it
-            is not recommended to use this feature. Default is False.
+        classical : bool, optional
+            If True, use classical statistics; if False, use quantum
+            statistics. Default is False.
+        exclude_gamma_acoustic : bool, optional
+            If True, exclude the three acoustic modes at Gamma from the
+            thermal properties. These are taken as the three modes at Gamma
+            with the smallest absolute frequencies. Their frequencies should
+            be zero. The computed frequencies are, however, small numbers of
+            either sign, even after the force constants are symmetrized. If
+            False, the acoustic modes are treated like the other modes: a
+            mode is included when its frequency is larger than
+            ``cutoff_frequency``. With the default ``cutoff_frequency``,
+            which of the three acoustic modes are included then depends on
+            the signs of the computed frequencies. If False and an acoustic
+            mode is included, a ``GammaAcousticWarning`` is issued. The
+            frequencies stored in the mesh are not modified, and a mesh
+            without Gamma is not affected. Independently of this option, a
+            ``GammaAcousticWarning`` is issued when an acoustic frequency at
+            Gamma is larger than 0.1 THz, which means that the force constants
+            do not satisfy translational invariance. Default is False.
+
+        Returns
+        -------
+        ThermalProperties
+            The calculated thermal properties. The same object is also
+            accessible through the ``thermal_properties`` property.
 
         """
         if self._mesh is None:
             msg = "run_mesh has to be done before run_thermal_properties."
+            raise RuntimeError(msg)
+
+        if not isinstance(self._mesh, Mesh):
+            msg = "IterMesh is not supported for thermal properties."
             raise RuntimeError(msg)
 
         tp = ThermalProperties(
@@ -3123,7 +2987,9 @@ class Phonopy:
             cutoff_frequency=cutoff_frequency,
             pretend_real=pretend_real,
             band_indices=band_indices,
-            is_projection=is_projection,
+            classical=classical,
+            exclude_gamma_acoustic=exclude_gamma_acoustic,
+            lang=self._lang,
         )
         if temperatures is None:
             tp.set_temperature_range(t_step=t_step, t_max=t_max, t_min=t_min)
@@ -3131,37 +2997,9 @@ class Phonopy:
             tp.temperatures = temperatures
         tp.run()
         self._thermal_properties = tp
+        return self._thermal_properties
 
-    def set_thermal_properties(
-        self,
-        t_step=10,
-        t_max=1000,
-        t_min=0,
-        temperatures=None,
-        is_projection=False,
-        band_indices=None,
-        cutoff_frequency=None,
-        pretend_real=False,
-    ):
-        """Run calculation of thermal properties at constant volume."""
-        warnings.warn(
-            "Phonopy.set_thermal_properties() is deprecated. "
-            "Use Phonopy.run_thermal_properties()",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.run_thermal_properties(
-            t_step=t_step,
-            t_max=t_max,
-            t_min=t_min,
-            temperatures=temperatures,
-            is_projection=is_projection,
-            band_indices=band_indices,
-            cutoff_frequency=cutoff_frequency,
-            pretend_real=pretend_real,
-        )
-
-    def get_thermal_properties_dict(self) -> dict:
+    def get_thermal_properties_dict(self) -> ThermalPropertiesDict:
         """Return thermal properties.
 
         Returns
@@ -3170,50 +3008,57 @@ class Phonopy:
         'free_energy', 'entropy', and 'heat_capacity'.
         Each value of corresponding key is as follows:
 
-        temperatures: ndarray
+        temperatures : ndarray
+            Temperatures in K.
             shape=(temperatures, ), dtype='double'
         free_energy : ndarray
+            Helmholtz free energies in kJ/mol.
             shape=(temperatures, ), dtype='double'
         entropy : ndarray
+            Entropies in J/K/mol.
             shape=(temperatures, ), dtype='double'
         heat_capacity : ndarray
+            Heat capacities in J/K/mol.
             shape=(temperatures, ), dtype='double'
 
-        """
-        keys = ("temperatures", "free_energy", "entropy", "heat_capacity")
-        return dict(zip(keys, self._thermal_properties.thermal_properties))
-
-    def get_thermal_properties(self):
-        """Return thermal properties.
-
-        Returns
-        -------
-        (temperatures, free energy, entropy, heat capacity)
+        .. deprecated::
+            Use the ``thermal_properties`` property instead.
 
         """
+        # REMOVE-AT-V6
         warnings.warn(
-            "Phonopy.get_thermal_properties() is deprecated. "
-            "Use Phonopy.get_thermal_properties_dict().",
+            "get_thermal_properties_dict() is deprecated. Use the "
+            "thermal_properties property to access the ThermalProperties "
+            "result object; its temperatures, free_energy, entropy, and "
+            "heat_capacity attributes replace the dict keys.",
             DeprecationWarning,
             stacklevel=2,
         )
+        if self._thermal_properties is None:
+            msg = (
+                "run_thermal_properties has to be done before "
+                "getting thermal properties."
+            )
+            raise RuntimeError(msg)
 
-        tp = self.get_thermal_properties_dict()
-        return (
-            tp["temperatures"],
-            tp["free_energy"],
-            tp["entropy"],
-            tp["heat_capacity"],
+        assert self._thermal_properties.thermal_properties is not None
+
+        tp = self._thermal_properties.thermal_properties
+        return ThermalPropertiesDict(
+            temperatures=tp[0],
+            free_energy=tp[1],
+            entropy=tp[2],
+            heat_capacity=tp[3],
         )
 
     def plot_thermal_properties(
         self,
-        xlabel: Optional[str] = None,
-        ylabel: Optional[str] = None,
+        xlabel: str | None = None,
+        ylabel: str | None = None,
         with_grid: bool = True,
         divide_by_Z: bool = False,
-        legend_style: Optional[str] = "normal",
-    ):
+        legend_style: str | None = "normal",
+    ) -> Any:
         """Plot thermal properties.
 
         Parameters
@@ -3231,23 +3076,15 @@ class Phonopy:
             "normal", "compact", None. None will not show legend.
 
         """
-        import matplotlib.pyplot as plt
-
-        if self._thermal_properties is None:
+        if (
+            self._thermal_properties is None
+            or self._thermal_properties.temperatures is None
+        ):
             msg = "run_thermal_properties has to be done."
             raise RuntimeError(msg)
 
-        plt.rcParams["pdf.fonttype"] = 42
-        plt.rcParams["font.family"] = "serif"
-
-        fig, ax = plt.subplots()
-        ax.xaxis.set_ticks_position("both")
-        ax.yaxis.set_ticks_position("both")
-        ax.xaxis.set_tick_params(which="both", direction="in")
-        ax.yaxis.set_tick_params(which="both", direction="in")
-
-        self._thermal_properties.plot(
-            ax,
+        return plot_thermal_properties(
+            self._thermal_properties,
             xlabel=xlabel,
             ylabel=ylabel,
             with_grid=with_grid,
@@ -3255,43 +3092,56 @@ class Phonopy:
             legend_style=legend_style,
         )
 
-        temps = self._thermal_properties.temperatures
-        ax.set_xlim((0, temps[-1]))
-
-        return plt
-
-    def write_yaml_thermal_properties(self, filename="thermal_properties.yaml") -> None:
+    def write_yaml_thermal_properties(
+        self, filename: str | os.PathLike = "thermal_properties.yaml"
+    ) -> None:
         """Write thermal properties in yaml format."""
+        if self._thermal_properties is None:
+            msg = "run_thermal_properties has to be done."
+            raise RuntimeError(msg)
         self._thermal_properties.write_yaml(filename=filename)
 
     # Thermal displacement
     def run_thermal_displacements(
         self,
-        t_min=0,
-        t_max=1000,
-        t_step=10,
-        temperatures=None,
-        direction=None,
-        freq_min=None,
-        freq_max=None,
-    ) -> None:
+        t_min: float = 0,
+        t_max: float = 1000,
+        t_step: float = 10,
+        temperatures: Sequence[float] | NDArray[np.double] | None = None,
+        direction: Sequence[float] | NDArray[np.double] | None = None,
+        freq_min: float | None = None,
+        freq_max: float | None = None,
+        exclude_gamma_acoustic: bool = False,
+    ) -> ThermalDisplacements:
         """Run thermal displacements calculation.
 
         Parameters
         ----------
         t_min, t_max, t_step : float, optional
             Minimum and maximum temperatures and the interval in this
-            temperature range. Default valuues are 0, 1000, and 10.
+            temperature range. Default values are 0, 1000, and 10.
         temperatures : array_like, optional
             Temperature points where thermal properties are calculated.
             When this is set, t_min, t_max, and t_step are ignored.
         direction : array_like, optional
-            Projection direction in reduced coordinates. Default is None,
-            i.e., no projection.
-            dtype=float, shape=(3,)
+            Projection direction in reduced coordinates.
+            ``shape=(3,)``, ``dtype='double'``. Default is None
+            (no projection).
         freq_min, freq_max : float, optional
-            Phonon frequencies larger than freq_min and smaller than
-            freq_max are included. Default is None, i.e., all phonons.
+            Only phonon frequencies between ``freq_min`` and
+            ``freq_max`` are included. Default is None (all phonons).
+        exclude_gamma_acoustic : bool, optional
+            If True, exclude the three acoustic modes at Gamma, taken as the
+            three modes at Gamma with the smallest absolute frequencies. If
+            False, they are included when their frequencies are larger than
+            ``freq_min``. See ``run_thermal_properties``. Default is False.
+
+        Returns
+        -------
+        ThermalDisplacements
+            The calculated thermal displacements. The same object is
+            also accessible through the ``thermal_displacements``
+            property.
 
         """
         if self._dynamical_matrix is None:
@@ -3316,9 +3166,15 @@ class Phonopy:
                 projection_direction=projection_direction,
                 freq_min=freq_min,
                 freq_max=freq_max,
+                exclude_gamma_acoustic=exclude_gamma_acoustic,
             )
         else:
-            td = ThermalDisplacements(self._mesh, freq_min=freq_min, freq_max=freq_max)
+            td = ThermalDisplacements(
+                self._mesh,
+                freq_min=freq_min,
+                freq_max=freq_max,
+                exclude_gamma_acoustic=exclude_gamma_acoustic,
+            )
 
         if temperatures is None:
             td.set_temperature_range(t_min, t_max, t_step)
@@ -3327,36 +3183,24 @@ class Phonopy:
         td.run()
 
         self._thermal_displacements = td
+        return self._thermal_displacements
 
-    def set_thermal_displacements(
-        self,
-        t_step=10,
-        t_max=1000,
-        t_min=0,
-        temperatures=None,
-        direction=None,
-        freq_min=None,
-        freq_max=None,
-    ):
-        """Run thermal displacements calculation."""
+    def get_thermal_displacements_dict(self) -> dict:
+        """Return thermal displacements.
+
+        .. deprecated::
+            Use the ``thermal_displacements`` property instead.
+
+        """
+        # REMOVE-AT-V6
         warnings.warn(
-            "Phonopy.set_thermal_displacements() is deprecated. "
-            "Use Phonopy.run_thermal_displacements()",
+            "get_thermal_displacements_dict() is deprecated. Use the "
+            "thermal_displacements property to access the ThermalDisplacements"
+            " result object; its temperatures and thermal_displacements "
+            "attributes replace the dict keys.",
             DeprecationWarning,
             stacklevel=2,
         )
-        self.run_thermal_displacements(
-            t_min=t_min,
-            t_max=t_max,
-            t_step=t_step,
-            temperatures=temperatures,
-            direction=direction,
-            freq_min=freq_min,
-            freq_max=freq_max,
-        )
-
-    def get_thermal_displacements_dict(self) -> dict:
-        """Return thermal displacements."""
         if self._thermal_displacements is None:
             msg = "run_thermal_displacements has to be done."
             raise RuntimeError(msg)
@@ -3367,55 +3211,41 @@ class Phonopy:
             "thermal_displacements": td.thermal_displacements,
         }
 
-    def get_thermal_displacements(self):
-        """Return thermal displacements."""
-        warnings.warn(
-            "Phonopy.get_thermal_displacements() is deprecated. "
-            "Use Phonopy.get_thermal_displacements_dict()",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        td = self.get_thermal_displacements_dict()
-        return (td["temperatures"], td["thermal_displacements"])
-
-    def plot_thermal_displacements(self, is_legend=False):
+    def plot_thermal_displacements(self, is_legend: bool = False) -> Any:
         """Plot thermal displacements."""
-        import matplotlib.pyplot as plt
+        if self._thermal_displacements is None:
+            msg = "run_thermal_displacements has to be done."
+            raise RuntimeError(msg)
 
-        fig, ax = plt.subplots()
-        ax.xaxis.set_ticks_position("both")
-        ax.yaxis.set_ticks_position("both")
-        ax.xaxis.set_tick_params(which="both", direction="in")
-        ax.yaxis.set_tick_params(which="both", direction="in")
-
-        self._thermal_displacements.plot(plt, is_legend=is_legend)
-
-        temps, _ = self._thermal_displacements.get_thermal_displacements()
-        ax.set_xlim((0, temps[-1]))
-
-        return plt
+        return plot_thermal_displacements(
+            self._thermal_displacements, is_legend=is_legend
+        )
 
     def write_yaml_thermal_displacements(self) -> None:
         """Write thermal displacements in yaml format."""
+        if self._thermal_displacements is None:
+            msg = "run_thermal_displacements has to be done."
+            raise RuntimeError(msg)
         self._thermal_displacements.write_yaml()
 
     # Thermal displacement matrix
     def run_thermal_displacement_matrices(
         self,
-        t_min=0,
-        t_max=1000,
-        t_step=10,
-        temperatures=None,
-        freq_min=None,
-        freq_max=None,
-    ) -> None:
+        t_min: float = 0,
+        t_max: float = 1000,
+        t_step: float = 10,
+        temperatures: Sequence[float] | NDArray[np.double] | None = None,
+        freq_min: float | None = None,
+        freq_max: float | None = None,
+        exclude_gamma_acoustic: bool = False,
+    ) -> ThermalDisplacementMatrices:
         """Run thermal displacement matrices calculation.
 
         Parameters
         ----------
         t_min, t_max, t_step : float, optional
             Minimum and maximum temperatures and the interval in this
-            temperature range. Default valuues are 0, 1000, and 10.
+            temperature range. Default values are 0, 1000, and 10.
         freq_min, freq_max : float, optional
             Phonon frequencies larger than freq_min and smaller than
             freq_max are included. Default is None, i.e., all phonons.
@@ -3423,6 +3253,18 @@ class Phonopy:
             Temperature points where thermal properties are calculated.
             When this is set, t_min, t_max, and t_step are ignored.
             Default is None.
+        exclude_gamma_acoustic : bool, optional
+            If True, exclude the three acoustic modes at Gamma, taken as the
+            three modes at Gamma with the smallest absolute frequencies. If
+            False, they are included when their frequencies are larger than
+            ``freq_min``. See ``run_thermal_properties``. Default is False.
+
+        Returns
+        -------
+        ThermalDisplacementMatrices
+            The calculated thermal displacement matrices. The same
+            object is also accessible through the
+            ``thermal_displacement_matrices`` property.
 
         """
         if self._dynamical_matrix is None:
@@ -3445,6 +3287,7 @@ class Phonopy:
             freq_min=freq_min,
             freq_max=freq_max,
             lattice=self._primitive.cell.T,
+            exclude_gamma_acoustic=exclude_gamma_acoustic,
         )
 
         if temperatures is None:
@@ -3454,77 +3297,63 @@ class Phonopy:
         tdm.run()
 
         self._thermal_displacement_matrices = tdm
+        return self._thermal_displacement_matrices
 
-    def set_thermal_displacement_matrices(
-        self, t_step=10, t_max=1000, t_min=0, freq_min=None, freq_max=None, t_cif=None
-    ):
-        """Run thermal displacement matrices calculation."""
+    def get_thermal_displacement_matrices_dict(self) -> ThermalDisplacementMatricesDict:
+        """Return thermal displacement matrices.
+
+        .. deprecated::
+            Use the ``thermal_displacement_matrices`` property instead.
+
+        """
+        # REMOVE-AT-V6
         warnings.warn(
-            "Phonopy.set_thermal_displacement_matrices() is "
-            "deprecated. Use Phonopy.run_thermal_displacements()",
+            "get_thermal_displacement_matrices_dict() is deprecated. Use the "
+            "thermal_displacement_matrices property to access the "
+            "ThermalDisplacementMatrices result object; its temperatures, "
+            "thermal_displacement_matrices, and "
+            "thermal_displacement_matrices_cif attributes replace the dict "
+            "keys.",
             DeprecationWarning,
             stacklevel=2,
         )
-        if t_cif is None:
-            temperatures = None
-        else:
-            temperatures = [
-                t_cif,
-            ]
-        self.run_thermal_displacement_matrices(
-            t_min=t_min,
-            t_max=t_max,
-            t_step=t_step,
-            temperatures=temperatures,
-            freq_min=freq_min,
-            freq_max=freq_max,
-        )
-
-    def get_thermal_displacement_matrices_dict(self) -> dict:
-        """Return thermal displacement matrices."""
         if self._thermal_displacement_matrices is None:
             msg = "run_thermal_displacement_matrices has to be done."
             raise RuntimeError(msg)
 
         tdm = self._thermal_displacement_matrices
-        return {
-            "temperatures": tdm.temperatures,
-            "thermal_displacement_matrices": tdm.thermal_displacement_matrices,
-            "thermal_displacement_matrices_cif": tdm.thermal_displacement_matrices_cif,
-        }
-
-    def get_thermal_displacement_matrices(self):
-        """Return thermal displacement matrices."""
-        warnings.warn(
-            "Phonopy.get_thermal_displacement_matrices() is "
-            "deprecated. Use "
-            "Phonopy.get_thermal_displacement_matrices_dict()",
-            DeprecationWarning,
-            stacklevel=2,
+        return ThermalDisplacementMatricesDict(
+            temperatures=tdm.temperatures,
+            thermal_displacement_matrices=tdm.thermal_displacement_matrices,
+            thermal_displacement_matrices_cif=tdm.thermal_displacement_matrices_cif,
         )
-        tdm = self.get_thermal_displacement_matrices_dict()
-        return (tdm["temperatures"], tdm["thermal_displacement_matrices"])
 
     def write_yaml_thermal_displacement_matrices(self) -> None:
         """Write thermal displacement matrices in yaml format."""
+        if self._thermal_displacement_matrices is None:
+            msg = "run_thermal_displacement_matrices has to be done."
+            raise RuntimeError(msg)
         self._thermal_displacement_matrices.write_yaml()
 
-    def write_thermal_displacement_matrix_to_cif(self, temperature_index) -> None:
-        """Write thermal displacement matrices at a termperature in cif."""
+    def write_thermal_displacement_matrix_to_cif(self, temperature_index: int) -> None:
+        """Write thermal displacement matrices at a temperature in cif."""
+        if self._thermal_displacement_matrices is None:
+            msg = "run_thermal_displacement_matrices has to be done."
+            raise RuntimeError(msg)
         self._thermal_displacement_matrices.write_cif(
             self._primitive, temperature_index
         )
 
     def write_animation(
         self,
-        q_point=None,
-        anime_type="v_sim",
-        band_index=None,
-        amplitude=None,
-        num_div=None,
-        shift=None,
-        filename=None,
-    ) -> str:
+        q_point: Sequence[float] | NDArray[np.double] | None = None,
+        anime_type: str = "v_sim",
+        band_index: int | None = None,
+        amplitude: float | None = None,
+        num_div: int | None = None,
+        shift: Sequence[float] | NDArray[np.double] | None = None,
+        filename: str | os.PathLike | None = None,
+    ) -> str | os.PathLike:
         """Write atomic modulations in animation format.
 
         Returns
@@ -3550,105 +3379,157 @@ class Phonopy:
             amplitude=amplitude,
             num_div=num_div,
             shift=shift,
-            factor=self._factor,
+            factor=self._unit_conversion_factor,
             filename=filename,
-        )
-
-    # Atomic modulation of normal mode
-    def set_modulations(
-        self,
-        dimension,
-        phonon_modes,
-        delta_q=None,
-        derivative_order=None,
-        nac_q_direction=None,
-    ):
-        """Generate atomic displacements of phonon modes."""
-        warnings.warn(
-            "Phonopy.set_modulation() is deprecated. " "Use Phonopy.run_modulation().",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self.run_modulations(
-            dimension,
-            phonon_modes,
-            delta_q=delta_q,
-            derivative_order=derivative_order,
-            nac_q_direction=nac_q_direction,
         )
 
     def run_modulations(
         self,
-        dimension,
-        phonon_modes,
-        delta_q=None,
-        derivative_order=None,
-        nac_q_direction=None,
-    ) -> None:
+        dimension: Sequence[int] | NDArray[np.int64],
+        phonon_modes: Sequence,
+        delta_q: Sequence[float] | NDArray[np.double] | None = None,
+        nac_q_direction: Sequence[float] | NDArray[np.double] | None = None,
+        degeneracy_lifting_direction: Sequence[float]
+        | NDArray[np.double]
+        | None = None,
+    ) -> Modulation:
         """Generate atomic displacements of phonon modes.
 
-        The design of this feature is not very satisfactory, and thus API.
-        Therefore it should be reconsidered someday in the fugure.
+        The design of this feature, and thus its API, is not very
+        satisfactory. It should be reconsidered someday in the future.
 
         Parameters
         ----------
         dimension : array_like
             Supercell dimension with respect to the primitive cell.
-            dtype='intc', shape=(3, ), (3, 3), (9, )
+            ``shape=(3,)``, ``(3, 3)``, or ``(9,)``,
+            ``dtype='int64'``.
         phonon_modes : list of phonon mode settings
-            Each element of the outer list gives one phonon mode information:
+            Each element of the outer list specifies one phonon mode::
 
-                [q-point, band index (int), amplitude (float), phase (float)]
+                [q-point, band index (int), amplitude (float),
+                 phase (float)]
 
-            In each list of the phonon mode information, the first element is
-            a list that represents q-point in reduced coordinates. The second,
-            third, and fourth elements show the band index starting with 0,
-            amplitude, and phase factor, respectively.
+            The first element is a list representing the q-point in
+            reduced coordinates. The remaining elements are the band
+            index (starting with 0), amplitude, and phase factor.
+        delta_q : array_like, optional
+            Deprecated.  Use ``degeneracy_lifting_direction``.  This is the
+            same direction in Cartesian coordinates.
         nac_q_direction : array_like
-            q-point direction from Gamma-point in fractional coordinates of
-            reciprocal basis vectors. Only the direction is used, i.e.,
-            (q_direction / |q_direction|) is computed and used. This parameter
-            is activated only at q=(0, 0, 0).
-            shape=(3,), dtype='double'
+            q-point direction from Gamma-point in fractional coordinates
+            of reciprocal basis vectors. Only the direction is used, i.e.,
+            ``q_direction / norm(q_direction)`` is computed and used. This
+            parameter is activated only at q=(0, 0, 0).
+            ``shape=(3,)``, ``dtype='double'``.
+        degeneracy_lifting_direction : array_like, optional
+            Direction in reduced coordinates of the reciprocal lattice used to
+            choose eigenvectors of degenerate bands.  In each degenerate
+            subspace, the eigenvectors are rotated to diagonalize the
+            derivative of the dynamical matrix along this direction.  Bands
+            that this derivative does not split are left as returned by the
+            eigensolver.  Only the direction is used.  When None, no rotation
+            is made.  ``shape=(3,)``.
+
+        Returns
+        -------
+        Modulation
+            The calculated modulations. The same object is also
+            accessible through the ``modulation`` property.
 
         """
         if self._dynamical_matrix is None:
             msg = "Dynamical matrix has not yet built."
             raise RuntimeError(msg)
 
+        if delta_q is not None:
+            # REMOVE-AT-V5: delta_q is removed.
+            if degeneracy_lifting_direction is not None:
+                raise ValueError(
+                    "delta_q and degeneracy_lifting_direction cannot be given together."
+                )
+            warnings.warn(
+                "delta_q is deprecated. Use degeneracy_lifting_direction, which "
+                "is in reduced coordinates of the reciprocal lattice.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            degeneracy_lifting_direction = self._primitive.cell @ np.array(
+                delta_q, dtype="double"
+            )
+
         self._modulation = Modulation(
             self._dynamical_matrix,
             dimension,
             phonon_modes,
-            delta_q=delta_q,
-            derivative_order=derivative_order,
             nac_q_direction=nac_q_direction,
-            factor=self._factor,
+            factor=self._unit_conversion_factor,
+            degeneracy_lifting_direction=degeneracy_lifting_direction,
         )
         self._modulation.run()
+        return self._modulation
 
     def get_modulated_supercells(self) -> list[PhonopyAtoms]:
-        """Return cells with atom modulations.
+        """Return modulated structures as a list of ``PhonopyAtoms``.
 
-        list of PhonopyAtoms
-            Modulated structures.
-
-        """
-        return self._modulation.get_modulated_supercells()
-
-    def get_modulations_and_supercell(self) -> tuple[np.ndarray, PhonopyAtoms]:
-        """Return atomic modulations and perfect supercell.
-
-        (modulations, supercell)
-
-        modulations: Atomic modulations of supercell in Cartesian coordinates
-        supercell: Supercell as an PhonopyAtoms instance.
+        .. deprecated::
+            Use the ``modulated_supercells`` attribute of the
+            ``Modulation`` object returned by ``run_modulations()`` (or
+            of the ``modulation`` property) instead.
 
         """
-        return self._modulation.get_modulations_and_supercell()
+        # REMOVE-AT-V5
+        warnings.warn(
+            "get_modulated_supercells() is deprecated. Use the "
+            "modulated_supercells attribute of the Modulation object "
+            "returned by run_modulations() or of the modulation property.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if self._modulation is None:
+            msg = "run_modulations has to be done before getting modulated supercells."
+            raise RuntimeError(msg)
+        return self._modulation.modulated_supercells
 
-    def write_modulations(self, calculator=None, optional_structure_info=None) -> None:
-        """Write modulated structures to MPOSCAR's."""
+    def get_modulations_and_supercell(self) -> tuple[NDArray[np.cdouble], PhonopyAtoms]:
+        """Return atomic modulations and the perfect supercell.
+
+        Returns
+        -------
+        modulations : ndarray
+            Atomic modulations of the supercell in Cartesian
+            coordinates.
+        supercell : PhonopyAtoms
+            The (unmodulated) supercell.
+
+        .. deprecated::
+            Use the ``modulations`` and ``supercell`` attributes of the
+            ``Modulation`` object returned by ``run_modulations()`` (or
+            of the ``modulation`` property) instead.
+
+        """
+        # REMOVE-AT-V5
+        warnings.warn(
+            "get_modulations_and_supercell() is deprecated. Use the "
+            "modulations and supercell attributes of the Modulation object "
+            "returned by run_modulations() or of the modulation property.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if self._modulation is None:
+            msg = "run_modulations has to be done before getting modulations."
+            raise RuntimeError(msg)
+        return self._modulation.modulations, self._modulation.supercell
+
+    def write_modulations(
+        self,
+        calculator: str | None = None,
+        optional_structure_info: StructureInfo | None = None,
+    ) -> None:
+        """Write modulated structures to MPOSCAR files."""
+        if self._modulation is None:
+            msg = "run_modulations has to be done before writing modulations."
+            raise RuntimeError(msg)
         self._modulation.write(
             interface_mode=calculator,
             optional_structure_info=optional_structure_info,
@@ -3656,28 +3537,48 @@ class Phonopy:
 
     def write_yaml_modulations(self) -> None:
         """Write atomic modulations in yaml format."""
+        if self._modulation is None:
+            msg = "run_modulations has to be done before writing modulations."
+            raise RuntimeError(msg)
         self._modulation.write_yaml()
 
     # Irreducible representation
-    def set_irreps(
+    def run_irreps(
         self,
-        q,
-        is_little_cogroup=False,
-        nac_q_direction=None,
-        degeneracy_tolerance=1e-4,
-    ) -> None:
+        q: Sequence[float] | NDArray[np.double],
+        is_little_cogroup: bool = False,
+        nac_q_direction: Sequence[float] | NDArray[np.double] | None = None,
+        degeneracy_tolerance: float | None = None,
+        symmetry_adapted: bool = False,
+    ) -> IrReps:
         """Identify ir-reps of phonon modes.
 
-        The design of this API is not very satisfactory and is expceted
-        to be redesined in the next major versions once the use case
-        of the API for ir-reps feature becomes clearer.
+        The design of this API is not very satisfactory and is expected
+        to be redesigned in the next major versions once the use case
+        of the API for the ir-reps feature becomes clearer.
 
+        Parameters
+        ----------
         nac_q_direction : array_like
-            q-point direction from Gamma-point in fractional coordinates of
-            reciprocal basis vectors. Only the direction is used, i.e.,
-            (q_direction / |q_direction|) is computed and used. This parameter
-            is activated only at q=(0, 0, 0).
-            shape=(3,), dtype='double'
+            q-point direction from Gamma-point in fractional coordinates
+            of reciprocal basis vectors. Only the direction is used, i.e.,
+            ``q_direction / norm(q_direction)`` is computed and used. This
+            parameter is activated only at q=(0, 0, 0).
+            ``shape=(3,)``, ``dtype='double'``.
+        degeneracy_tolerance : float, optional
+            Frequency difference within which bands are taken as degenerate.
+            Not used when ``symmetry_adapted`` is True.
+        symmetry_adapted : bool, optional
+            When True, degenerate bands are determined from the
+            representation of the little group of q with time reversal by
+            ``SymmetryAdaptedModes``, instead of from the closeness of
+            frequencies.  Default is False.
+
+        Returns
+        -------
+        IrReps
+            The identified ir-reps. The same object is also accessible
+            through the ``irreps`` property.
 
         """
         if self._dynamical_matrix is None:
@@ -3687,173 +3588,206 @@ class Phonopy:
         self._irreps = IrReps(
             self._dynamical_matrix,
             q,
+            self._primitive_symmetry,
             is_little_cogroup=is_little_cogroup,
             nac_q_direction=nac_q_direction,
-            factor=self._factor,
-            symprec=self._symprec,
+            factor=self._unit_conversion_factor,
             degeneracy_tolerance=degeneracy_tolerance,
+            symmetry_adapted=symmetry_adapted,
             log_level=self._log_level,
-        )
-
-        return self._irreps.run()
-
-    def get_irreps(self):
-        """Return Ir-reps."""
-        warnings.warn(
-            "Phonopy.get_irreps() is deprecated. " "Use Phonopy.irreps attribute.",
-            DeprecationWarning,
-            stacklevel=2,
         )
         return self._irreps
 
-    def show_irreps(self, show_irreps=False) -> None:
+    def set_irreps(
+        self,
+        q: Sequence[float] | NDArray[np.double],
+        is_little_cogroup: bool = False,
+        nac_q_direction: Sequence[float] | NDArray[np.double] | None = None,
+        degeneracy_tolerance: float | None = None,
+    ) -> IrReps:
+        """Identify ir-reps of phonon modes.
+
+        .. deprecated::
+            Use :meth:`run_irreps` instead.
+
+        """
+        # REMOVE-AT-V5
+        warnings.warn(
+            "set_irreps() is deprecated. Use run_irreps() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.run_irreps(
+            q,
+            is_little_cogroup=is_little_cogroup,
+            nac_q_direction=nac_q_direction,
+            degeneracy_tolerance=degeneracy_tolerance,
+        )
+
+    def show_irreps(self, show_irreps: bool = False) -> None:
         """Show Ir-reps."""
+        if self._irreps is None:
+            msg = "run_irreps has to be done before showing Ir-reps."
+            raise RuntimeError(msg)
         self._irreps.show(show_irreps=show_irreps)
 
-    def write_yaml_irreps(self, show_irreps=False) -> None:
+    def write_yaml_irreps(self, show_irreps: bool = False) -> None:
         """Write Ir-reps in yaml format."""
+        if self._irreps is None:
+            msg = "run_irreps has to be done before writing Ir-reps."
+            raise RuntimeError(msg)
         self._irreps.write_yaml(show_irreps=show_irreps)
 
-    # Group velocity
-    def set_group_velocity(self, q_length=None):
-        """Prepare group velocity calculation."""
+    def get_group_velocity_at_q(
+        self, q_point: Sequence[float] | NDArray[np.double]
+    ) -> NDArray[np.double]:
+        """Return group velocity at a q-point.
+
+        .. deprecated::
+            Use ``run_qpoints([q], with_group_velocities=True)`` and
+            the ``group_velocities`` attribute of the returned
+            ``QpointsPhonon`` object instead.
+
+        """
+        # REMOVE-AT-V5
         warnings.warn(
-            "Phonopy.set_group_velocity() is deprecated. "
-            "No need to call this. gv_delta_q "
-            "(q_length) is set at Phonopy.__init__().",
+            "get_group_velocity_at_q() is deprecated. Use "
+            "run_qpoints([q], with_group_velocities=True); the returned "
+            "QpointsPhonon object provides group_velocities[0].",
             DeprecationWarning,
             stacklevel=2,
         )
-        self._gv_delta_q = q_length
-        self._set_group_velocity()
-
-    def get_group_velocity(self):
-        """Return group velocities."""
-        warnings.warn(
-            "Phonopy.get_group_velocities_on_bands is deprecated. "
-            "Use Phonopy.[mode].group_velocities attribute or "
-            "Phonopy.get_[mode]_dict()[group_velocities], where "
-            "[mode] is band_structure, mesh, or qpoints.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self._group_velocity.get_group_velocity()
-
-    def get_group_velocity_at_q(self, q_point) -> np.ndarray:
-        """Return group velocity at a q-point."""
         if self._group_velocity is None:
             self._set_group_velocity()
-        self._group_velocity.run([q_point])
+        assert self._group_velocity is not None
+        self._group_velocity.run([q_point])  # type: ignore
+        assert self._group_velocity.group_velocities is not None
         return self._group_velocity.group_velocities[0]
-
-    def get_group_velocities_on_bands(self):
-        """Return group velocities calculated on band structure."""
-        warnings.warn(
-            "Phonopy.get_group_velocities_on_bands is deprecated. "
-            "Use Phonopy.get_band_structure_dict()['group_velocities'].",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self._band_structure.group_velocities
 
     # Moment
     def run_moment(
-        self, order=1, is_projection=False, freq_min=None, freq_max=None
-    ) -> None:
-        """Run moment calculation."""
+        self,
+        order: int = 1,
+        is_projection: bool = False,
+        freq_min: float | None = None,
+        freq_max: float | None = None,
+    ) -> PhononMoment:
+        """Run moment calculation.
+
+        Returns
+        -------
+        PhononMoment
+            The calculated moment. The same object is also accessible
+            through the ``moment`` property.
+
+        """
         if self._mesh is None:
             msg = "run_mesh has to be done before run_moment."
             raise RuntimeError(msg)
-        else:
-            if is_projection:
-                if self._mesh.eigenvectors is None:
-                    return RuntimeError(
-                        "run_mesh has to be done with with_eigenvectors=True."
-                    )
-                self._moment = PhononMoment(
-                    self._mesh.frequencies,
-                    weights=self._mesh.weights,
-                    eigenvectors=self._mesh.eigenvectors,
-                )
-            else:
-                self._moment = PhononMoment(
-                    self._mesh.get_frequencies(), weights=self._mesh.get_weights()
-                )
-            if freq_min is not None or freq_max is not None:
-                self._moment.set_frequency_range(freq_min=freq_min, freq_max=freq_max)
-            self._moment.run(order=order)
 
-    def set_moment(self, order=1, is_projection=False, freq_min=None, freq_max=None):
-        """Run moment calculation."""
+        if isinstance(self._mesh, IterMesh):
+            msg = "IterMesh is not supported for moment calculation."
+            raise RuntimeError(msg)
+
+        if is_projection:
+            if self._mesh.eigenvectors is None:
+                raise RuntimeError(
+                    "run_mesh has to be done with with_eigenvectors=True."
+                )
+            self._moment = PhononMoment(
+                self._mesh.frequencies,
+                weights=self._mesh.weights,
+                eigenvectors=self._mesh.eigenvectors,
+            )
+        else:
+            self._moment = PhononMoment(
+                self._mesh.frequencies, weights=self._mesh.weights
+            )
+        if freq_min is not None or freq_max is not None:
+            self._moment.set_frequency_range(freq_min=freq_min, freq_max=freq_max)
+        self._moment.run(order=order)
+        return self._moment
+
+    def get_moment(self) -> float | NDArray[np.double] | None:
+        """Return moment.
+
+        .. deprecated::
+            Use the ``moment`` attribute of the ``PhononMoment`` object
+            returned by ``run_moment()`` (or of the ``moment``
+            property) instead.
+
+        """
+        # REMOVE-AT-V5
         warnings.warn(
-            "Phonopy.set_moment() is deprecated. " "Use Phonopy.run_moment().",
+            "get_moment() is deprecated. Use the moment attribute of the "
+            "PhononMoment object returned by run_moment() or of the moment "
+            "property.",
             DeprecationWarning,
             stacklevel=2,
         )
-        self.run_moment(
-            order=order,
-            is_projection=is_projection,
-            freq_min=freq_min,
-            freq_max=freq_max,
-        )
+        if self._moment is None:
+            msg = "run_moment has to be done before getting moment."
+            raise RuntimeError(msg)
 
-    def get_moment(self) -> Optional[float]:
-        """Return moment."""
         return self._moment.moment
 
     def init_dynamic_structure_factor(
         self,
-        Qpoints,
-        T,
-        atomic_form_factor_func=None,
-        scattering_lengths=None,
-        freq_min=None,
-        freq_max=None,
-    ) -> None:
+        Qpoints: Sequence[Sequence[float]] | NDArray[np.double],
+        T: float,
+        atomic_form_factor_func: Callable | None = None,
+        scattering_lengths: dict | None = None,
+        freq_min: float | None = None,
+        freq_max: float | None = None,
+    ) -> DynamicStructureFactor:
         """Initialize dynamic structure factor calculation.
 
-        *******************************************************************
-         This is still an experimental feature. API can be changed without
-         notification.
-        *******************************************************************
-
-        Need to call DynamicStructureFactor.run() to start calculation.
+        Call ``DynamicStructureFactor.run()`` to start the calculation,
+        or iterate over the returned object to compute the structure
+        factor q-point by q-point (e.g. for progress reporting).
 
         Parameters
         ----------
-        Qpoints: array_like
+        Qpoints : array_like
             Q-points in any Brillouin zone.
-            dtype='double'
-            shape=(qpoints, 3)
-        T: float
+            ``shape=(qpoints, 3)``, ``dtype='double'``.
+        T : float
             Temperature in K.
-        atomic_form_factor_func: Function object
-            Function that returns atomic form factor (``func`` below):
+        atomic_form_factor_func : callable
+            Function that returns the atomic form factor (``func`` below)::
 
-                f_params = {'Na': [3.148690, 2.594987, 4.073989, 6.046925,
-                                   0.767888, 0.070139, 0.995612, 14.1226457,
-                                   0.968249, 0.217037, 0.045300],
-                            'Cl': [1.061802, 0.144727, 7.139886, 1.171795,
-                                   6.524271, 19.467656, 2.355626, 60.320301,
-                                   35.829404, 0.000436, -34.916604],b|
+                f_params = {
+                    'Na': [3.148690, 2.594987, 4.073989, 6.046925,
+                           0.767888, 0.070139, 0.995612, 14.1226457,
+                           0.968249, 0.217037, 0.045300],
+                    'Cl': [1.061802, 0.144727, 7.139886, 1.171795,
+                           6.524271, 19.467656, 2.355626, 60.320301,
+                           35.829404, 0.000436, -34.916604],
+                }
 
                 def get_func_AFF(f_params):
                     def func(symbol, Q):
                         return atomic_form_factor_WK1995(Q, f_params[symbol])
                     return func
 
-        scattering_lengths: dictionary
+        scattering_lengths : dict
             Coherent scattering lengths averaged over isotopes and spins.
-            Supposed for INS. For example, {'Na': 3.63, 'Cl': 9.5770}.
-        freq_min, freq_min: float
+            Supposed for INS. For example, ``{'Na': 3.63, 'Cl': 9.5770}``.
+        freq_min, freq_max : float
             Minimum and maximum phonon frequencies to determine whether
             phonons are included in the calculation.
+
+        Returns
+        -------
+        DynamicStructureFactor
+            The initialized (not yet run) calculation. The same object
+            is also accessible through the ``dynamic_structure_factor``
+            property.
 
         """
         if self._mesh is None:
             msg = (
-                "run_mesh has to be done before initializing dynamic"
-                "structure factor."
+                "run_mesh has to be done before initializing dynamic structure factor."
             )
             raise RuntimeError(msg)
 
@@ -3873,21 +3807,30 @@ class Phonopy:
             scattering_lengths=scattering_lengths,
             freq_min=freq_min,
             freq_max=freq_max,
+            factor=self._unit_conversion_factor,
         )
+        return self._dynamic_structure_factor
 
     def run_dynamic_structure_factor(
         self,
-        Qpoints,
-        T,
-        atomic_form_factor_func=None,
-        scattering_lengths=None,
-        freq_min=None,
-        freq_max=None,
-    ) -> None:
+        Qpoints: Sequence[Sequence[float]] | NDArray[np.double],
+        T: float,
+        atomic_form_factor_func: Callable | None = None,
+        scattering_lengths: dict | None = None,
+        freq_min: float | None = None,
+        freq_max: float | None = None,
+    ) -> DynamicStructureFactor:
         """Run dynamic structure factor calculation.
 
         See the detail of parameters at
         Phonopy.init_dynamic_structure_factor().
+
+        Returns
+        -------
+        DynamicStructureFactor
+            The calculated dynamic structure factors. The same object
+            is also accessible through the
+            ``dynamic_structure_factor`` property.
 
         """
         self.init_dynamic_structure_factor(
@@ -3898,46 +3841,38 @@ class Phonopy:
             freq_min=freq_min,
             freq_max=freq_max,
         )
+        assert self._dynamic_structure_factor is not None
         self._dynamic_structure_factor.run()
+        return self._dynamic_structure_factor
 
-    def set_dynamic_structure_factor(
+    def get_dynamic_structure_factor(
         self,
-        Qpoints,
-        T,
-        atomic_form_factor_func=None,
-        scattering_lengths=None,
-        freq_min=None,
-        freq_max=None,
-        run_immediately=True,
-    ):
-        """Run dynamic structure factor calculation."""
+    ) -> tuple[NDArray[np.double], NDArray[np.double]]:
+        """Return dynamic structure factors.
+
+        .. deprecated::
+            Use the ``qpoints`` and ``dynamic_structure_factors``
+            attributes of the ``DynamicStructureFactor`` object
+            returned by ``run_dynamic_structure_factor()`` (or of the
+            ``dynamic_structure_factor`` property) instead.
+
+        """
+        # REMOVE-AT-V5
         warnings.warn(
-            "Phonopy.set_dynamic_structure_factor() is deprecated. "
-            "Use Phonopy.run_dynamic_structure_factor()",
+            "get_dynamic_structure_factor() is deprecated. Use the qpoints "
+            "and dynamic_structure_factors attributes of the "
+            "DynamicStructureFactor object returned by "
+            "run_dynamic_structure_factor() or of the "
+            "dynamic_structure_factor property.",
             DeprecationWarning,
             stacklevel=2,
         )
-        if run_immediately:
-            self.run_dynamic_structure_factor(
-                Qpoints,
-                T,
-                atomic_form_factor_func=atomic_form_factor_func,
-                scattering_lengths=scattering_lengths,
-                freq_min=freq_min,
-                freq_max=freq_max,
+        if self._dynamic_structure_factor is None:
+            msg = (
+                "run_dynamic_structure_factor has to be done before "
+                "getting dynamic structure factor."
             )
-        else:
-            self.init_dynamic_structure_factor(
-                Qpoints,
-                T,
-                atomic_form_factor_func=atomic_form_factor_func,
-                scattering_lengths=scattering_lengths,
-                freq_min=freq_min,
-                freq_max=freq_max,
-            )
-
-    def get_dynamic_structure_factor(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return dynamic structure factors."""
+            raise RuntimeError(msg)
         return (
             self._dynamic_structure_factor.qpoints,
             self._dynamic_structure_factor.dynamic_structure_factors,
@@ -3945,27 +3880,37 @@ class Phonopy:
 
     def init_random_displacements(
         self,
-        dist_func: Optional[str] = None,
-        cutoff_frequency: Optional[float] = None,
-        max_distance: Optional[float] = None,
+        dist_func: Literal["quantum", "classical"] | None = None,
+        cutoff_frequency: float | None = None,
+        max_distance: float | None = None,
+        sampling_matrix: Literal["symmetric", "eigenvector"] | None = None,
     ) -> None:
         """Initialize random displacements at finite temperature.
 
+        Parameters
+        ----------
         dist_func : str or None, optional
-            Harmonic oscillator distribution function either by 'quantum'
-            or 'classical'. Default is None, corresponding to 'quantum'.
-            Default is None.
+            Harmonic oscillator distribution function: either
+            ``'quantum'`` or ``'classical'``. Default is None,
+            corresponding to ``'quantum'``.
         cutoff_frequency : float or None
-            Phonon frequency in THz below that phonons are ignored
-            to generate random displacements. Default is None.
+            Phonon frequency in THz below which phonons are ignored when
+            generating random displacements. Default is None.
         max_distance : float or None, optional
             In random displacements generation from canonical ensemble of
             harmonic phonons, displacements larger than max distance are
-            renormalized to the max distance, i.e., a disptalcement d is shorten
-            by d -> d / |d| * max_distance if |d| > max_distance.
+            renormalized to the max distance, i.e., a displacement ``d``
+            is shortened by ``d -> d / norm(d) * max_distance`` if
+            ``norm(d) > max_distance``.
+        sampling_matrix : str or None, optional
+            Either ``'symmetric'`` or ``'eigenvector'``; see
+            :class:`~phonopy.phonon.random_displacements.RandomDisplacements`.
+            Default is None, corresponding to ``'symmetric'``.
 
         """
-        import phonopy._phonopy as phonoc
+        if self._force_constants is None:
+            msg = "Force constants have not yet been set."
+            raise RuntimeError(msg)
 
         self._random_displacements = RandomDisplacements(
             self._supercell,
@@ -3974,8 +3919,9 @@ class Phonopy:
             dist_func=dist_func,
             cutoff_frequency=cutoff_frequency,
             max_distance=max_distance,
-            factor=self._factor,
-            use_openmp=phonoc.use_openmp(),
+            factor=self._unit_conversion_factor,
+            use_openmp=c_use_openmp(),
+            sampling_matrix=sampling_matrix,
         )
 
     def get_random_displacements_at_temperature(
@@ -3983,18 +3929,30 @@ class Phonopy:
         temperature: float,
         number_of_snapshots: int,
         is_plusminus: bool = False,
-        random_seed: Optional[int] = None,
+        random_seed: int | None = None,
+        first_snapshot: int = 0,
     ) -> np.ndarray:
         """Generate random displacements from phonon structure.
 
-        Some more details are written at generate_displacements.
+        See :meth:`generate_displacements` for related details.
 
+        Parameters
+        ----------
         temperature : float
-            Temperature.
+            Temperature in K.
         number_of_snapshots : int
-            Number of snapshots with random displacements created.
-        random_seed : 32bit unsigned int or None, optional
-            Random seed. Default is None
+            Number of snapshots with random displacements to create.
+        is_plusminus : bool, optional
+            If True, concatenate the displacements with their
+            opposites, doubling the number of snapshots. Default is
+            False.
+        random_seed : 32-bit unsigned int or None, optional
+            Random seed. Default is None.
+        first_snapshot : int, optional
+            Index of the first snapshot. With a seed, snapshot *i* depends on
+            the seed and on *i* alone, so an ensemble can be extended or
+            generated in blocks without changing the snapshots already in it.
+            See :meth:`RandomDisplacements.run`. Default is 0.
 
         """
         if self._random_displacements is None:
@@ -4006,10 +3964,12 @@ class Phonopy:
             temperature,
             number_of_snapshots=number_of_snapshots,
             random_seed=random_seed,
+            first_snapshot=first_snapshot,
         )
-        units = get_default_physical_units(self._calculator)
+        units = get_calculator_physical_units(self._calculator)
+        assert self._random_displacements.u is not None
         d = np.array(
-            self._random_displacements.u / units["distance_to_A"],
+            self._random_displacements.u / units.distance_to_A,
             dtype="double",
             order="C",
         )
@@ -4022,35 +3982,51 @@ class Phonopy:
         return d
 
     def save(
-        self, filename="phonopy_params.yaml", settings=None, hdf5_settings=None
-    ) -> None:
+        self,
+        filename: str | os.PathLike = "phonopy_params.yaml",
+        settings: dict | None = None,
+        hdf5_settings: dict | None = None,
+        compression: str | bool = False,
+    ) -> str:
         """Save phonopy parameters into file.
 
         Parameters
         ----------
-        filename: str, optional
-            File name. Default is "phonopy_params.yaml"
-        settings: dict, optional
-            It is described which parameters are written out. Only the
-            settings expected to be updated from the following default
-            settings are needed to be set in the dictionary.  The
-            possible parameters and their default settings are:
+        filename : str, optional
+            File name. Default is ``"phonopy_params.yaml"``.
+        settings : dict, optional
+            Selects which parameters are written out. Only the entries
+            to be changed from the defaults need to be set. The
+            available parameters and their default settings are::
+
                 {'force_sets': True,
                  'displacements': True,
                  'force_constants': False,
                  'born_effective_charge': True,
                  'dielectric_constant': True}
-            This default settings are updated by {'force_constants': True}
-            when dataset is None and force_constants is not None unless
-            {'force_constants': False} is specified.
-        hdf5_settings: dict, optional (To be implemented)
-            Force constants and force_sets are stored in hdf5 file when
-            they are activated in the dict. The dict has the following keys.
-            The default filename is the filename of yaml file where '.yaml' is
-            replaced by '.hdf5'.
-                'filename' : str
-                'force_constants': bool (default=False)
-                'force_sets': bool (default=False)
+
+            The default settings are updated by ``{'force_constants': True}``
+            when ``dataset`` is None and ``force_constants`` is not None,
+            unless ``{'force_constants': False}`` is specified explicitly.
+        hdf5_settings : dict, optional (to be implemented)
+            Force constants and force sets are stored in an HDF5 file when
+            activated in the dict. The default filename is the filename of
+            the yaml file with ``.yaml`` replaced by ``.hdf5``. Keys::
+
+                {'filename': str,
+                 'force_constants': bool (default=False),
+                 'force_sets': bool (default=False)}
+
+        compression : bool or str
+            If True, the ``phonopy_params.yaml`` like file is compressed
+            by xz. When ``compression == 'xz'``, the file is compressed
+            by xz. Default is False.
+
+        Returns
+        -------
+        str
+            File name of the saved ``phonopy_params.yaml`` like file
+            (with an ``.xz`` suffix if compressed).
 
         """
         if hdf5_settings is not None:
@@ -4065,76 +4041,143 @@ class Phonopy:
             pass
         elif not forces_in_dataset(self.dataset) and self.force_constants is not None:
             _settings.update({"force_constants": True})
-        phpy_yaml = PhonopyYaml(settings=_settings)
-        phpy_yaml.set_phonon_info(self)
-        with open(filename, "w") as w:
-            w.write(str(phpy_yaml))
+        phpy_yaml = self.to_phonopy_yaml(settings=_settings)
 
-    def ph2ph(self, supercell_matrix, with_nac=False) -> Phonopy:
-        """Transform force constants in Phonopy class instance to other shape.
+        if compression == "xz" or compression is True:
+            out_filename = f"{filename}.xz"
+            with lzma.open(f"{out_filename}", "wt") as w:
+                w.write(str(phpy_yaml))
+        else:
+            with open(filename, "w") as w:
+                out_filename = str(filename)
+                w.write(str(phpy_yaml))
 
-        Fourier interpolation of force constants is performed. This Phonopy
-        class instance has to have force constants in it. Returned init
-        parameters of this Phonopy class instance are copied to returned Phonopy
-        class instance.
+        return out_filename
 
-        For example, if self._supercell_matrix is [2, 2, 2] and given
-        supercell_matrix is [4, 4, 4], the former force constants are Fourier
-        interpolated sampling at the commensurate points of the supercell of
-        the latter and new Phonopy class instance with the Fourier
-        interpolated force constants is returned.
+    def ph2ph(
+        self,
+        supercell_matrix: Sequence[Sequence[int]] | NDArray[np.int64],
+        with_nac: bool = False,
+    ) -> Phonopy:
+        """Transform force constants in this Phonopy instance to another shape.
+
+        Force constants are Fourier-interpolated. This Phonopy instance
+        must already hold force constants. The init parameters of this
+        instance are copied to the returned instance.
+
+        For example, if the current ``supercell_matrix`` is ``[2, 2, 2]``
+        and the given ``supercell_matrix`` is ``[4, 4, 4]``, the
+        existing force constants are Fourier-interpolated by sampling at
+        the commensurate points of the latter supercell, and a new
+        Phonopy instance carrying the interpolated force constants is
+        returned.
 
         Parameters
         ----------
         supercell_matrix : array_like
-            This specifies array shape of the force constants.
+            Specifies the shape of the new force constants.
         with_nac : bool, optional
-            Non-analytical term correction (NAC) is used under the Fourier
-            interpolation, i.e., dynamical matricies at commensurate points
-            are computed with NAC, then they are Fourier transform back to
-            force constants of supercell_matrix. NAC parameters are not
-            copied to returned Phonopy class instance.
+            Use non-analytical term correction (NAC) under the Fourier
+            interpolation: dynamical matrices at commensurate points
+            are computed with NAC, then Fourier-transformed back to
+            force constants of the requested ``supercell_matrix``. NAC
+            parameters are not copied to the returned Phonopy instance.
 
         Returns
         -------
-        ph : Phonopy
-            Phonopy class instance with init parameters of this Phonopy class
-            instance and transformed force constants of `supercell_matrix`.
+        Phonopy
+            Phonopy instance carrying the init parameters of this
+            instance and the transformed force constants for the given
+            ``supercell_matrix``.
 
         """
         if self._force_constants is None:
             raise RuntimeError("Force constants are not prepared.")
 
-        import phonopy._phonopy as phonoc
-
         fc_shape = self._force_constants.shape
-        ph_copy = self._copy()
+        ph_copy = self._replicate()
         ph_copy.force_constants = self._force_constants
 
         if with_nac and self._nac_params is not None:
             ph_copy.nac_params = self._nac_params
 
-        ph = self._copy(supercell_matrix)
+        ph = self._replicate(supercell_matrix)
         assert isclose(ph.primitive, ph_copy.primitive)
         d2f = DynmatToForceConstants(
             ph.primitive,
             ph.supercell,
             is_full_fc=(fc_shape[0] == fc_shape[1]),
-            use_openmp=phonoc.use_openmp(),
+            use_openmp=c_use_openmp(),
+            lang=self._lang,
         )
         ph_copy.run_qpoints(d2f.commensurate_points, with_dynamical_matrices=True)
-        ph_dict = ph_copy.get_qpoints_dict()
-        d2f.dynamical_matrices = ph_dict["dynamical_matrices"]
+        assert ph_copy.qpoints is not None
+        assert ph_copy.qpoints.dynamical_matrices is not None
+        d2f.dynamical_matrices = ph_copy.qpoints.dynamical_matrices
         d2f.run()
         ph.force_constants = d2f.force_constants
 
         return ph
 
+    def replicate(self, log_level: int | None = None) -> Phonopy:
+        """Return a new instance constructed with the same init parameters.
+
+        Notes
+        -----
+        The returned instance is constructed with the same init
+        parameters as this one, but internal state such as force
+        constants, NAC parameters, MLP, etc. is **not** carried over.
+        Supercell, primitive cell, and symmetry are recomputed.
+
+        Returns
+        -------
+        Phonopy
+            New Phonopy instance.
+
+        """
+        return self._replicate(log_level=log_level)
+
+    def copy(self, log_level: int | None = None) -> Phonopy:
+        """Return a new instance constructed with the same init parameters.
+
+        Deprecated. Use :meth:`replicate` instead. Despite its name,
+        this method does not copy internal state such as force
+        constants and NAC parameters.
+
+        """
+        # REMOVE-AT-V5
+        warnings.warn(
+            "Phonopy.copy is deprecated. Use Phonopy.replicate instead. "
+            "Note that neither method carries over internal state such "
+            "as force constants and NAC parameters.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.replicate(log_level=log_level)
+
+    def to_phonopy_yaml(
+        self, configuration: dict | None = None, settings: dict | None = None
+    ) -> PhonopyYaml:
+        """Return PhonopyYaml class instance with this data."""
+        if self._unit_conversion_factor_overridden:
+            phpy_yaml = PhonopyYaml(configuration=configuration, settings=settings)
+        else:
+            units = get_calculator_physical_units(self.calculator)
+            phpy_yaml = PhonopyYaml(
+                configuration=configuration, physical_units=units, settings=settings
+            )
+        set_data_to_phonopy_yaml(phpy_yaml, self)
+        return phpy_yaml
+
     ###################
     # private methods #
     ###################
-    def _copy(self, supercell_matrix=None) -> Phonopy:
-        """Copy this Phonopy class instance with init parameters.
+    def _replicate(
+        self,
+        supercell_matrix: Sequence[Sequence[int]] | NDArray[np.int64] | None = None,
+        log_level: int | None = None,
+    ) -> Phonopy:
+        """Construct a new instance with the same init parameters.
 
         Parameters
         ----------
@@ -4145,74 +4188,91 @@ class Phonopy:
         Returns
         -------
         ph : Phonopy
-            Copied phonopy class instace.
+            New Phonopy class instance.
 
         """
         if supercell_matrix is None:
             smat = self._supercell_matrix
         else:
             smat = supercell_matrix
-        return Phonopy(
-            self._unitcell,
+        if log_level is not None:
+            _log_level = log_level
+        else:
+            _log_level = self._log_level
+        ph = Phonopy(
+            self._unitcell
+            if self._unmerged_unitcell is None
+            else self._unmerged_unitcell,
             supercell_matrix=smat,
             primitive_matrix=self._primitive_matrix,
-            factor=self._factor,
-            frequency_scale_factor=self._frequency_scale_factor,
-            dynamical_matrix_decimals=self._dynamical_matrix_decimals,
-            force_constants_decimals=self._force_constants_decimals,
-            group_velocity_delta_q=self._gv_delta_q,
             symprec=self._symprec,
             is_symmetry=self._is_symmetry,
-            store_dense_svecs=self._store_dense_svecs,
+            distinguish_symbol_index=self._distinguish_symbol_index,
+            use_SNF_supercell=self._use_SNF_supercell,
             calculator=self._calculator,
-            log_level=self._log_level,
+            log_level=_log_level,
+            lang=self._lang,
+            site_mixture_scheme=self._site_mixture_scheme,
         )
+        ph._gv_delta_q = self._gv_delta_q  # REMOVE-AT-V5
+        ph._hermitianize_dynamical_matrix = (  # REMOVE-AT-V5
+            self._hermitianize_dynamical_matrix
+        )
+        if self._unit_conversion_factor_overridden:
+            ph.unit_conversion_factor = self._unit_conversion_factor
+        return ph
 
     def _run_force_constants_from_forces(
         self,
-        distributed_atom_list=None,
-        fc_calculator=None,
-        fc_calculator_options=None,
-        decimals=None,
+        is_compact_fc: bool = False,
+        fc_calculator: Literal["traditional", "symfc", "alm"] | None = None,
+        fc_calculator_options: str | None = None,
+        decimals: int | None = None,
+        log_level: int = 0,
     ) -> None:
-        if self._dataset is not None:
-            if fc_calculator is not None:
-                disps, forces = get_displacements_and_forces(self._dataset)
-                self._force_constants = get_fc2(
-                    self._supercell,
-                    self._primitive,
-                    disps,
-                    forces,
-                    fc_calculator=fc_calculator,
-                    fc_calculator_options=fc_calculator_options,
-                    atom_list=distributed_atom_list,
-                    symmetry=self._symmetry,
-                    symprec=self._symprec,
-                    log_level=self._log_level,
-                )
-            else:
-                if "displacements" in self._dataset:
-                    lines = [
-                        "Type-II dataset for displacements and forces was "
-                        "given. Setting fc_calculator",
-                        "(external force constants calculator) is required "
-                        "to produce force constants.",
-                    ]
-                    raise RuntimeError("\n".join(lines))
-                self._force_constants = get_phonopy_fc2(
-                    self._supercell,
-                    self._symmetry,
-                    self._dataset,
-                    atom_list=distributed_atom_list,
-                    primitive=self._primitive,
-                    decimals=decimals,
-                )
+        if self._dataset is None:
+            return None
+
+        # For mixed-species (site-mixture) supercells, the stored dataset
+        # carries raw per-constituent forces shape (..., n_expanded, 3).
+        # Reduce them to per-site forces here so the existing FC
+        # calculator path remains unchanged. The raw forces in
+        # ``self._dataset`` are kept intact. Reduction convention is
+        # picked from the calculator: VASP uses a plain sum because its
+        # vasprun.xml forces already carry the mixture weight factor.
+        dataset_for_fc = self._dataset
+        if self._unmerged_supercell is not None:
+            assert self._unmerged_site_indices is not None
+            dataset_for_fc = _reduce_dataset_forces_to_sites(
+                self._dataset,
+                self._unmerged_supercell,
+                self._unmerged_site_indices,
+                mode=_mixture_reduce_mode_for_calculator(self._calculator),
+            )
+        # With the split scheme of site mixture, cells of weighted species use
+        # the ordinary finite-difference path: the raw VASP forces and real
+        # displacements give the symmetric force constants G that satisfy
+        # the ordinary sum rule, so the standard symmetrizer applies. The
+        # concentration weights x do not enter the force constants.
+
+        self._force_constants = get_fc2(
+            self._supercell,
+            dataset_for_fc,
+            primitive=self._primitive,
+            fc_calculator=fc_calculator,
+            fc_calculator_options=fc_calculator_options,
+            is_compact_fc=is_compact_fc,
+            symmetry=self._symmetry,
+            log_level=log_level,
+            lang=self._lang,
+        )
+        if decimals:
+            self._force_constants = self._force_constants.round(decimals=decimals)
 
     def _set_dynamical_matrix(self) -> None:
-        import phonopy._phonopy as phonoc
-
         self._dynamical_matrix = None
 
+        nac_params: NacParams | None
         if self._is_symmetry and self._nac_params is not None:
             if len(self._nac_params["born"]) != len(self._primitive):
                 raise ValueError(
@@ -4224,6 +4284,7 @@ class Phonopy:
                 self._nac_params["dielectric"],
                 self._primitive,
                 symprec=self._symprec,
+                lang=self._lang,
             )
             nac_params = self._nac_params.copy()
             nac_params.update({"born": borns, "dielectric": epsilon})
@@ -4240,45 +4301,61 @@ class Phonopy:
             self._force_constants,
             self._supercell,
             self._primitive,
-            nac_params,
-            self._frequency_scale_factor,
-            self._dynamical_matrix_decimals,
+            nac_params=nac_params,
+            hermitianize=self._hermitianize_dynamical_matrix,  # REMOVE-AT-V5
             log_level=self._log_level,
-            use_openmp=phonoc.use_openmp(),
+            use_openmp=c_use_openmp(),
+            lang=self._lang,
         )
         # DynamialMatrix instance transforms force constants in correct
         # type of numpy array.
         self._force_constants = self._dynamical_matrix.force_constants
 
-        if self._group_velocity is not None:
-            self._set_group_velocity()
+    def _invalidate_derived(
+        self, level: Literal["dataset_inputs", "dm_inputs", "factor"]
+    ) -> None:
+        """Clear derived state after an input mutation.
+
+        Levels cascade:
+
+        - "dataset_inputs" clears force constants, then behaves as
+          "dm_inputs".
+        - "dm_inputs" clears the dynamical matrix and everything
+          derived from it.
+        - "factor" preserves the dynamical matrix (it does not depend
+          on the unit conversion factor) but clears group velocity and
+          all analyses.
+
+        """
+        if level == "dataset_inputs":
+            self._force_constants = None
+        if level in ("dataset_inputs", "dm_inputs"):
+            self._dynamical_matrix = None
+        self._group_velocity = None
+        self._band_structure = None
+        self._mesh = None
+        self._total_dos = None
+        self._pdos = None
+        self._pam_dos = None
+        self._thermal_properties = None
+        self._thermal_displacements = None
+        self._thermal_displacement_matrices = None
+        self._moment = None
+        self._dynamic_structure_factor = None
+        self._qpoints = None
+        self._modulation = None
+        self._irreps = None
+        self._random_displacements = None
 
     def _set_group_velocity(self) -> None:
         if self._dynamical_matrix is None:
             raise RuntimeError("Dynamical matrix has not yet built.")
 
-        if (
-            isinstance(self._dynamical_matrix, DynamicalMatrixGL)
-            and self._gv_delta_q is None
-        ):
-            if self._log_level:
-                msg = "Group velocity calculation:\n"
-                text = (
-                    "Analytical derivative of dynamical matrix is not "
-                    "implemented for NAC by Gonze et al. Instead "
-                    "numerical derivative of it is used with dq=%.1e "
-                    "for group velocity calculation." % GroupVelocity.Default_q_length
-                )
-                msg += textwrap.fill(
-                    text, initial_indent="  ", subsequent_indent="  ", width=70
-                )
-                print(msg)
-
         self._group_velocity = GroupVelocity(
             self._dynamical_matrix,
-            q_length=self._gv_delta_q,
+            q_length=self._gv_delta_q,  # REMOVE-AT-V5
             symmetry=self._primitive_symmetry,
-            frequency_factor_to_THz=self._factor,
+            frequency_factor_to_THz=self._unit_conversion_factor,
         )
 
     def _search_symmetry(self) -> None:
@@ -4287,19 +4364,27 @@ class Phonopy:
             self._symprec,
             self._is_symmetry,
             s2p_map=self._primitive.s2p_map,
+            lang=self._lang,
+            distinguish_symbol_index=self._distinguish_symbol_index,
         )
 
     def _search_primitive_symmetry(self) -> None:
         self._primitive_symmetry = Symmetry(
-            self._primitive, self._symprec, self._is_symmetry
+            self._primitive,
+            self._symprec,
+            self._is_symmetry,
+            lang=self._lang,
+            distinguish_symbol_index=self._distinguish_symbol_index,
         )
 
         if len(self._symmetry.pointgroup_operations) != len(
             self._primitive_symmetry.pointgroup_operations
         ):
-            print(
+            warnings.warn(
                 "Warning: Point group symmetries of supercell and primitive"
-                "cell are different."
+                "cell are different.",
+                UserWarning,
+                stacklevel=2,
             )
 
     def _build_supercell(self) -> None:
@@ -4309,29 +4394,63 @@ class Phonopy:
             is_old_style=(not self._use_SNF_supercell),
             symprec=self._symprec,
         )
+        if self._unmerged_unitcell is None:
+            return
+
+        self._unmerged_supercell = get_supercell(
+            self._unmerged_unitcell,
+            self._supercell_matrix,
+            is_old_style=(not self._use_SNF_supercell),
+            symprec=self._symprec,
+        )
+        sites, self._unmerged_site_indices = merge_weighted_species(
+            self._unmerged_supercell, symprec=self._symprec
+        )
+        # Sites of unmerged supercell have to be those of supercell in order.
+        diff = sites.scaled_positions - self._supercell.scaled_positions
+        diff -= np.rint(diff)
+        if len(sites) != len(self._supercell) or (np.abs(diff) > self._symprec).any():
+            raise RuntimeError(
+                "Sites of the unmerged supercell do not match those of the supercell."
+            )
 
     def _build_supercells_with_displacements(self) -> None:
-        all_positions = []
+        """Build supercells with displacements.
+
+        With the merge scheme of site mixture, the displacement of a site is
+        given to its atoms.
+
+        """
+        assert self._dataset is not None
         if "first_atoms" in self._dataset:  # type-1
-            for disp in self._dataset["first_atoms"]:
-                positions = self._supercell.positions
-                positions[disp["number"]] += disp["displacement"]
-                all_positions.append(positions)
+            first_atoms = self._dataset["first_atoms"]
+            all_disps = np.zeros(
+                (len(first_atoms), len(self._supercell), 3), dtype="double"
+            )
+            for i, disp in enumerate(first_atoms):
+                all_disps[i, disp["number"]] = disp["displacement"]
         elif "displacements" in self._dataset:
-            for disp in self._dataset["displacements"]:
-                all_positions.append(self._supercell.positions + disp)
+            all_disps = self._dataset["displacements"]
         else:
             raise RuntimeError("displacement_dataset is not set.")
 
+        if self._unmerged_supercell is None:
+            cell = self._supercell
+        else:
+            cell = self._unmerged_supercell
+        # Displacements are generated for the sites of the merged supercell.
+        if self._unmerged_site_indices is not None:
+            all_disps = all_disps[:, self._unmerged_site_indices]
         supercells = []
-        for positions in all_positions:
+        for disps in all_disps:
             supercells.append(
                 PhonopyAtoms(
-                    symbols=self._supercell.symbols,
-                    masses=self._supercell.masses,
-                    magnetic_moments=self._supercell.magnetic_moments,
-                    positions=positions,
-                    cell=self._supercell.cell,
+                    species_table=cell.species_table,
+                    species_ids=cell.species_ids,
+                    masses=cell.masses,
+                    magnetic_moments=cell.magnetic_moments,
+                    positions=cell.positions + disps,
+                    cell=cell.cell,
                 )
             )
         self._supercells_with_displacements = supercells
@@ -4348,49 +4467,41 @@ class Phonopy:
 
         """
         inv_supercell_matrix = np.linalg.inv(self._supercell_matrix)
-        if self._primitive_matrix is None:
-            trans_mat = inv_supercell_matrix
-        else:
-            trans_mat = np.dot(inv_supercell_matrix, self._primitive_matrix)
+        trans_mat = np.dot(inv_supercell_matrix, self._primitive_matrix)
 
         try:
             self._primitive = get_primitive(
                 self._supercell,
                 trans_mat,
                 self._symprec,
-                store_dense_svecs=self._store_dense_svecs,
+                lang=self._lang,
             )
+            if self._unmerged_supercell is not None:
+                self._unmerged_primitive = get_primitive(
+                    self._unmerged_supercell,
+                    trans_mat,
+                    self._symprec,
+                    lang=self._lang,
+                )
         except ValueError as exc:
             msg = (
-                "Creating primitive cell is failed. "
-                "PRIMITIVE_AXIS may be incorrectly specified."
+                "Creating the primitive cell failed. "
+                "PRIMITIVE_AXES (primitive_matrix) may be incorrectly specified."
             )
             raise RuntimeError(msg) from exc
 
-    def _set_primitive_matrix(
-        self, primitive_matrix
-    ) -> Optional[Union[str, np.ndarray]]:
-        pmat = get_primitive_matrix(primitive_matrix, symprec=self._symprec)
-        if isinstance(pmat, str) and pmat == "auto":
-            return guess_primitive_matrix(self._unitcell, symprec=self._symprec)
-        else:
-            return pmat
-
-    def _shape_supercell_matrix(self, smat) -> np.ndarray:
-        return shape_supercell_matrix(smat)
-
     def _get_forces_energies(
         self, target: Literal["forces", "supercell_energies"]
-    ) -> Optional[list]:
+    ) -> NDArray[np.double]:
         """Return forces and supercell energies.
 
         Return None if tagert data is not found.
 
         """
         if self._dataset is None:
-            return None
-        if target in self._dataset:  # type-2
-            return self._dataset[target]
+            raise RuntimeError("Displacement-force dataset is not set.")
+        if "displacements" in self._dataset and target in self._dataset:  # type-2
+            return self._dataset[target]  # type: ignore
         if "first_atoms" in self._dataset:  # type-1
             values = []
             for disp in self._dataset["first_atoms"]:
@@ -4402,20 +4513,29 @@ class Phonopy:
                         values.append(disp["supercell_energy"])
             if values:
                 return np.array(values, dtype="double", order="C")
-        return None
+        raise RuntimeError(f"{target} is not found in displacement-force dataset.")
 
     def _set_forces_energies(
-        self, values, target: Literal["forces", "supercell_energies"]
-    ):
+        self,
+        values: Sequence[float]
+        | NDArray[np.double]
+        | Sequence[NDArray[np.double]]
+        | Sequence[Sequence[Sequence[float]]],
+        target: Literal["forces", "supercell_energies"],
+    ) -> None:
+        assert self._dataset is not None
         if "first_atoms" in self._dataset:  # type-1
-            for disp, v in zip(self._dataset["first_atoms"], values):
+            for disp, val in zip(self._dataset["first_atoms"], values, strict=True):  # type: ignore
                 if target == "forces":
-                    disp[target] = np.array(v, dtype="double", order="C")
+                    disp[target] = np.array(val, dtype="double", order="C")
                 elif target == "supercell_energies":
-                    disp["supercell_energy"] = float(v)
+                    disp["supercell_energy"] = float(val)  # type: ignore
         elif "displacements" in self._dataset:  # type-2
             _values = np.array(values, dtype="double", order="C")
-            natom = len(self._supercell)
+            if self._unmerged_supercell is None:
+                natom = len(self._supercell)
+            else:
+                natom = len(self._unmerged_supercell)
             ndisps = len(self._dataset["displacements"])
             if target == "forces" and (
                 _values.ndim != 3 or _values.shape != (ndisps, natom, 3)
@@ -4427,3 +4547,103 @@ class Phonopy:
             self._dataset[target] = _values
         else:
             raise RuntimeError("Set of displacements is not available.")
+
+
+def _reduce_dataset_forces_to_sites(
+    dataset: DisplacementDataset,
+    unmerged_supercell: PhonopyAtoms,
+    site_indices: NDArray[np.int64],
+    mode: Literal["weighted_sum", "sum"] = "weighted_sum",
+) -> DisplacementDataset:
+    """Return a shallow-copied dataset with forces summed per site.
+
+    With ``mode="weighted_sum"``, forces are multiplied by the weights first.
+
+    """
+    natom = len(site_indices)
+    n_sites = int(site_indices.max()) + 1
+    if mode == "weighted_sum" and unmerged_supercell.mixture_weights is not None:
+        factors = unmerged_supercell.mixture_weights
+    else:
+        factors = np.ones(natom, dtype="double")
+
+    def _reduce(forces) -> NDArray[np.double]:
+        forces_arr = np.asarray(forces, dtype="double")
+        if forces_arr.shape[-2:] != (natom, 3):
+            raise RuntimeError(
+                f"Forces of shape {forces_arr.shape} do not match the {natom} atoms "
+                "of the unmerged supercell."
+            )
+        atom_major = np.moveaxis(forces_arr, -2, 0)
+        weighted = atom_major * factors.reshape((natom,) + (1,) * (atom_major.ndim - 1))
+        site_major = np.zeros((n_sites,) + atom_major.shape[1:], dtype="double")
+        np.add.at(site_major, site_indices, weighted)
+        return np.ascontiguousarray(np.moveaxis(site_major, 0, -2))
+
+    if "first_atoms" in dataset:
+        d1 = cast(Type1DisplacementDataset, dataset)
+        new_first_atoms = []
+        for entry in d1["first_atoms"]:
+            new_entry = dict(entry)
+            if "forces" in entry:
+                new_entry["forces"] = _reduce(entry["forces"])
+            new_first_atoms.append(new_entry)
+        new_dataset: dict = {"first_atoms": new_first_atoms, "natom": d1["natom"]}
+        return cast(DisplacementDataset, new_dataset)
+
+    d2 = cast(Type2DisplacementDataset, dataset)
+    new_dataset = dict(d2)
+    if "forces" in d2:
+        new_dataset["forces"] = _reduce(d2["forces"])
+    return cast(DisplacementDataset, new_dataset)
+
+
+def _mixture_reduce_mode_for_calculator(
+    calculator: str | None,
+) -> Literal["weighted_sum", "sum"]:
+    """Return the mixture-reduce convention appropriate for ``calculator``.
+
+    VASP folds the mixture weights into the SCF, so the per-row forces in
+    vasprun.xml already carry the weight factor: a plain sum across
+    constituents is correct. Other calculators have not yet been wired
+    for site-mixture; for them we default to the explicit weighted sum
+    so the per-site force matches the standard weighted-mixture expression.
+
+    """
+    if calculator is None or calculator == "vasp":
+        return "sum"
+    return "weighted_sum"
+
+
+def set_data_to_phonopy_yaml(phpy_yaml: PhonopyYaml, self: Phonopy) -> None:
+    """Set data to PhonopyYaml instance.
+
+    With the merge scheme of site mixture, the unmerged cells are written. This
+    is also used for objects of other classes (e.g., Phelel), which have no site
+    mixture scheme.
+
+    """
+    if isinstance(self, Phonopy) and self.unmerged_unitcell is not None:
+        assert self.unmerged_primitive is not None
+        assert self.unmerged_supercell is not None
+        unitcell = self.unmerged_unitcell
+        phpy_yaml.primitive = self.unmerged_primitive
+        phpy_yaml.supercell = self.unmerged_supercell
+    else:
+        unitcell = self.unitcell
+        phpy_yaml.primitive = self.primitive
+        phpy_yaml.supercell = self.supercell
+    phpy_yaml.unitcell = unitcell
+    if isinstance(self, Phonopy) and unitcell.has_weighted_species:
+        phpy_yaml.site_mixture_scheme = self.site_mixture_scheme
+    phpy_yaml.version = self.version
+    phpy_yaml.supercell_matrix = self.supercell_matrix
+    phpy_yaml.symmetry = self.symmetry
+    phpy_yaml.primitive_matrix = self.primitive_matrix
+    phpy_yaml.nac_params = self.nac_params
+    phpy_yaml.frequency_unit_conversion_factor = self.unit_conversion_factor
+    phpy_yaml.calculator = self.calculator
+    if self.force_constants is not None:
+        phpy_yaml.force_constants = self.force_constants
+    if self.dataset is not None:
+        phpy_yaml.dataset = self.dataset

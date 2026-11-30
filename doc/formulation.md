@@ -181,21 +181,41 @@ physical units at {ref}`physical_unit_conversion`. Phonon frequencies at general
 **q**-points with long-range dipole-dipole interaction are calculated by the
 method of Gonze _et al._ ({ref}`reference_dp_dp_NAC`).
 
-(thermal_properties_expressions)=
-## Thermodynamic properties
+(phonon_population)=
 
-### Phonon number
+## Phonon population
+
+The phonon population {math}`n_\nu(\mathbf{q},T)` of the mode with the wave
+vector {math}`\mathbf{q}` and the band index {math}`\nu` is given by
 
 ```{math}
-n = \frac{1}{\exp(\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B} T)-1}
+n_\nu(\mathbf{q},T) &=
+\frac{1}{\exp(\hbar\omega_\nu(\mathbf{q})/\mathrm{k_B}T)-1} \\
+&= \frac{\exp(-\hbar\omega_\nu(\mathbf{q})/\mathrm{k_B}T)}
+{1-\exp(-\hbar\omega_\nu(\mathbf{q})/\mathrm{k_B}T)},
 ```
+
+where _T_ is the temperature, and {math}`\mathrm{k_B}` is the Boltzmann
+constant. The last expression is the one phonopy evaluates. It contains
+{math}`\exp(-\hbar\omega_\nu(\mathbf{q})/\mathrm{k_B}T)`, which goes to zero at
+low temperature, instead of
+{math}`\exp(\hbar\omega_\nu(\mathbf{q})/\mathrm{k_B}T)`, which exceeds the
+largest floating-point number at low temperature. Phonopy calculates the
+population at every temperature above 0 K, including temperatures below 1 K. At
+{math}`T = 0` the population is zero.
+
+(thermal_properties_expressions)=
+## Thermodynamic properties
 
 ### Harmonic phonon energy
 
 ```{math}
 E = \sum_{\mathbf{q}\nu}\hbar\omega(\mathbf{q}\nu)\left[\frac{1}{2} +
-\frac{1}{\exp(\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B} T)-1}\right]
+n_\nu(\mathbf{q},T)\right],
 ```
+
+where {math}`n_\nu(\mathbf{q},T)` is the phonon population given in
+{ref}`phonon_population`.
 
 ### Constant volume heat capacity
 
@@ -204,7 +224,11 @@ C_V &= \left(\frac{\partial E}{\partial T} \right)_V \\
       &= \sum_{\mathbf{q}\nu} k_\mathrm{B}
    \left(\frac{\hbar\omega(\mathbf{q}\nu)}{k_\mathrm{B} T} \right)^2
    \frac{\exp(\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B}
-   T)}{[\exp(\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B} T)-1]^2}
+   T)}{[\exp(\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B} T)-1]^2} \\
+      &= \sum_{\mathbf{q}\nu} k_\mathrm{B}
+   \left(\frac{\hbar\omega(\mathbf{q}\nu)}{k_\mathrm{B} T} \right)^2
+   \frac{\exp(-\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B}
+   T)}{[1-\exp(-\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B} T)]^2}
 ```
 
 ### Partition function
@@ -231,8 +255,21 @@ S &= -\frac{\partial F}{\partial T} \\ &= \frac{1}{2T}
 \sum_{\mathbf{q}\nu} \hbar\omega(\mathbf{q}\nu)
 \coth(\hbar\omega(\mathbf{q}\nu)/2k_\mathrm{B}T)-k_\mathrm{B}
 \sum_{\mathbf{q}\nu}
-\ln\left[2\sinh(\hbar\omega(\mathbf{q}\nu)/2k_\mathrm{B}T)\right]
+\ln\left[2\sinh(\hbar\omega(\mathbf{q}\nu)/2k_\mathrm{B}T)\right] \\
+&= k_\mathrm{B} \sum_{\mathbf{q}\nu} \left[
+\frac{\hbar\omega(\mathbf{q}\nu)}{k_\mathrm{B} T}
+\frac{\exp(-\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B}
+T)}{1-\exp(-\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B} T)}
+- \ln\bigl[1-\exp(-\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B} T)\bigr]
+\right]
 ```
+
+The last expressions for {math}`C_V` and {math}`S` are the ones phonopy
+evaluates. They contain {math}`\exp(-\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B}
+T)`, which goes to zero at low temperature, instead of
+{math}`\exp(\hbar\omega(\mathbf{q}\nu)/k_\mathrm{B} T)`, which exceeds the
+largest floating-point number at low temperature and makes {math}`C_V` and
+{math}`S` undefined.
 
 (thermal_displacement)=
 
@@ -268,17 +305,10 @@ expectation value of the squared atomic displacement is calculated as,
 (1+2n_\nu(\mathbf{q},T))|e^\alpha_\nu(j,\mathbf{q})|^2,
 ```
 
-where {math}`n_\nu(\mathbf{q},T)` is the phonon population, which is give by,
-
-```{math}
-n_\nu(\mathbf{q},T) =
-\frac{1}{\exp(\hbar\omega_\nu(\mathbf{q})/\mathrm{k_B}T)-1},
-```
-
-where _T_ is the temperature, and {math}`\mathrm{k_B}` is the Boltzmann
-constant. The equation is calculated using the commutation relation of the
-creation and annihilation operators and the expectation values of the
-combination of the operations, e.g.,
+where {math}`n_\nu(\mathbf{q},T)` is the phonon population given in
+{ref}`phonon_population`. The equation is calculated using the commutation
+relation of the creation and annihilation operators and the expectation values
+of the combination of the operations, e.g.,
 
 ```{math}
 [ \hat{a}_\nu(\mathbf{q}), \hat{a}^\dagger_{\nu'}(\mathbf{q'}) ] &=
@@ -289,6 +319,17 @@ combination of the operations, e.g.,
 \langle|\hat{a}^\dagger_\nu(\mathbf{q})\hat{a}^\dagger_{\nu'}(\mathbf{q'})|\rangle
 &= 0.
 ```
+
+At {math}`T = 0` the population is zero, and only the zero-point term of the
+squared displacement remains.
+
+The population diverges as {math}`\omega_\nu(\mathbf{q})` goes to zero, and the
+squared displacement contains the factor
+{math}`1/\omega_\nu(\mathbf{q})` as well. The acoustic modes at
+{math}`\Gamma` have nearly zero frequencies, so they can make the squared
+displacement very large, also at temperatures below 1 K. To exclude these
+modes, use `EXCLUDE_GAMMA_ACOUSTIC` ({ref}`exclude_gamma_acoustic_tag`) or
+`FMIN` ({ref}`dos_fmin_fmax_tags`).
 
 (thermal_displacement_matrix)=
 
@@ -368,10 +409,81 @@ Phonopy calculates group velocity of phonon as follows:
 
 where the meanings of the variables are found at {ref}`formulations`.
 
+### Analytical derivative
+
+By default the dynamical-matrix derivative
+{math}`\partial D(\mathbf{q})/\partial\mathbf{q}` is evaluated analytically.
+The non-NAC and Wang-NAC paths use the real-space sum of force constants
+weighted by the position-derivative phase factor.  The Gonze-Lee NAC path
+adds the analytical reciprocal dipole-dipole derivative obtained by
+differentiating Eq. (51) of Togo _et al._, J. Phys.: Condens. Matter
+**35**, 353001 (2023) with respect to {math}`\mathbf{q}`.  The
+dipole-dipole part of the dynamical matrix itself is
+
+```{math}
+D^{\mathrm{DD}}_{\kappa\alpha,\kappa'\alpha'}(\mathbf{q})
+&= \frac{4\pi}{V_c}\frac{e^2}{4\pi\epsilon_0}
+   \frac{1}{\sqrt{m_\kappa m_{\kappa'}}}
+   \sum_{\beta\beta'} Z^{*}_{\kappa,\beta\alpha}\,
+                      Z^{*}_{\kappa',\beta'\alpha'}
+   \\
+&\quad \times \sum_{\mathbf{Q}=\mathbf{G}+\mathbf{q}}
+   \frac{Q_\beta Q_{\beta'}}{B(\mathbf{Q})}\,
+   e^{i\mathbf{G}\cdot(\mathbf{R}^{0}_{0\kappa}-\mathbf{R}^{0}_{0\kappa'})}\,
+   \exp\!\left(-\frac{B(\mathbf{Q})}{4\Lambda^{2}}\right).
+```
+
+The {math}`\mathbf{q}`-derivative acts on
+{math}`\mathbf{Q}=\mathbf{G}+\mathbf{q}` and gives
+
+```{math}
+\frac{\partial D^{\mathrm{DD}}_{\kappa\alpha,\kappa'\alpha'}(\mathbf{q})}
+     {\partial q_\mu}
+&= \frac{4\pi}{V_c}\frac{e^2}{4\pi\epsilon_0}
+   \frac{1}{\sqrt{m_\kappa m_{\kappa'}}}
+   \sum_{\beta\beta'} Z^{*}_{\kappa,\beta\alpha}\,
+                       Z^{*}_{\kappa',\beta'\alpha'}\,
+   e^{i\mathbf{G}\cdot(\mathbf{R}^{0}_{0\kappa}-\mathbf{R}^{0}_{0\kappa'})}
+   \\
+&\quad \times \sum_{\mathbf{Q}=\mathbf{G}+\mathbf{q}}
+   T_\mu(\mathbf{Q};\beta,\beta')\,
+   \exp\!\left(-\frac{B(\mathbf{Q})}{4\Lambda^{2}}\right),
+```
+
+where
+
+```{math}
+T_\mu(\mathbf{Q};\beta,\beta')
+= \frac{\delta_{\mu\beta}\,Q_{\beta'} + Q_\beta\,\delta_{\mu\beta'}}
+       {B(\mathbf{Q})}
+- Q_\beta Q_{\beta'}\,(\epsilon\mathbf{Q})_\mu\!\left(
+   \frac{2}{B(\mathbf{Q})^{2}}
+   + \frac{1}{2\Lambda^{2}\,B(\mathbf{Q})}
+\right),
+```
+
+with the abbreviations
+
+```{math}
+B(\mathbf{Q}) = \sum_{\gamma\gamma'} Q_\gamma\,\epsilon_{\gamma\gamma'}\,
+                                     Q_{\gamma'},
+\qquad
+(\epsilon\mathbf{Q})_\mu = \sum_{\gamma}\epsilon_{\mu\gamma}\,Q_\gamma.
+```
+
+The phase
+{math}`e^{i\mathbf{G}\cdot(\mathbf{R}^{0}_{0\kappa}-\mathbf{R}^{0}_{0\kappa'})}`
+depends on {math}`\mathbf{G}` only and is not differentiated.  The
+translational-invariance correction (Eq. (52) of the reference) is
+{math}`\mathbf{q}`-independent and contributes zero to the derivative,
+so the same expression holds for the NAC-corrected dynamical matrix.
+
 ### Finite difference method
 
-In the previous versions, group velocity was calculated using finite difference
-method:
+The finite-difference path is still available and is activated by `q_length`
+of `phonopy.phonon.group_velocity.GroupVelocity`, or by the `GV_DELTA_Q` tag
+or the `--gv_delta_q` option, which are deprecated and will be removed in
+phonopy v5:
 
 ```{math}
 \mathbf{v}_\mathrm{g}(\mathbf{q}\nu) =
@@ -383,16 +495,13 @@ method:
 \mathbf{q}}\biggl|\mathbf{e}(\mathbf{q}\nu)\right>.
 ```
 
-Group velocity calculation with the finite difference method is still able to be
-activated using `GV_DELTA_Q` tag or `--gv_delta_q` option.
 {math}`\Delta\mathbf{q} = (\Delta q_x, \Delta q_y, \Delta q_z)` is described in
-Cartesian coordinated in reciprocal space. In the implementation, central
+Cartesian coordinates in reciprocal space.  In the implementation, central
 difference is employed, and {math}`+\Delta q_\alpha` and
 {math}`-\Delta q_\alpha` are taken to calculate group velocity, where
 {math}`\alpha` is the Cartesian index in reciprocal space.
 {math}`\Delta q_\alpha` is specified in the unit of reciprocal space distance
- by `--gv_delta_q` option or
-`GV_DELTA_Q` tag.
+by `q_length`, the `--gv_delta_q` option or the `GV_DELTA_Q` tag.
 
 (physical_unit_conversion)=
 ## Physical unit conversion

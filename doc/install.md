@@ -15,9 +15,6 @@ installed using conda by
 % conda install -c conda-forge phonopy
 ```
 
-This phonopy's conda package is prepared and maintained by Paweł T. Jochym at
-conda-forge channel (please be aware that this is not a trivial job).
-
 ### Minimum steps to install and use phonopy via conda
 
 In the following procedure, conda's environment (see
@@ -47,22 +44,21 @@ To use this phonopy, entering this environment is necessary like below.
  | |_) | | | | (_) | | | | (_) || |_) | |_| |
  | .__/|_| |_|\___/|_| |_|\___(_) .__/ \__, |
  |_|                            |_|    |___/
-                                      2.12.0
+                                       4.1.0
 
-Python version 3.9.6
-Spglib version 1.16.2
+Rust backend (phonors) using rayon (10 threads).
+Running in phonopy.load mode.
+Python version 3.13.3
+Spglib version 2.7.0
 
 
-Supercell matrix (DIM or --dim) was not explicitly specified.
-By this reason, phonopy_yaml mode was invoked.
-But "phonopy_params.yaml", "phonopy_disp.yaml" and "phonopy.yaml" could not be found.
+Switched on phonopy-yaml mode.
+"phonopy_disp.yaml" or "phonopy.yaml" could not be found.
   ___ _ __ _ __ ___  _ __
  / _ \ '__| '__/ _ \| '__|
 |  __/ |  | | | (_) | |
  \___|_|  |_|  \___/|_|
 ```
-
-(install_from_source)=
 
 ## Using HDF5 on NFS mounted file system
 
@@ -73,34 +69,32 @@ In this case, setting the following environment variable may solve the problem:
 export HDF5_USE_FILE_LOCKING=FALSE
 ```
 
+(install_from_source)=
+
 ## Installation from source code
 
 ### System requirement
 
 The procedure to setup phonopy is explained in this section. It is supposed that
 phonopy is installed on the recent linux distribution like Ubuntu or Fedora with
-Python version 3.8 or later. Mac OS X users may use conda (conda-forge channel)
+Python version 3.11 or later. Mac OS X users may use conda (conda-forge channel)
 packages. Windows users should use conda (conda-forge channel) packages as well.
 
 Prepare the following Python libraries:
 
-- Python (>=3.8) and its header files
+- Python (>=3.11) and its header files
 - numpy (>=1.17)
 - matplotlib (>=2.2.2)
-- python-yaml (pyyaml >= 5.3)
-- python-h5py (h5py >= 3.0)
-- spglib (>=2.3)
+- python-yaml (pyyaml>=5.3)
+- python-h5py (h5py>=3.0)
+- scipy
+- spglib (>=2.5)
+- symfc (>=1.8)
+- phonors (Rust backend; installed automatically by `pip install phonopy`)
 
 It is recommended to install seekpath to plot phonon band structure:
 
 - seekpath
-- symfc
-
-Scipy is optional because most of features of phonopy can work without scipy,
-but scipy is needed for symfc and fitting to equations of states for
-quasi-harmonic phonon calculation.
-
-- scipy
 
 For the CP2K interface, the following package will be needed to install:
 
@@ -116,41 +110,27 @@ recommended to create conda's virtual environment by
 libraries is done as follows:
 
 ```bash
-% conda install -c conda-forge numpy scipy h5py pyyaml matplotlib-base seekpath symfc spglib
+% conda install -c conda-forge numpy scipy h5py pyyaml matplotlib-base seekpath symfc spglib phonors
 ```
 
-A libblas library installed can be chosen among `[openblas, mkl, blis, netlib]`.
-If specific one is expected, it is installed by (e.g. `openblas`)
-
-```
-% conda install -c conda-forge "libblas=*=*openblas"
-```
-
-If you need a compiler,
-
-```
-% conda install -c conda-forge c-compliler cxx-compiler cmake
-```
+Here `phonors` is the Rust backend, installed as a pre-built binary from conda;
+usually this is all that is needed. Only when a development version of `phonors`
+is required is it necessary to build `phonors` from source; see
+{ref}`rust_backend`.
 
 (install_setup_py)=
 
 ### Building using `pip install`
 
-If package installation is not possible or you want to compile with a special
-compiler or special options, phonopy is built using `pip install`. In this case,
-manual modification of `CMakeLists.txt` may be needed.
-
-Note that at version 2.26.0, the build system of phonopy was modernized.
-Nanobind, cmake, and scikit-build-core are used for the building. The receipt is
-written in `CMakeLists.txt` and `pyproject.toml`. The old `setup.py` was
-removed.
+phonopy can be installed from the source code with `pip install`, for example
+to use the development version on GitHub. phonopy is a pure Python package, and
+it is built with setuptools. No C/C++ compiler is needed.
 
 1. Get the source code from github
 
    ```bash
    % git clone https://github.com/phonopy/phonopy.git
    % cd phonopy
-   % git checkout master
    ```
 
 2. Run `pip install`
@@ -159,8 +139,77 @@ removed.
    % pip install . -vvv
    ```
 
-   The editable install (`pip install -e`) may not work depending on the
-   computer environment.
+   For development, the editable install (`pip install -e . -vvv`) can be used
+   instead.
+
+The computationally heavy parts of phonopy run in `phonors`, the Rust backend.
+`phonors` is a required dependency, and `pip install` installs it
+automatically. `pip install` does not build the C extension of phonopy. The C
+extension is needed only to use the legacy backend (`lang="C"` in the Python
+API or `--legacy-backend` on the command line). How to build it is described in
+{ref}`install_c_extension`. See {ref}`rust_backend` for the backends.
+
+(install_c_extension)=
+
+### Building the C extension
+
+The C extension of phonopy consists of the modules `phonopy._phonopy` and
+`phonopy._recgrid`. It is the legacy backend, and phonopy uses it only when
+`lang="C"` or `--legacy-backend` is given. Without the C extension, these
+options fall back to the Rust backend, and phonopy prints a message once.
+
+The C extension is built by hand with CMake. phonopy's tests on GitHub Actions
+build it with the same commands.
+
+1. Install a C/C++ compiler, CMake (3.20 or later) and nanobind (earlier than
+   2.10.0). With conda, they are installed by
+
+   ```bash
+   % conda install -c conda-forge c-compiler cxx-compiler cmake "nanobind<2.10"
+   ```
+
+2. Get the source code from github, and install phonopy as an editable
+   install:
+
+   ```bash
+   % git clone https://github.com/phonopy/phonopy.git
+   % cd phonopy
+   % pip install -e . -vvv
+   ```
+
+   The next step places the C extension in the `phonopy` directory of the
+   source code. An editable install loads phonopy from this directory, so the C
+   extension is found there. A normal install (`pip install .`) copies the
+   files of phonopy to `site-packages` when it is run. A C extension placed in
+   the source code after that is not found.
+
+3. Build the C extension, and place it in the `phonopy` directory:
+
+   ```bash
+   % cmake -S . -B build/cmake -DPython_EXECUTABLE=$(which python)
+   % cmake --build build/cmake
+   % cmake --install build/cmake --prefix .
+   ```
+
+   The first command configures the build in `build/cmake`, and the second
+   command compiles the C extension there. The third command copies the two
+   modules to the `phonopy` directory, for example as `phonopy/_phonopy.abi3.so`
+   and `phonopy/_recgrid.abi3.so` on Linux and macOS.
+
+   OpenMP is used when CMake finds it. To build the C extension without OpenMP,
+   add `-DPHONOPY_USE_OMP=OFF` to the first command.
+
+4. Check that the C extension is loaded:
+
+   ```bash
+   % python -c "import phonopy._phonopy, phonopy._recgrid"
+   ```
+
+   This command prints nothing when the C extension is found. It prints
+   `ModuleNotFoundError` when the C extension is not found.
+
+When the C source code in `c/` is changed, for example by `git pull`, run step
+3 again.
 
 (install_trouble_shooting)=
 
@@ -214,3 +263,15 @@ really need. Then logout from the current shell (terminal) and open new shell
 
 `LDSHARED="icc -shared"` may be of help. See this github issues,
 <https://github.com/phonopy/phonopy/issues/123>.
+
+### Missing or unknown CXX compiler
+
+When the C extension is built ({ref}`install_c_extension`), CMake errors may
+occur related to the CXX compiler.
+
+This can typically be resolved by ensuring your C++ compiler is updated, and
+that the CXX environment variable
+(<https://cmake.org/cmake/help/latest/envvar/CXX.html>) is set.
+
+See this GitHub issue:
+<https://github.com/phonopy/phonopy/issues/439>.

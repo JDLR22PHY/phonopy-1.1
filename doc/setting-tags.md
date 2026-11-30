@@ -2,6 +2,9 @@
 
 # Setting tags
 
+(configuration_file)=
+## Configuration file
+
 Most of the setting tags have respective command-line options
 ({ref}`command_options`). When both of equivalent command-line option and
 setting tag are set simultaneously, the command-line option supersedes the
@@ -9,7 +12,7 @@ setting tag. The configuration file is recommended to place at the first
 position for the mixed use of setting tags and command-line options, i.e.,
 
 ```bash
-% phonopy-load --config setting.conf [OPTIONS]
+% phonopy --config setting.conf [OPTIONS]
 ```
 
 For specifying real and reciprocal points, fractional values (e.g. `1/3`) are
@@ -55,7 +58,7 @@ vectors of {math}`\mathbf{a}_\mathrm{u}`, {math}`\mathbf{b}_\mathrm{u}`, and
 ```{math}
 ( \mathbf{a}_\mathrm{s} \; \mathbf{b}_\mathrm{s} \; \mathbf{c}_\mathrm{s} ) = (
 \mathbf{a}_\mathrm{u} \; \mathbf{b}_\mathrm{u} \; \mathbf{c}_\mathrm{u} )
-M_\mathrm{s}
+\mathrm{M}_\mathrm{s}
 ```
 
 Be careful that the axes in `POSCAR` is defined by three row vectors, i.e.,
@@ -114,6 +117,47 @@ the transformation matrix automatically. Since the choice of the primitive cell
 is arbitrary, it is recommended to use `PRIMITIVE_AXES = AUTO` to check if a
 possible transformation matrix exists or not.
 
+**Changed in v4.0** `PRIMITIVE_AXES = AUTO` is the default when
+`PRIMITIVE_AXES` is not specified.
+
+(primitive_axes_auto_magnetic)=
+#### Magnetic unit cells
+
+When the input unit cell has magnetic moments (see {ref}`magmom_tag`), the
+primitive cell is determined from the magnetic space group (MSG) detected by
+spglib. The behavior depends on the MSG type:
+
+- **Type-I, II, III** MSGs are handled using the so-called FSG (family
+  space group). The primitive cell is determined as in the non-magnetic
+  case and the input magnetic moments are preserved.
+- **Type-IV** MSGs are handled using the so-called XSG, the subgroup of
+  the MSG obtained by removing the anti-translations (lattice
+  translations combined with time reversal). The resulting primitive
+  cell preserves the input magnetic moments and may be larger than the
+  crystallographic primitive cell. A warning is emitted in this case.
+
+For example, antiferromagnetic bcc Cr (with moments `[1, -1]` on the two
+sites of the conventional cubic cell) is a Type-IV MSG: the body-center
+translation combined with time reversal is an anti-translation. The XSG is
+Pm-3m, so with `PRIMITIVE_AXES = AUTO` the primitive cell equals the
+2-atom input cubic cell and the antiferromagnetic ordering is preserved.
+
+If a smaller primitive cell that ignores the magnetic ordering is desired
+(for example, in `phonopy` run mode where force constants are known to
+respect the higher non-magnetic symmetry), pass the centring of the FSG
+explicitly, e.g. `PRIMITIVE_AXES = I` for the bcc Cr example above. Note
+that this discards the input magnetic moments in the primitive cell, so it
+must not be used with `phonopy-init` when generating displacements for
+force calculations.
+
+See the references below for the definitions of FSG, XSG, and the MSG
+types.
+
+<!-- TODO(togo): fill in the full citations for the two IUCr papers
+(IUCr codes ib5106 and ib5114). -->
+- [TODO: citation for IUCr ib5106]
+- [TODO: citation for IUCr ib5114]
+
 ### `ATOM_NAME`
 
 When a crystal structure format has no information about chemical symbols, this
@@ -153,11 +197,10 @@ MASS = 28.085 28.085 16.000 16.000 16.000 16.000
 Symmetry of spin such as magnetic moments is specified using this tag. The
 number of values has to be equal to the number of atoms, or its three times for
 non-collinear-like case, in **the input unit cell**, not the primitive cell or
-supercell. If this tag is used with `-d` option (`CREATE_DISPLACEMENTS` tag),
-`MAGMOM` file is created. This file contains the `MAGMOM` information of the
-supercell used for VASP. Unlike `MAGMOM` in VASP, `*` can not be used, i.e., all
-the values (the same number of times to the number of atoms in unit cell) have
-to be explicitly written.
+supercell. See also {ref}`primitive_axes_auto_magnetic` for how the primitive
+cell is determined when the input unit cell has magnetic moments. If this tag is
+used with `-d` option (`CREATE_DISPLACEMENTS` tag), `MAGMOM` file is created.
+This file contains the `MAGMOM` information of the supercell used for VASP.
 
 ```
 MAGMOM = 1.0 1.0 -1.0 -1.0
@@ -182,6 +225,16 @@ See {ref}`cell_filename_option`.
 
 (frequency_conversion_factor_tag)=
 ### `FREQUENCY_CONVERSION_FACTOR`
+
+**This tag was deprecated at v2.44.**
+
+```{note}
+For unsupported force calculators, displacement-force dataset with displacements
+in Angstrom and forces in eV/Angstrom should be prepared to obtain frequencies in
+THz.
+```
+
+The following is the old documentation of the `FREQUENCY_CONVERSION_FACTOR` tag.
 
 This tag should be used to convert the phonon frequency unit to THz because if
 the frequency unit is different from THz, derived values like thermal properties
@@ -256,10 +309,67 @@ RANDOM_DISPLACEMENTS = 20
 DISPLACEMENT_DISTANCE = 0.03
 ```
 
+When `AUTO` is specified, the number of supercells to be generated is estimated
+using symfc. The default estimated number is four times the minimum number
+required to solve the normal equation under symmetry considerations. When
+`DISPLACEMENT_DISTANCE_MAX` is also specified, the default number becomes eight
+times the minimum required number. These factors (4 or 8) can be changed by
+`RD_NUMBER_ESTIMATION_FACTOR`.
+
+(displacement_distance_max_tag)=
+### `DISPLACEMENT_DISTANCE_MAX`
+
+This is used along with `RANDOM_DISPLACEMENTS` but not with
+`RANDOM_DISPLACEMENT_TEMPERATURE`. The random displacements are generated with
+variation not only in direction, but also in distance, with distances randomly
+sampled uniformly between the values of `DISPLACEMENT_DISTANCE` and
+`DISPLACEMENT_DISTANCE_MAX`.
+
+One distance is drawn per supercell, so all atoms in a supercell share it. The
+draw is uniform over `[0, DISPLACEMENT_DISTANCE_MAX)` and is raised to
+`DISPLACEMENT_DISTANCE` when smaller, which piles the weight
+`DISPLACEMENT_DISTANCE / DISPLACEMENT_DISTANCE_MAX` exactly at
+`DISPLACEMENT_DISTANCE`. See `DISPLACEMENT_DISTANCE_PER_ATOM` for the per-atom
+draw.
+
+(displacement_distance_sampling_tag)=
+### `DISPLACEMENT_DISTANCE_SAMPLING`
+
+The unit the random displacement distance is drawn for, either `SUPERCELL`
+(default) or `ATOM`. This is used along with `DISPLACEMENT_DISTANCE_MAX` but
+not with `RANDOM_DISPLACEMENT_TEMPERATURE`, whose canonical ensemble already
+gives each atom its own displacement.
+
+With `ATOM` the random distance is drawn per atom instead of per supercell, so
+every supercell spans the whole amplitude range internally rather than sitting
+at one amplitude. The draw is uniform over
+`[DISPLACEMENT_DISTANCE, DISPLACEMENT_DISTANCE_MAX)` directly, with no weight
+piled up at `DISPLACEMENT_DISTANCE`.
+
+This is useful for building training data for a machine learning potential,
+where the amplitude diversity within each supercell matters more than the number
+of supercells.
+
+```
+CREATE_DISPLACEMENTS = .TRUE.
+DIM = 2 2 2
+RANDOM_DISPLACEMENTS = 100
+DISPLACEMENT_DISTANCE = 0.03
+DISPLACEMENT_DISTANCE_MAX = 1.5
+DISPLACEMENT_DISTANCE_SAMPLING = ATOM
+```
+
+(rd_number_estimation_factor_tag)=
+### `RD_NUMBER_ESTIMATION_FACTOR`
+
+The default factor to generate supercells with symfc using
+`RANDOM_DISPLACEMENTS=AUTO` is changed to this value. See the default factor in
+{ref}`random_displacements_tag`.
+
 (random_displacement_temperature_tag)=
 ### `RANDOM_DISPLACEMENT_TEMPERATURE`
 
-**New in v2.17** This invokes generation of random displacements at a
+This invokes generation of random displacements at a
 temperature specified by this tag. Collective displacements are randomly sampled
 from harmonic oscillator distribution functions of phonon modes. See more
 details at {ref}`random_displacements_at_temperatures`.
@@ -286,7 +396,7 @@ For example in `example/NaCl` directory,
 ```bash
 % mkdir rd && cd rd
 % cp ../FORCE_SETS
-% phonopy-load ../phonopy_disp.yaml --rd 1000 --rd-temperature 300
+% phonopy ../phonopy_disp.yaml --rd 1000 --rd-temperature 300
 ```
 
 See also {ref}`f_force_sets_option` for creating `FORCE_SETS` from a series of
@@ -300,7 +410,7 @@ respective forces, an external force constants calculator is necessary. See
 Displacements thus generated are sensitive to acoustic sum rule. Tiny phonon
 frequency at Gamma point due to violation of acoustic sum rule can induce very
 large displacements. Therefore, it is safer to use this feature with
-`FC_SYMMETRY = .TRUE.` (this is a default setting for `phonopy-load` command) or
+`FC_SYMMETRY = .TRUE.` (this is a default setting for `phonopy` command) or
 a force constants calculator (see {ref}`fc_calculator_tag`) that enforces
 acoustic sum rule. It is also possible to ignore phonons with frequencies below
 cutoff frequency specified by {ref}`cutoff_frequency_tags` tag. Phonon
@@ -381,6 +491,22 @@ BAND_CONNECTION = .TRUE.
 :scale: 25
 ```
 
+(band_const_interval_tag)=
+### `BAND_CONST_INTERVAL`
+
+When `BAND_CONST_INTERVAL = .TRUE.`, the number of q-points sampled in each band
+path segment is determined by the longest path segment, which uses the number
+specified by `BAND_POINTS`. This ensures similar distances between points across
+all segments. Consequently, the number of q-points in each band path segment is
+equal to or less than the value of `BAND_POINTS`. The default value is
+`.FALSE.`.
+
+```
+BAND = AUTO
+BAND_POINTS = 101
+BAND_CONST_INTERVAL = .TRUE.
+```
+
 (mesh_sampling_tags)=
 
 ## Mesh sampling tags
@@ -419,7 +545,7 @@ N_{\mathbf{a}^*} = \max[1, \mathrm{nint}(l|\mathbf{a}^*|)], \; N_{\mathbf{b}^*}
 \mathrm{nint}(l|\mathbf{c}^*|)],
 ```
 
-where {math}`l` is the value to be specified. With this, `GAMMA_CENTER` becomes
+where {math}`l` is the value to be specified. With this, `GAMMA_CENTER` is
 simply ignored, but `MP_SHIFT` works on top of the {math}`\Gamma` centred
 sampling mesh.
 
@@ -647,6 +773,11 @@ M_n^j(\omega_\text{min}, \omega_\text{max})
 d\omega} {\int_{\omega_\text{min}}^{\omega\_\text{max}} g^j(\omega) d\omega}.
 ```
 
+For each atom, the three Cartesian contributions to the PDOS are summed
+before normalizing the moment. This also applies when a frequency window is
+specified, so the atom-projected moment is independent of the Cartesian
+coordinate basis.
+
 {math}`\omega_\text{min}` and {math}`\omega_\text{max}` are specified :using
 ref:`dos_fmin_fmax_tags` tags. When these are not specified, the moments are
 computed with the range of {math}`\epsilon < \omega < \infty`, where
@@ -682,11 +813,13 @@ for it (see {ref}`calculator_interfaces`.)
 
 The calculated values are written into `thermal_properties.yaml`. The unit
 systems of free energy, heat capacity, and entropy are kJ/mol, J/K/mol, and
-J/K/mol, respectively, where 1 mol means {math}`\mathrm{N_A}\times` your input
-unit cell (not formula unit), i.e. you have to divide the value by number of
-formula unit in your unit cell by yourself. For example, in MgO (conventional)
-unit cell, if you want to compare with experimental results in kJ/mol, you have
-to divide the phonopy output by four.
+J/K/mol, respectively, where 1 mol means {math}`\mathrm{N_A}\times` the
+primitive cell defined by {ref}`primitive_axes_tag` but may not corresppond to
+{math}`\mathrm{N_A}\times` formula unit, i.e. you have to divide the value by
+number of formula unit in the primitive cell defined by
+{ref}`primitive_axes_tag` by yourself. For example, in MgO (conventional) unit
+cell, if you want to compare with experimental results in kJ/mol, you have to
+divide the phonopy output by four.
 
 ```
 TPROP = .TRUE.
@@ -736,6 +869,52 @@ shown as `num_modes:` and `num_integrated_modes:`, respectively.
 CUTOFF_FREQUENCY = 0.1
 ```
 
+(exclude_gamma_acoustic_tag)=
+### `EXCLUDE_GAMMA_ACOUSTIC`
+
+When this tag is `.TRUE.`, the three acoustic modes at {math}`\Gamma` are
+excluded from the sums of the thermal properties. The default is `.FALSE.`.
+
+The frequencies of the three acoustic modes at {math}`\Gamma` should be zero.
+The frequencies that phonopy computes for them are, however, small numbers of
+either sign, even after the force constants are symmetrized. Without this tag,
+these modes are treated like the other modes: a mode is included in the sums
+when its frequency is larger than `CUTOFF_FREQUENCY`. With the default
+`CUTOFF_FREQUENCY` of 0, which of the three acoustic modes are included depends
+on these small values, and so do the thermal properties.
+
+With this tag, phonopy takes the three modes at {math}`\Gamma` with the
+smallest {math}`|\nu|` as the acoustic modes and excludes them from the free
+energy, the entropy, the heat capacity and the zero-point energy. The
+frequencies written to `mesh.yaml` and used for the DOS stay as computed. A
+mesh that does not contain {math}`\Gamma` is not changed.
+
+Without this tag, phonopy prints a warning with the frequencies of the
+acoustic modes that entered the sums and their contribution to the free
+energy. When an acoustic frequency at {math}`\Gamma` is larger than 0.1 THz,
+phonopy prints a warning that the force constants do not satisfy
+translational invariance, whether or not this tag is set.
+
+```
+TPROP = .TRUE.
+EXCLUDE_GAMMA_ACOUSTIC = .TRUE.
+```
+
+This tag also applies to the thermal displacements (`TDISP`) and the thermal
+displacement matrices (`TDISPMAT`). In these sums, a mode is included when its
+frequency is larger than `FMIN`, whose default is also 0. The contribution of a
+mode increases as {math}`1/\nu^2` at temperatures where {math}`k_\text{B}T` is
+much larger than {math}`h\nu`. An acoustic mode at {math}`\Gamma` with a small
+positive frequency therefore makes the thermal displacements meaningless. The
+two warnings described above are printed only for the thermal properties. With
+this tag, the three acoustic modes at {math}`\Gamma` are excluded from the sums
+of the thermal displacements by the same rule as from the thermal properties.
+
+```
+TDISPMAT = .TRUE.
+EXCLUDE_GAMMA_ACOUSTIC = .TRUE.
+```
+
 (thermal_atomic_displacements_tags)=
 
 ## Thermal displacements
@@ -759,6 +938,11 @@ using very dense sampling mesh) are sampled to avoid divergence. `FMAX` tag
 where the phonons are considered in the summation. The projection is applied
 along arbitrary direction using `PROJECTION_DIRECTION` tag
 ({ref}`projection_direction_tag`).
+
+The three acoustic modes at {math}`\Gamma` can be excluded by
+`EXCLUDE_GAMMA_ACOUSTIC` ({ref}`exclude_gamma_acoustic_tag`) instead of `FMIN`.
+This tag excludes only these three modes. The modes with low frequencies at the
+other q-points stay in the summation.
 
 `TMAX`, `TMIN`, `TSTEP` tags are used to control temperature points at which the
 thermal displacements are calculated.
@@ -789,6 +973,11 @@ set when q-points at {math}`\Gamma` point or near {math}`\Gamma` point (e.g.
 using very dense sampling mesh) are sampled to avoid divergence. `FMAX` tag
 (`--fmax` option) can be used to specify an upper bound of phonon frequencies
 where the phonons are considered in the summation.
+
+The three acoustic modes at {math}`\Gamma` can be excluded by
+`EXCLUDE_GAMMA_ACOUSTIC` ({ref}`exclude_gamma_acoustic_tag`) instead of `FMIN`.
+This tag excludes only these three modes. The modes with low frequencies at the
+other q-points stay in the summation.
 
 The 3x3 matrix restricts distribution of each atom around the equilibrium
 position to be ellipsoid. But the distribution is not necessarily to be so.
@@ -890,16 +1079,19 @@ import numpy as np
 
 data = yaml.load(open("qpoints.yaml"))
 dynmat = []
-dynmat_data = data['phonon'][0]['dynamical_matrix']
+dynmat_data = data["phonon"][0]["dynamical_matrix"]
 for row in dynmat_data:
     vals = np.reshape(row, (-1, 2))
     dynmat.append(vals[:, 0] + vals[:, 1] * 1j)
 dynmat = np.array(dynmat)
 
-eigvals, eigvecs, = np.linalg.eigh(dynmat)
+(
+    eigvals,
+    eigvecs,
+) = np.linalg.eigh(dynmat)
 frequencies = np.sqrt(np.abs(eigvals.real)) * np.sign(eigvals.real)
 conversion_factor_to_THz = 15.633302
-print frequencies * conversion_factor_to_THz
+print(frequencies * conversion_factor_to_THz)
 ```
 
 ## Non-analytical term correction
@@ -965,10 +1157,21 @@ Technical details are shown at {ref}`group_velocity`.
 (gv_delta_q_tag)=
 ### `GV_DELTA_Q`
 
-The reciprocal distance used for finite difference method is specified. The
-default value is `1e-5` for the method of non-analytical term correction by
-Gonze _et al._. In other case, unless this tag is specified, analytical
-derivative is used instead of the finite difference method.
+This tag is deprecated and will be removed in phonopy v5.  The analytical
+derivative, used by default, needs no step size.  In the Python API, the
+finite-difference path remains available through `q_length` of
+`phonopy.phonon.group_velocity.GroupVelocity`.
+
+The reciprocal distance used for the finite difference method is specified.
+Unless this tag is set, the analytical derivative of the dynamical matrix
+is used (including the Gonze-Lee non-analytical term correction, for which
+the analytical dipole-dipole derivative is now available).  Set this tag to
+fall back to the finite-difference path with the given step.
+
+In earlier versions (v4.0.1 and earlier) the finite-difference path was
+used implicitly with `GV_DELTA_Q = 1e-5` whenever the Gonze-Lee
+non-analytical term correction was active.  Set `GV_DELTA_Q = 1e-5`
+explicitly to reproduce that behavior.
 
 ```
 GV_DELTA_Q = 0.01
@@ -1053,9 +1256,15 @@ FORCE_CONSTANTS = READ
 ```
 
 There are three values to be set, which are `READ` and `WRITE`, and `.FALSE.`.
-The default is `.FALSE.`. When `FORCE_CONSTANTS = READ`, force constants are
-read from `FORCE_CONSTANTS` file. With `FORCE_CONSTANTS = WRITE`, force
-constants calculated from `FORCE_SETS` are written to `FORCE_CONSTANTS` file.
+When `FORCE_CONSTANTS = READ`, force constants are read from `FORCE_CONSTANTS`
+file. With `FORCE_CONSTANTS = WRITE`, force constants calculated from
+`FORCE_SETS` are written to `FORCE_CONSTANTS` file.
+
+The default is `.FALSE.`, meaning that this tag requests nothing. It does not
+mean that force constants are not read: reading them is the default behaviour,
+so `FORCE_CONSTANTS = READ` is not needed to enable it. Reading is switched off
+by `READ_FORCE_CONSTANTS = .FALSE.` (`--noreadfc`) rather than by
+`FORCE_CONSTANTS = .FALSE.`, which has no effect.
 
 The file format of `FORCE_CONSTANTS` is shown
 {ref}`here <file_force_constants>`.
@@ -1104,8 +1313,8 @@ example, random displacements generated by {ref}`random_displacements_tag` can
 be used to compute force constants. To use symfc, its python module has to be
 installed via conda-forge or pip.
 
-When symfc is used, please cite the manuscript:
-A. Seko and A. Togo, arXiv:2403.03588.
+When symfc is used, please cite the manuscript: A. Seko and A. Togo, Phys. Rev.
+B, **110**, 214302 (2024) [[doi](https://doi.org/10.1103/PhysRevB.110.214302)]
 
 ```text
 FC_CALCULATOR = SYMFC
@@ -1240,10 +1449,11 @@ phase factor in degrees. The phase factor is optional. If it is not specified, 0
 is used.
 
 Before multiplying user specified phase factor, the phase of the modulation
-vector is adjusted as the largest absolute value,
-{math}`\left|\mathbf{e}_j\right|/\sqrt{m_j}`, of element of 3N dimensional
-modulation vector to be real. The complex modulation vector is shown in
-`modulation.yaml`.
+vector is adjusted so that the element of the largest absolute value,
+{math}`\left|\mathbf{e}_j\right|/\sqrt{m_j}`, of the 3N dimensional modulation
+vector is real. Atoms related by lattice translations give elements of the same
+absolute value, and the first of them in the order of the atoms in the supercell
+is used. The complex modulation vector is shown in `modulation.yaml`.
 
 ```
 MODULATION = 3 3 1, 1/3 1/3 0 1 2, 1/3 1/3 0 2 3.5
@@ -1273,6 +1483,10 @@ For this calculation, a primitive cell has to be used. If the input unit cell is
 a non-primitive cell, it has to be transformed to a primitive cell using
 `PRIMITIVE_AXES` tag.
 
+Irreducible representations of magnetic space groups are not supported. When an
+`IRREPS` calculation detects a magnetic space group, phonopy raises a
+`RuntimeError` with the message `Magnetic space group is not supported.`
+
 The first three values gives a _q_-point in reduced coordinates to be
 calculated. The degenerated modes are searched only by the closeness of
 frequencies. The frequency difference to be tolerated is specified by the fourth
@@ -1293,6 +1507,36 @@ Irreducible representations are shown along with character table.
 ```
 IRREPS = 1/3 1/3 0
 SHOW_IRREPS = .TRUE.
+```
+
+(irreps_symmetry_adapted_tag)=
+### `IRREPS_SYMMETRY_ADAPTED`
+
+When this tag is `.TRUE.`, the degenerate bands in the `IRREPS` calculation are
+found from the symmetry of the _q_-point, and not from how close their
+frequencies are. The default is `.FALSE.`.
+
+By default, bands whose frequencies differ by less than the tolerance given as
+the fourth value of `IRREPS` are taken as degenerate. Small numerical errors in
+the force constants can split bands that must be degenerate by symmetry, and
+two bands of different irreducible representations can have nearly the same
+frequency near a band crossing. In both cases the characters of the bands are
+wrong. The three acoustic modes at {math}`\Gamma` are a common example, because
+their frequencies are small numbers of either sign.
+
+With this tag, phonopy decomposes the eigenvector space by the representation
+of the little group of _q_, including time reversal, and the size of each
+degenerate set is the dimension of an irreducible representation. The fourth
+value of `IRREPS` is not used. Bands that are degenerate only together with time
+reversal, as on the Brillouin-zone boundary of some nonsymmorphic space groups,
+are found as one set. The equations are given in {ref}`symmetry_adapted_modes`.
+
+This tag cannot be used together with `Q_DIRECTION` ({ref}`q_direction_tag`)
+at {math}`\Gamma`.
+
+```
+IRREPS = 0 0 0
+IRREPS_SYMMETRY_ADAPTED = .TRUE.
 ```
 
 (little_cogroup_tag)=
@@ -1392,8 +1636,9 @@ HDF5 = .TRUE.
 #### `force_constants.hdf5`
 
 With `--hdf5` option and `FORCE_CONSTANTS = WRITE` (`--writefc`),
-`force_constants.hdf5` is written. With `--hdf5` option and
-`FORCE_CONSTANTS = READ` (`--readfc`), `force_constants.hdf5` is read.
+`force_constants.hdf5` is written. With `--hdf5` option,
+`force_constants.hdf5` is read, which is the default unless
+`READ_FORCE_CONSTANTS = .FALSE.` (`--noreadfc`) is given.
 
 #### `mesh.hdf5`
 
@@ -1434,15 +1679,6 @@ during processing. So if `--full-fc` is set the entire matrix will be written.
 
 The `--include-fs` flag or setting `INCLUDE_FS = .TRUE.` will cause the force
 sets (if available) to be written as an entry in `phonopy.yaml`.
-
-(include_born_tag)=
-#### `INCLUDE_BORN`
-
-The `--include-born` flag or setting `INCLUDE_BORN = .TRUE.` will cause the born
-effective charges and dielectric tensor (if available) to be written as an entry
-in `phonopy.yaml` file. This is more convenient than keeping track of the `BORN`
-file created by the user. The values will only be written if non-analytical term
-correction is activated.
 
 (include_disp_tag)=
 #### `INCLUDE_DISP`

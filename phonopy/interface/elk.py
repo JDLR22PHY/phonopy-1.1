@@ -1,54 +1,32 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Elk calculator interface."""
 
-# Copyright (C) 2015 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+from __future__ import annotations
 
+import os
 import sys
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 from phonopy.file_IO import collect_forces
 from phonopy.interface.vasp import (
     check_forces,
     get_drift_forces,
     get_scaled_positions_lines,
-    sort_positions_by_symbols,
 )
-from phonopy.structure.atoms import PhonopyAtoms, symbol_map
+from phonopy.structure.atomic_data import get_atomic_data
+from phonopy.structure.atoms import PhonopyAtoms
+from phonopy.structure.cells import group_by_key
 
 
-def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
+def parse_set_of_forces(
+    num_atoms: int,
+    forces_filenames: Sequence[str | os.PathLike],
+    verbose: bool = True,
+) -> list[NDArray[np.double]]:
     """Parse forces from output files."""
     hook = "Forces :"
     is_parsed = True
@@ -73,7 +51,7 @@ def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
         return []
 
 
-def read_elk(filename):
+def read_elk(filename: str | os.PathLike) -> tuple[PhonopyAtoms, list[str]]:
     """Read crystal structure."""
     elk_in = ElkIn(open(filename).readlines())
     tags = elk_in.get_variables()
@@ -83,7 +61,7 @@ def read_elk(filename):
     numbers = []
     for s in symbols:
         if s in symbols:
-            numbers.append(symbol_map[s])
+            numbers.append(get_atomic_data().symbol_map[s])
         else:
             numbers.append(0)
 
@@ -95,45 +73,52 @@ def read_elk(filename):
                     break
     pos_all = []
     num_all = []
-    for num, pos in zip(numbers, tags["atoms"]["positions"]):
+    for num, pos in zip(numbers, tags["atoms"]["positions"], strict=True):
         pos_all += pos
         num_all += [num] * len(pos)
 
     return PhonopyAtoms(numbers=num_all, cell=avec, scaled_positions=pos_all), spfnames
 
 
-def write_elk(filename, cell, sp_filenames):
+def write_elk(
+    filename: str | os.PathLike,
+    cell: PhonopyAtoms,
+    sp_filenames: list[str],
+) -> None:
     """Write cell to file."""
     f = open(filename, "w")
     f.write(get_elk_structure(cell, sp_filenames))
 
 
 def write_supercells_with_displacements(
-    supercell,
-    cells_with_displacements,
-    ids,
-    sp_filenames,
-    pre_filename="supercell",
-    width=3,
-):
+    supercell: PhonopyAtoms,
+    cells_with_displacements: Sequence[PhonopyAtoms],
+    ids: NDArray[np.int64] | Sequence[int],
+    sp_filenames: list[str],
+    pre_filename: str | os.PathLike = "supercell",
+    width: int = 3,
+) -> None:
     """Write supercells with displacements to files."""
     write_elk("%s.in" % pre_filename, supercell, sp_filenames)
-    for i, cell in zip(ids, cells_with_displacements):
+    for i, cell in zip(ids, cells_with_displacements, strict=True):
         filename = "{pre_filename}-{0:0{width}}.in".format(
             i, pre_filename=pre_filename, width=width
         )
         write_elk(filename, cell, sp_filenames)
 
 
-def get_elk_structure(cell, sp_filenames=None):
+def get_elk_structure(
+    cell: PhonopyAtoms,
+    sp_filenames: list[str] | None = None,
+) -> str:
     """Return Elk structure in text."""
-    lattice = cell.get_cell()
-    (num_atoms, symbols, scaled_positions, sort_list) = sort_positions_by_symbols(
-        cell.get_chemical_symbols(), cell.get_scaled_positions()
+    lattice = cell.cell
+    (num_atoms, symbols, scaled_positions) = group_by_key(
+        cell.symbols, cell.scaled_positions
     )
 
     if sp_filenames is None:
-        spfnames = [s + ".in" for s in symbols]
+        spfnames: list = [s + ".in" for s in symbols]  # type: ignore[operator]
     else:
         spfnames = sp_filenames
 
@@ -143,10 +128,10 @@ def get_elk_structure(cell, sp_filenames=None):
     lines += "atoms\n"
     n_pos = 0
     lines += " %d\n" % len(num_atoms)
-    for i, (n, s) in enumerate(zip(num_atoms, spfnames)):
+    for i, (n, s) in enumerate(zip(num_atoms, spfnames, strict=True)):
         lines += " '%s'\n" % s
         lines += " %d\n" % n
-        lines += get_scaled_positions_lines(scaled_positions[n_pos : (n_pos + n)])
+        lines += get_scaled_positions_lines(scaled_positions[n_pos : (n_pos + n)])  # type: ignore[index]
         if i < len(num_atoms) - 1:
             lines += "\n"
         n_pos += n
@@ -157,9 +142,9 @@ def get_elk_structure(cell, sp_filenames=None):
 class ElkIn:
     """Class to create Elk input file."""
 
-    def __init__(self, lines):
+    def __init__(self, lines: list[str]) -> None:
         """Init method."""
-        self._set_methods = {
+        self._set_methods: dict[str, Callable[[], None]] = {
             "atoms": self._set_atoms,
             "avec": self._set_avec,
             "scale": self._set_scale,
@@ -167,15 +152,19 @@ class ElkIn:
             "scale2": self._set_scale2,
             "scale3": self._set_scale3,
         }
-        self._tags = {"atoms": None, "avec": None, "scale": [1.0, 1.0, 1.0]}
-        self._lines = lines[:]
+        self._tags: dict[str, Any] = {
+            "atoms": None,
+            "avec": None,
+            "scale": [1.0, 1.0, 1.0],
+        }
+        self._lines: list[str] = lines[:]
         self._collect()
 
-    def get_variables(self):
+    def get_variables(self) -> dict[str, Any]:
         """Return tags."""
         return self._tags
 
-    def _collect(self):
+    def _collect(self) -> None:
         while True:
             try:
                 line_str = self._lines.pop(0).strip()
@@ -191,7 +180,7 @@ class ElkIn:
             if elems[0] in self._set_methods:
                 self._set_methods[elems[0]]()
 
-    def _set_atoms(self):
+    def _set_atoms(self) -> None:
         nspecies = int(self._lines.pop(0).split()[0])
         spfnames = []
         positions = []
@@ -205,24 +194,24 @@ class ElkIn:
 
         self._tags["atoms"] = {"spfnames": spfnames, "positions": positions}
 
-    def _set_avec(self):
+    def _set_avec(self) -> None:
         avec = []
         for _ in range(3):
             avec.append([float(x) for x in self._lines.pop(0).split()[:3]])
         self._tags["avec"] = avec
 
-    def _set_scale(self):
+    def _set_scale(self) -> None:
         scale = float(self._lines.pop(0).split()[0])
         for i in range(3):
             self._tags["scale"][i] = scale
 
-    def _set_scale1(self):
+    def _set_scale1(self) -> None:
         self._tags["scale"][0] = float(self._lines.pop(0).split()[0])
 
-    def _set_scale2(self):
+    def _set_scale2(self) -> None:
         self._tags["scale"][1] = float(self._lines.pop(0).split()[0])
 
-    def _set_scale3(self):
+    def _set_scale3(self) -> None:
         self._tags["scale"][2] = float(self._lines.pop(0).split()[0])
 
 

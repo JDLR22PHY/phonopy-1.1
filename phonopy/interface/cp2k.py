@@ -1,39 +1,8 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """CP2K calculator interface."""
 
 # vim: set fileencoding=utf-8 :
 # Copyright (C) 2017-2019 Tiziano Müller
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
 
 from __future__ import print_function
 
@@ -45,10 +14,138 @@ import numpy as np
 
 from phonopy.file_IO import iter_collect_forces
 from phonopy.interface.vasp import check_forces, get_drift_forces
-from phonopy.structure.atoms import PhonopyAtoms, symbol_map
+from phonopy.structure.atoms import PhonopyAtoms
+from phonopy.structure.atomic_data import get_atomic_data
+
+
+def cp2kver(forces_filename):
+    tst2025 = ['FORCES| Atomic forces', 'FORCES| Total atomic force']
+    is2025 = []
+    havetoten = ''
+    with open(forces_filename, 'r') as fd:
+        for testline in tst2025:
+            for line in fd:
+                if testline in line:
+                    is2025.append(True)
+        fd.seek(0)
+        for line in fd:
+            if 'TOTEN' in line:
+                havetoten = 'e'
+
+    if len(is2025) > 0 and all(is2025):
+        return '2025' + havetoten
+
+    return '2024' + havetoten
 
 
 def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
+    if cp2kver(forces_filenames[0]) == '2025':
+        return parse_set_of_forces2025(num_atoms,
+                                       forces_filenames,
+                                       verbose=verbose)
+    elif cp2kver(forces_filenames[0]) == '2025e':
+        return parse_set_of_energy_forces2025(num_atoms,
+                                       forces_filenames,
+                                       verbose=verbose)
+    elif cp2kver(forces_filenames[0]) == '2024e':
+        return parse_set_of_energy_forces2024(num_atoms,
+                                       forces_filenames,
+                                       verbose=verbose)
+    else:
+        return parse_set_of_forces2024(num_atoms,
+                                       forces_filenames,
+                                       verbose=verbose)
+
+
+def parse_set_of_energy_forces2025(num_atoms, forces_filenames, verbose=True):
+    """Parse forces from output files."""
+    force_sets = []
+    energy_sets = []
+
+    for i, filename in enumerate(forces_filenames):
+        if verbose:
+            sys.stdout.write("%d. " % (i + 1))
+
+        forces = iter_collect_forces(
+            filename, num_atoms, "FORCES|   Atom     x", [2, 3, 4]
+        )
+
+        if not check_forces(forces, num_atoms, filename, verbose=verbose):
+            return []  # if one file is invalid, the whole thing is broken
+
+        drift_force = get_drift_forces(forces,
+                                       filename=filename,
+                                       verbose=verbose)
+        force_sets.append(np.array(forces) - drift_force)
+
+        esc = 0
+        with open(filename, 'r') as fd:
+            for line in fd:
+                if 'TOTEN' in line:
+                    esc = float(line.split('=')[1])
+            energy_sets.append(esc)
+
+    return {"forces": force_sets,
+            "supercell_energies": energy_sets,
+    }
+
+
+def parse_set_of_forces2025(num_atoms, forces_filenames, verbose=True):
+    """Parse forces from output files."""
+    force_sets = []
+
+    for i, filename in enumerate(forces_filenames):
+        if verbose:
+            sys.stdout.write("%d. " % (i + 1))
+
+        forces = iter_collect_forces(
+            filename, num_atoms, "FORCES|   Atom     x", [2, 3, 4]
+        )
+
+        if not check_forces(forces, num_atoms, filename, verbose=verbose):
+            return []  # if one file is invalid, the whole thing is broken
+
+        drift_force = get_drift_forces(forces,
+                                       filename=filename,
+                                       verbose=verbose)
+        force_sets.append(np.array(forces) - drift_force)
+
+    return force_sets
+
+
+def parse_set_of_energy_forces2024(num_atoms, forces_filenames, verbose=True):
+    """Parse forces from output files."""
+    force_sets = []
+    energy_sets = []
+
+    for i, filename in enumerate(forces_filenames):
+        if verbose:
+            sys.stdout.write("%d. " % (i + 1))
+
+        forces = iter_collect_forces(
+            filename, num_atoms, "# Atom   Kind   Element", [3, 4, 5]
+        )
+
+        if not check_forces(forces, num_atoms, filename, verbose=verbose):
+            return []  # if one file is invalid, the whole thing is broken
+
+        drift_force = get_drift_forces(forces,
+                                       filename=filename,
+                                       verbose=verbose)
+        force_sets.append(np.array(forces) - drift_force)
+
+        esc = 0
+        with open(filename, 'r') as fd:
+            for line in fd:
+                if 'TOTEN' in line:
+                    esc = float(line.split('=')[1])
+            energy_sets.append(esc)
+
+    return {"forces": force_sets,
+            "supercell_energies": energy_sets,
+    }
+
+def parse_set_of_forces2024(num_atoms, forces_filenames, verbose=True):
     """Parse forces from output files."""
     force_sets = []
 
@@ -63,7 +160,9 @@ def parse_set_of_forces(num_atoms, forces_filenames, verbose=True):
         if not check_forces(forces, num_atoms, filename, verbose=verbose):
             return []  # if one file is invalid, the whole thing is broken
 
-        drift_force = get_drift_forces(forces, filename=filename, verbose=verbose)
+        drift_force = get_drift_forces(forces,
+                                       filename=filename,
+                                       verbose=verbose)
         force_sets.append(np.array(forces) - drift_force)
 
     return force_sets
@@ -112,10 +211,10 @@ def read_cp2k(filename):
 
             alpha, beta, gamma = cp2k_cell.pop("alpha_beta_gamma")
 
-            cos_alpha = np.cos(alpha)
-            cos_beta = np.cos(beta)
-            cos_gamma = np.cos(gamma)
-            sin_gamma = np.sin(gamma)
+            cos_alpha = np.cos(alpha * np.pi / 180.0)
+            cos_beta = np.cos(beta * np.pi / 180.0)
+            cos_gamma = np.cos(gamma * np.pi / 180.0)
+            sin_gamma = np.sin(gamma * np.pi / 180.0)
 
             unit_cell = np.array(
                 [
@@ -154,7 +253,7 @@ def read_cp2k(filename):
     for coordline in cp2k_coord["*"]:
         # coordinates are a series of strings according to the CP2K schema
         fields = coordline.split()
-        numbers += [symbol_map[fields[0]]]
+        numbers += [get_atomic_data().symbol_map[fields[0]]]
         # positions can also be fractions
         positions += [[float(Fraction(f)) for f in fields[1:4]]]
 
@@ -263,7 +362,7 @@ def write_cp2k(fhandle, project_name, atoms, tree):
             "*": [
                 "{sym} {x} {y} {z}".format(sym=sym, x=coord[0], y=coord[1], z=coord[2])
                 for sym, coord in zip(
-                    atoms.get_chemical_symbols(), atoms.get_scaled_positions()
+                    atoms.symbols, atoms.scaled_positions
                 )
             ],
         }
@@ -273,14 +372,14 @@ def write_cp2k(fhandle, project_name, atoms, tree):
             "*": [
                 "{sym} {x} {y} {z}".format(sym=sym, x=coord[0], y=coord[1], z=coord[2])
                 for sym, coord in zip(
-                    atoms.get_chemical_symbols(), atoms.get_positions()
+                    atoms.symbols, atoms.positions
                 )
             ],
         }
 
-    subsys["+cell"]["a"] = list(atoms.get_cell()[0])
-    subsys["+cell"]["b"] = list(atoms.get_cell()[1])
-    subsys["+cell"]["c"] = list(atoms.get_cell()[2])
+    subsys["+cell"]["a"] = list(atoms.cell[0])
+    subsys["+cell"]["b"] = list(atoms.cell[1])
+    subsys["+cell"]["c"] = list(atoms.cell[2])
     subsys["+cell"]["periodic"] = "XYZ"  # anything else does not make much sense
 
     subsys["+coord"] = cp2k_coord  # overwriting the coordinates

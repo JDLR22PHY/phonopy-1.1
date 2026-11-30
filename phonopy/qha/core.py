@@ -1,56 +1,54 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Core routines for QHA."""
 
-# Copyright (C) 2012 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+from __future__ import annotations
 
-import warnings
+import os
+from collections.abc import Sequence
+from typing import Any, cast
 
 import numpy as np
+from numpy.typing import NDArray
 
+from phonopy.physical_units import get_physical_units
+from phonopy.qha.calc import (
+    compute_entropy_enthalpy_temperature,
+    compute_gruneisen_parameters,
+    compute_heat_capacity_p_numerical,
+    compute_heat_capacity_p_polyfit,
+    compute_volumetric_thermal_expansion,
+)
 from phonopy.qha.eos import fit_to_eos, get_eos
-from phonopy.units import Avogadro, EVAngstromToGPa, EvTokJmol
+
+
+def _ev_to_jmol() -> float:
+    """Return the factor converting eV to J/mol.
+
+    phonopy.qha.calc works in eV, angstrom and K throughout, while this
+    module reports entropies and heat capacities in J/K/mol and bulk
+    moduli in GPa. The conversions sit at the calls into calc.
+
+    """
+    return get_physical_units().EvTokJmol * 1000.0
 
 
 class BulkModulus:
     """Bulk modulus class.
 
-    This class is used to calculate bulk modulus only from temperature
-    independent energy input.
+    This class is used to calculate bulk modulus.
 
     """
 
-    def __init__(self, volumes, energies, pressure=None, eos="vinet"):
+    def __init__(
+        self,
+        volumes: Sequence[float] | NDArray[np.double] | None = None,
+        energies: Sequence[float]
+        | Sequence[Sequence[float]]
+        | NDArray[np.double]
+        | None = None,
+        pressure: float | None = None,
+        eos: str = "vinet",
+    ) -> None:
         """Init method.
 
         volumes : array_like
@@ -65,19 +63,17 @@ class BulkModulus:
             Identifier of equation of states function.
 
         """
-        self._volumes = np.array(volumes)
-        self._energies = np.array(energies)
+        self._volumes = np.array(volumes, dtype="double")
+        self._energies = np.array(energies, dtype="double", order="C")
         self._eos_name = eos
         self._eos = get_eos(self._eos_name)
 
         if pressure is not None:
-            self._energies += self._volumes * pressure / EVAngstromToGPa
+            self._energies += (
+                self._volumes * pressure / get_physical_units().EVAngstromToGPa
+            )
 
         if self._energies.ndim == 1:
-            self._energy = None
-            self._bulk_modulus = None
-            self._b_prime = None
-            self._equiv_volume = None
             (
                 self._energy,
                 self._bulk_modulus,
@@ -98,105 +94,84 @@ class BulkModulus:
         else:
             raise TypeError("Array shape of energies is wrong.")
 
-    def fit_to_eos(self, energies):
-        """Fit energy-volume to EOS."""
+    def fit_to_eos(self, energies: NDArray[np.double]) -> NDArray[np.double]:
+        """Fit energy-volume to EOS.
+
+        Returns
+        -------
+        NDArray[np.double]
+            Fitting parameters [e, b, bp, ev] corresponding to
+            [energy, bulk modulus, B', equilibrium volume].
+
+        """
         try:
-            e, b, bp, ev = fit_to_eos(self._volumes, energies, self._eos)
+            return fit_to_eos(self._volumes, energies, self._eos)
         except TypeError as exc:
             msg = ['Failed to fit to "%s" equation of states.' % self._eos_name]
             if len(self._volumes) < 4:
                 msg += ["At least 4 volume points are needed for the fitting."]
             msg += ["Careful choice of volume points is recommended."]
             raise RuntimeError("\n".join(msg)) from exc
-        return e, b, bp, ev
 
     @property
-    def bulk_modulus(self):
+    def bulk_modulus(self) -> float | NDArray[np.double]:
         """Return bulk modulus."""
         return self._bulk_modulus
 
-    def get_bulk_modulus(self):
-        """Return bulk modulus."""
-        warnings.warn(
-            "BulkModulus.get_bulk_modulus() is deprecated."
-            "Use BulkModulus.bulk_modulus attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.bulk_modulus
-
     @property
-    def equilibrium_volume(self):
+    def equilibrium_volume(self) -> float | NDArray[np.double]:
         """Return volume at equilibrium."""
         return self._equiv_volume
 
-    def get_equilibrium_volume(self):
-        """Return volume at equilibrium."""
-        warnings.warn(
-            "BulkModulus.get_equilibrium_volume() is deprecated."
-            "Use BulkModulus.equilibrium_volume attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.equilibrium_volume
-
     @property
-    def b_prime(self):
+    def b_prime(self) -> float | NDArray[np.double]:
         """Return fitted parameter B'."""
         return self._b_prime
 
-    def get_b_prime(self):
-        """Return fitted parameter B'."""
-        warnings.warn(
-            "BulkModulus.get_b_prime() is deprecated."
-            "Use BulkModulus.b_prime attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self._b_prime
-
     @property
-    def energy(self):
+    def energy(self) -> float | NDArray[np.double]:
         """Return fitted parameter of energy."""
         return self._energy
 
-    def get_energy(self):
-        """Return fitted parameter of energy."""
-        warnings.warn(
-            "BulkModulus.get_energy() is deprecated."
-            "Use BulkModulus.energy attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self._energy
-
-    def get_parameters(self):
+    def get_parameters(
+        self,
+    ) -> (
+        tuple[
+            NDArray[np.double],
+            NDArray[np.double],
+            NDArray[np.double],
+            NDArray[np.double],
+        ]
+        | tuple[float, float, float, float]
+    ):
         """Return fitted parameters."""
-        return (self._energy, self._bulk_modulus, self._b_prime, self._equiv_volume)
+        return self._energy, self._bulk_modulus, self._b_prime, self._equiv_volume
 
-    def get_eos(self):
-        """Return EOS function as a python method."""
-        warnings.warn(
-            "BulkModulus.get_eos() is deprecated.", DeprecationWarning, stacklevel=2
-        )
-        return self._eos
-
-    def plot(self, thin_number=10):
+    def plot(self, thin_number: int = 10) -> Any:
         """Plot fitted EOS curve."""
         import matplotlib.pyplot as plt
 
         vols = self._volumes
         volume_points = np.linspace(min(vols), max(vols), 201)
         _, ax = plt.subplots()
-        parameters = self.get_parameters()
         if self._energies.ndim == 1:
-            ax.plot(volume_points, self._eos(volume_points, *parameters), "r-")
+            parameters = cast(tuple[float, float, float, float], self.get_parameters())
+            ax.plot(volume_points, self._eos(volume_points, np.array(parameters)), "r-")
             ax.plot(vols, self._energies, "bo", markersize=4)
         elif self._energies.ndim == 2:
-            for i, (e_t, b_t, bp_t, ev_t) in enumerate(zip(*parameters)):
+            parameters = cast(
+                tuple[
+                    NDArray[np.double],
+                    NDArray[np.double],
+                    NDArray[np.double],
+                    NDArray[np.double],
+                ],
+                self.get_parameters(),
+            )
+            for i, (e_t, b_t, bp_t, ev_t) in enumerate(zip(*parameters, strict=True)):
                 if i % thin_number == 0:
                     ep = (e_t, b_t, bp_t, ev_t)
-                    ax.plot(volume_points, self._eos(volume_points, *ep), "-")
+                    ax.plot(volume_points, self._eos(volume_points, np.array(ep)), "-")
                     ax.plot(vols, self._energies[i], "bo", markersize=4)
         return plt
 
@@ -206,17 +181,20 @@ class QHA:
 
     def __init__(
         self,
-        volumes,  # angstrom^3
-        electronic_energies,  # eV
-        temperatures,  # K
-        cv,  # J/K/mol
-        entropy,  # J/K/mol
-        fe_phonon,  # kJ/mol
-        pressure=None,
-        eos="vinet",
-        t_max=None,
-        energy_plot_factor=None,
-    ):
+        volumes: Sequence[float] | NDArray[np.double] | None,
+        electronic_energies: Sequence[float]
+        | Sequence[Sequence[float]]
+        | NDArray[np.double]
+        | None,
+        temperatures: Sequence[float] | NDArray[np.double] | None,
+        cv: Sequence[Sequence[float]] | NDArray[np.double] | None,
+        entropy: Sequence[Sequence[float]] | NDArray[np.double] | None,
+        fe_phonon: Sequence[Sequence[float]] | NDArray[np.double] | None,
+        pressure: float | None = None,
+        eos: str = "vinet",
+        t_max: float | None = None,
+        energy_plot_factor: float | None = None,
+    ) -> None:
         """Init method.
 
         Parameters
@@ -263,71 +241,130 @@ class QHA:
         self._volumes = np.array(volumes)
         self._electronic_energies = np.array(electronic_energies)
         if pressure is not None:
-            self._electronic_energies += self._volumes * pressure / EVAngstromToGPa
+            self._electronic_energies += (
+                self._volumes * pressure / get_physical_units().EVAngstromToGPa
+            )
         self._all_temperatures = np.array(temperatures)
         self._cv = np.array(cv)
         self._entropy = np.array(entropy)
-        self._fe_phonon = np.array(fe_phonon) / EvTokJmol
+        self._fe_phonon = np.array(fe_phonon) / get_physical_units().EvTokJmol
 
         self._eos = get_eos(eos)
         self._t_max = t_max
         self._energy_plot_factor = energy_plot_factor
 
-        self._temperatures = None
-        self._equiv_volumes = None
-        self._equiv_energies = None
-        self._equiv_bulk_modulus = None
-        self._equiv_parameters = None
-        self._free_energies = None
-        self._num_elems = None
+        self._temperatures: NDArray[np.double] | None = None
+        self._equiv_volumes: NDArray[np.double] | None = None
+        self._equiv_energies: NDArray[np.double] | None = None
+        self._equiv_bulk_modulus: NDArray[np.double] | None = None
+        self._equiv_parameters: NDArray[np.double] | None = None
+        self._free_energies: NDArray[np.double] | None = None
+        self._num_elems: int | None = None
 
-        self._thermal_expansions = None
-        self._cp_numerical = None
-        self._volume_entropy_parameters = None
-        self._volume_cv_parameters = None
-        self._volume_entropy = None
-        self._volume_cv = None
-        self._cp_polyfit = None
-        self._dsdv = None
-        self._gruneisen_parameters = None
-        self._len = None
+        self._thermal_expansions: NDArray[np.double] | None = None
+        self._cp_numerical: NDArray[np.double] | None = None
+        self._volume_entropy_parameters: list[NDArray[np.double]] | None = None
+        self._volume_cv_parameters: list[NDArray[np.double]] | None = None
+        self._volume_entropy: list[NDArray[np.double]] | None = None
+        self._volume_cv: list[NDArray[np.double]] | None = None
+        self._cp_polyfit: NDArray[np.double] | None = None
+        self._equiv_entropies: NDArray[np.double] | None = None
+        self._equiv_enthalpies: NDArray[np.double] | None = None
+        self._dsdv: NDArray[np.double] | None = None
+        self._gruneisen_parameters: NDArray[np.double] | None = None
+        self._len: int | None = None
 
     @property
-    def thermal_expansion(self):
+    def thermal_expansion(self) -> NDArray[np.double]:
         """Return volumetric thermal expansion coefficients at temperatures."""
+        if self._thermal_expansions is None:
+            raise RuntimeError("Run QHA.run() to compute thermal expansion.")
         return self._thermal_expansions[: self._len]
 
     @property
-    def helmholtz_volume(self):
+    def helmholtz_volume(self) -> NDArray[np.double]:
         """Return Helmholtz free energies at temperatures and volumes."""
+        if self._free_energies is None:
+            raise RuntimeError("Run QHA.run() to compute free energies.")
         return self._free_energies[: self._len]
 
     @property
-    def volume_temperature(self):
+    def volume_temperature(self) -> NDArray[np.double]:
         """Return equilibrium volumes at temperatures."""
+        if self._equiv_volumes is None:
+            raise RuntimeError("Run QHA.run() to compute equilibrium volumes.")
         return self._equiv_volumes[: self._len]
 
     @property
-    def gibbs_temperature(self):
+    def gibbs_temperature(self) -> NDArray[np.double]:
         """Return Gibbs free energies at temperatures."""
+        if self._equiv_energies is None:
+            raise RuntimeError("Run QHA.run() to compute Gibbs free energies.")
         return self._equiv_energies[: self._len]
 
     @property
-    def bulk_modulus_temperature(self):
+    def entropy_temperature(self) -> NDArray[np.double]:
+        """Return entropy of the system at constant pressure and temperatures.
+
+        S(T, p) = S(T, V_eq(T, p)) from a degree-4 polynomial fit of S(V)
+        at each temperature, the same interpolation used for
+        heat_capacity_P_polyfit. G(T) is not differentiated.
+
+        Returns
+        -------
+        ndarray
+            Entropy at constant pressure in J/K/mol.
+            shape=(temperatures,)
+
+        """
+        if self._equiv_entropies is None:
+            raise RuntimeError(
+                "Entropy is unavailable. Run QHA.run(); note it is not "
+                "supported with temperature dependent electronic energies."
+            )
+        return self._equiv_entropies[: self._len]
+
+    @property
+    def enthalpy_temperature(self) -> NDArray[np.double]:
+        """Return enthalpy of the system at constant pressure and temperatures.
+
+        H(T, p) = G(T, p) + T S(T, p). G is the EOS-fit minimum
+        (gibbs_temperature) and is not differentiated.
+
+        Returns
+        -------
+        ndarray
+            Enthalpy at constant pressure in eV.
+            shape=(temperatures,)
+
+        """
+        if self._equiv_enthalpies is None:
+            raise RuntimeError(
+                "Enthalpy is unavailable. Run QHA.run(); note it is not "
+                "supported with temperature dependent electronic energies."
+            )
+        return self._equiv_enthalpies[: self._len]
+
+    @property
+    def bulk_modulus_temperature(self) -> NDArray[np.double]:
         """Return bulk modulus vs temperature data."""
+        if self._equiv_bulk_modulus is None:
+            raise RuntimeError("Run QHA.run() to compute bulk modulus.")
         return self._equiv_bulk_modulus[: self._len]
 
     @property
-    def heat_capacity_P_numerical(self):
+    def heat_capacity_P_numerical(self) -> NDArray[np.double]:
         """Return heat capacities at constant pressure at temperatures.
 
         Values are computed by numerical derivative of Gibbs free energy.
 
         """
+        if self._cp_numerical is None:
+            raise RuntimeError("Run QHA.run() to compute heat capacity.")
         return self._cp_numerical[: self._len]
 
     @property
-    def heat_capacity_P_polyfit(self):
+    def heat_capacity_P_polyfit(self) -> NDArray[np.double]:
         """Return heat capacities at constant pressure at temperatures.
 
         Volumes are computed in another way to heat_capacity_P_numerical
@@ -336,6 +373,8 @@ class QHA:
 
         """
         if self._electronic_energies.ndim == 1:
+            if self._cp_polyfit is None:
+                raise RuntimeError("Run QHA.run() to compute heat capacity.")
             return self._cp_polyfit[: self._len]
         else:
             raise NotImplementedError(
@@ -343,11 +382,13 @@ class QHA:
             )
 
     @property
-    def gruneisen_temperature(self):
+    def gruneisen_temperature(self) -> NDArray[np.double]:
         """Return Gruneisen parameters at temperatures."""
+        if self._gruneisen_parameters is None:
+            raise RuntimeError("Run QHA.run() to compute Gruneisen parameters.")
         return self._gruneisen_parameters[: self._len]
 
-    def run(self, verbose=False):
+    def run(self, verbose: bool = False) -> None:
         """Fit parameters to EOS at temperatures.
 
         Even if fitting failed, simply omit the volume point. In this case,
@@ -366,12 +407,18 @@ class QHA:
         parameters = []
         free_energies = []
 
-        for i in range(num_elems):  # loop over temperaturs
+        for i in range(num_elems):  # loop over temperatures
             if self._electronic_energies.ndim == 1:
                 el_energy = self._electronic_energies
             else:
                 el_energy = self._electronic_energies[i]
-            fe = [ph_e + el_e for ph_e, el_e in zip(self._fe_phonon[i], el_energy)]
+            fe = np.array(
+                [
+                    ph_e + el_e
+                    for ph_e, el_e in zip(self._fe_phonon[i], el_energy, strict=True)
+                ],
+                dtype="double",
+            )
 
             try:
                 ep = fit_to_eos(self._volumes, fe, self._eos)
@@ -391,7 +438,13 @@ class QHA:
                 if verbose:
                     print(
                         ("%14.6f" * 5)
-                        % (t, ep[0], ep[1] * EVAngstromToGPa, ep[2], ep[3])
+                        % (
+                            t,
+                            ep[0],
+                            ep[1] * get_physical_units().EVAngstromToGPa,
+                            ep[2],
+                            ep[3],
+                        )
                     )
 
         self._free_energies = np.array(free_energies)
@@ -400,24 +453,30 @@ class QHA:
         self._equiv_volumes = np.array(self._equiv_parameters[:, 3])
         self._equiv_energies = np.array(self._equiv_parameters[:, 0])
         self._equiv_bulk_modulus = np.array(
-            self._equiv_parameters[:, 1] * EVAngstromToGPa
+            self._equiv_parameters[:, 1] * get_physical_units().EVAngstromToGPa
         )
 
         self._num_elems = len(self._temperatures)
 
         # For computing following values at temperatures, finite difference
         # method is used. Therefore number of temperature points are needed
-        # larger than self._num_elems that nearly equals to the temparature
+        # larger than self._num_elems that nearly equals to the temperature
         # point we expect.
         self._set_thermal_expansion()
         self._set_heat_capacity_P_numerical()
         self._set_heat_capacity_P_polyfit()
+        self._set_entropy_and_enthalpy()
         self._set_gruneisen_parameter()  # To be run after thermal expansion.
 
+        assert self._thermal_expansions is not None
         self._len = len(self._thermal_expansions)
         assert self._len + 1 == self._num_elems
 
-    def plot(self, thin_number=10, volume_temp_exp=None):
+    def plot(
+        self,
+        thin_number: int = 10,
+        volume_temp_exp: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+    ) -> Any:
         """Plot three figures.
 
         - Helmholtz free energy at volumes and temperatures.
@@ -449,19 +508,12 @@ class QHA:
         plt.tight_layout()
         return plt
 
-    def get_helmholtz_volume(self):
-        """Return Helmholtz free energy at volumes and temperatures."""
-        warnings.warn(
-            "QHA.get_helmholtz_volume() is deprecated."
-            "Use helmholtz_volume attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.helmholtz_volume
-
     def plot_helmholtz_volume(
-        self, thin_number=10, xlabel=r"Volume $(\AA^3)$", ylabel="Free energy"
-    ):
+        self,
+        thin_number: int = 10,
+        xlabel: str = r"Volume $(\AA^3)$",
+        ylabel: str = "Free energy",
+    ) -> Any:
         """Return pyplot of Helmholtz free energes vs volume at temperatures."""
         import matplotlib.pyplot as plt
 
@@ -472,8 +524,10 @@ class QHA:
         return plt
 
     def plot_pdf_helmholtz_volume(
-        self, thin_number=10, filename="helmholtz-volume.pdf"
-    ):
+        self,
+        thin_number: int = 10,
+        filename: str | os.PathLike = "helmholtz-volume.pdf",
+    ) -> None:
         """Plot Helmholtz free energes vs volume at temperatures in pdf."""
         import matplotlib.pyplot as plt
 
@@ -489,11 +543,24 @@ class QHA:
         plt.savefig(filename)
         plt.close()
 
-    def write_helmholtz_volume(self, filename="helmholtz-volume.dat"):
+    def write_helmholtz_volume(
+        self, filename: str | os.PathLike = "helmholtz-volume.dat"
+    ) -> None:
         """Write Helmholtz free energy vs volume in file."""
+        if (
+            self._free_energies is None
+            or self._equiv_parameters is None
+            or self._temperatures is None
+        ):
+            raise RuntimeError("Run QHA.run() to compute free energies.")
         w = open(filename, "w")
         for i, (t, ep, fe) in enumerate(
-            zip(self._temperatures, self._equiv_parameters, self._free_energies)
+            zip(
+                self._temperatures,
+                self._equiv_parameters,
+                self._free_energies,
+                strict=True,
+            )
         ):
             if i == self._len:
                 break
@@ -506,9 +573,17 @@ class QHA:
         w.close()
 
     def write_helmholtz_volume_fitted(
-        self, thin_number, filename="helholtz-volume_fitted.dat"
-    ):
+        self,
+        thin_number: int,
+        filename: str | os.PathLike = "helholtz-volume_fitted.dat",
+    ) -> None:
         """Write Helmholtz free energy (fitted) vs volume in file."""
+        assert self._temperatures is not None
+        assert self._equiv_parameters is not None
+        assert self._equiv_volumes is not None
+        assert self._equiv_energies is not None
+        assert self._free_energies is not None
+
         if self._energy_plot_factor is None:
             _energy_plot_factor = 1
         else:
@@ -544,7 +619,7 @@ class QHA:
                     np.array(self._free_energies[i]) * _energy_plot_factor - e0
                 )
                 _data_eos.append(
-                    self._eos(volume_points, *self._equiv_parameters[i])
+                    self._eos(volume_points, self._equiv_parameters[i])
                     * _energy_plot_factor
                     - e0
                 )
@@ -555,34 +630,27 @@ class QHA:
 
         with open(filename, "w") as w:
             w.write("# Volume points\n")
-            for j, k in zip(self._volumes, data_vol_points):
+            for j, k in zip(self._volumes, data_vol_points, strict=True):
                 w.write("%10.5f " % j)
                 for ll in k:
                     w.write("%10.5f" % ll)
                 w.write("\n")
             w.write("\n# Fitted data\n")
 
-            for m, n in zip(volume_points, data_eos):
+            for m, n in zip(volume_points, data_eos, strict=True):
                 w.write("%10.5f " % m)
                 for ll in n:
                     w.write("%10.5f" % ll)
                 w.write("\n")
             w.write("\n# Minimas\n")
-            for a, b in zip(selected_volumes, data_min):
+            for a, b in zip(selected_volumes, data_min, strict=True):
                 w.write("%10.5f %10.5f %s" % (a, b, "\n"))
             w.write("\n")
 
-    def get_volume_temperature(self):
-        """Return equilibrium volumes at temperatures."""
-        warnings.warn(
-            "QHA.get_volume_temperature() is deprecated."
-            "Use volume_temperature attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.volume_temperature
-
-    def plot_volume_temperature(self, exp_data=None):
+    def plot_volume_temperature(
+        self,
+        exp_data: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+    ) -> Any:
         """Return pyplot of volume vs temperature."""
         import matplotlib.pyplot as plt
 
@@ -592,8 +660,10 @@ class QHA:
         return plt
 
     def plot_pdf_volume_temperature(
-        self, exp_data=None, filename="volume-temperature.pdf"
-    ):
+        self,
+        exp_data: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+        filename: str | os.PathLike = "volume-temperature.pdf",
+    ) -> None:
         """Plot volume vs temperature in pdf."""
         import matplotlib.pyplot as plt
 
@@ -609,26 +679,22 @@ class QHA:
         plt.savefig(filename)
         plt.close()
 
-    def write_volume_temperature(self, filename="volume-temperature.dat"):
+    def write_volume_temperature(
+        self, filename: str | os.PathLike = "volume-temperature.dat"
+    ) -> None:
         """Write volume vs temperature in file."""
-        w = open(filename, "w")
-        for i in range(self._len):
-            w.write(
-                "%25.15f %25.15f\n" % (self._temperatures[i], self._equiv_volumes[i])
-            )
-        w.close()
+        assert self._temperatures is not None
+        assert self._equiv_volumes is not None
+        assert self._len is not None
 
-    def get_thermal_expansion(self):
-        """Return thermal expansion coefficients at temperatures."""
-        warnings.warn(
-            "QHA.get_thermal_expansion() is deprecated."
-            "Use thermal_expansion attribute.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.thermal_expansion
+        with open(filename, "w") as w:
+            for i in range(self._len):
+                w.write(
+                    "%25.15f %25.15f\n"
+                    % (self._temperatures[i], self._equiv_volumes[i])
+                )
 
-    def plot_thermal_expansion(self):
+    def plot_thermal_expansion(self) -> Any:
         """Return pyplot of thermal expansion vs temperature."""
         import matplotlib.pyplot as plt
 
@@ -637,7 +703,9 @@ class QHA:
 
         return plt
 
-    def plot_pdf_thermal_expansion(self, filename="thermal_expansion.pdf"):
+    def plot_pdf_thermal_expansion(
+        self, filename: str | os.PathLike = "thermal_expansion.pdf"
+    ) -> None:
         """Plot thermal expansion vs temperature in pdf."""
         import matplotlib.pyplot as plt
 
@@ -653,23 +721,30 @@ class QHA:
         plt.savefig(filename)
         plt.close()
 
-    def write_thermal_expansion(self, filename="thermal_expansion.dat"):
+    def write_thermal_expansion(
+        self, filename: str | os.PathLike = "thermal_expansion.dat"
+    ) -> None:
         """Write thermal expansion vs temperature in file."""
-        w = open(filename, "w")
-        for i in range(self._len):
-            w.write(
-                "%25.15f %25.15f\n"
-                % (self._temperatures[i], self._thermal_expansions[i])
-            )
-        w.close()
+        assert self._temperatures is not None
+        assert self._thermal_expansions is not None
+        assert self._len is not None
 
-    def get_gibbs_temperature(self):
+        with open(filename, "w") as w:
+            for i in range(self._len):
+                w.write(
+                    "%25.15f %25.15f\n"
+                    % (self._temperatures[i], self._thermal_expansions[i])
+                )
+
+    def get_gibbs_temperature(self) -> NDArray[np.double]:
         """Return Gibbs free energies at temperatures."""
         return self.gibbs_temperature
 
     def plot_gibbs_temperature(
-        self, xlabel="Temperature (K)", ylabel="Gibbs free energy"
-    ):
+        self,
+        xlabel: str = "Temperature (K)",
+        ylabel: str = "Gibbs free energy (eV)",
+    ) -> Any:
         """Return pyplot Gibbs free energy vs temperature."""
         import matplotlib.pyplot as plt
 
@@ -678,7 +753,9 @@ class QHA:
 
         return plt
 
-    def plot_pdf_gibbs_temperature(self, filename="gibbs-temperature.pdf"):
+    def plot_pdf_gibbs_temperature(
+        self, filename: str | os.PathLike = "gibbs-temperature.pdf"
+    ) -> None:
         """Plot Gibbs free energy vs temperature in pdf."""
         import matplotlib.pyplot as plt
 
@@ -694,22 +771,68 @@ class QHA:
         plt.savefig(filename)
         plt.close()
 
-    def write_gibbs_temperature(self, filename="gibbs-temperature.dat"):
+    def write_gibbs_temperature(
+        self, filename: str | os.PathLike = "gibbs-temperature.dat"
+    ) -> None:
         """Write Gibbs free energy vs temperature in file."""
-        w = open(filename, "w")
-        for i in range(self._len):
-            w.write(
-                "%20.15f %25.15f\n" % (self._temperatures[i], self._equiv_energies[i])
-            )
-        w.close()
+        assert self._temperatures is not None
+        assert self._equiv_energies is not None
+        assert self._len is not None
 
-    def get_bulk_modulus_temperature(self):
+        with open(filename, "w") as w:
+            for i in range(self._len):
+                w.write(
+                    "%20.15f %25.15f\n"
+                    % (self._temperatures[i], self._equiv_energies[i])
+                )
+
+    def get_entropy_temperature(self) -> NDArray[np.double]:
+        """Return entropy of the system at temperatures."""
+        return self.entropy_temperature
+
+    def write_entropy_temperature(
+        self, filename: str | os.PathLike = "entropy-temperature.dat"
+    ) -> None:
+        """Write entropy vs temperature in file."""
+        assert self._temperatures is not None
+        assert self._equiv_entropies is not None
+        assert self._len is not None
+
+        with open(filename, "w") as w:
+            for i in range(self._len):
+                w.write(
+                    "%20.15f %25.15f\n"
+                    % (self._temperatures[i], self._equiv_entropies[i])
+                )
+
+    def get_enthalpy_temperature(self) -> NDArray[np.double]:
+        """Return enthalpy of the system at temperatures."""
+        return self.enthalpy_temperature
+
+    def write_enthalpy_temperature(
+        self, filename: str | os.PathLike = "enthalpy-temperature.dat"
+    ) -> None:
+        """Write enthalpy vs temperature in file."""
+        assert self._temperatures is not None
+        assert self._equiv_enthalpies is not None
+        assert self._len is not None
+
+        with open(filename, "w") as w:
+            for i in range(self._len):
+                w.write(
+                    "%20.15f %25.15f\n"
+                    % (self._temperatures[i], self._equiv_enthalpies[i])
+                )
+
+    def get_bulk_modulus_temperature(self) -> NDArray[np.double]:
         """Return bulk moduli at temperatures."""
         return self.bulk_modulus_temperature
 
     def plot_bulk_modulus_temperature(
-        self, xlabel="Temperature (K)", ylabel="Bulk modulus"
-    ):
+        self,
+        xlabel: str = "Temperature (K)",
+        ylabel: str = "Bulk modulus",
+    ) -> Any:
         """Return pyplot of bulk modulus vs temperature."""
         import matplotlib.pyplot as plt
 
@@ -718,8 +841,8 @@ class QHA:
         return plt
 
     def plot_pdf_bulk_modulus_temperature(
-        self, filename="bulk_modulus-temperature.pdf"
-    ):
+        self, filename: str | os.PathLike = "bulk_modulus-temperature.pdf"
+    ) -> None:
         """Plot bulk modulus vs temperature in pdf."""
         import matplotlib.pyplot as plt
 
@@ -735,21 +858,30 @@ class QHA:
         plt.savefig(filename)
         plt.close()
 
-    def write_bulk_modulus_temperature(self, filename="bulk_modulus-temperature.dat"):
+    def write_bulk_modulus_temperature(
+        self, filename: str | os.PathLike = "bulk_modulus-temperature.dat"
+    ) -> None:
         """Write bulk modulus vs temperature in file."""
-        w = open(filename, "w")
-        for i in range(self._len):
-            w.write(
-                "%20.15f %25.15f\n"
-                % (self._temperatures[i], self._equiv_bulk_modulus[i])
-            )
-        w.close()
+        assert self._temperatures is not None
+        assert self._equiv_bulk_modulus is not None
+        assert self._len is not None
 
-    def get_heat_capacity_P_numerical(self):
-        """Return C_P by numerical differenciation at temperatures."""
+        with open(filename, "w") as w:
+            for i in range(self._len):
+                w.write(
+                    "%20.15f %25.15f\n"
+                    % (self._temperatures[i], self._equiv_bulk_modulus[i])
+                )
+
+    def get_heat_capacity_P_numerical(self) -> NDArray[np.double]:
+        """Return C_P by numerical differentiation at temperatures."""
         return self.heat_capacity_P_numerical
 
-    def plot_heat_capacity_P_numerical(self, Z=1, exp_data=None):
+    def plot_heat_capacity_P_numerical(
+        self,
+        Z: int = 1,
+        exp_data: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+    ) -> Any:
         """Return pyplot of C_P by numerical difference vs temperature."""
         import matplotlib.pyplot as plt
 
@@ -759,8 +891,10 @@ class QHA:
         return plt
 
     def plot_pdf_heat_capacity_P_numerical(
-        self, exp_data=None, filename="Cp-temperature.pdf"
-    ):
+        self,
+        exp_data: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+        filename: str | os.PathLike = "Cp-temperature.pdf",
+    ) -> None:
         """Plot C_P by numerical difference vs temperature in pdf."""
         import matplotlib.pyplot as plt
 
@@ -776,20 +910,29 @@ class QHA:
         plt.savefig(filename)
         plt.close()
 
-    def write_heat_capacity_P_numerical(self, filename="Cp-temperature.dat"):
+    def write_heat_capacity_P_numerical(
+        self, filename: str | os.PathLike = "Cp-temperature.dat"
+    ) -> None:
         """Write C_P by numerical difference vs temperature in file."""
-        w = open(filename, "w")
-        for i in range(self._len):
-            w.write(
-                "%20.15f %20.15f\n" % (self._temperatures[i], self._cp_numerical[i])
-            )
-        w.close()
+        assert self._temperatures is not None
+        assert self._cp_numerical is not None
+        assert self._len is not None
 
-    def get_heat_capacity_P_polyfit(self):
+        with open(filename, "w") as w:
+            for i in range(self._len):
+                w.write(
+                    "%20.15f %20.15f\n" % (self._temperatures[i], self._cp_numerical[i])
+                )
+
+    def get_heat_capacity_P_polyfit(self) -> NDArray[np.double]:
         """Return C_P by fitting at temperatures."""
         return self.heat_capacity_P_polyfit
 
-    def plot_heat_capacity_P_polyfit(self, Z=1, exp_data=None):
+    def plot_heat_capacity_P_polyfit(
+        self,
+        Z: int = 1,
+        exp_data: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+    ) -> Any:
         """Return pyplot of C_P by fittings vs temperature."""
         import matplotlib.pyplot as plt
 
@@ -799,8 +942,10 @@ class QHA:
         return plt
 
     def plot_pdf_heat_capacity_P_polyfit(
-        self, exp_data=None, filename="Cp-temperature_polyfit.pdf"
-    ):
+        self,
+        exp_data: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+        filename: str | os.PathLike = "Cp-temperature_polyfit.pdf",
+    ) -> None:
         """Plot C_P by fittings vs temperature in pdf."""
         import matplotlib.pyplot as plt
 
@@ -818,52 +963,63 @@ class QHA:
 
     def write_heat_capacity_P_polyfit(
         self,
-        filename="Cp-temperature_polyfit.dat",
-        filename_ev="entropy-volume.dat",
-        filename_cvv="Cv-volume.dat",
-        filename_dsdvt="dsdv-temperature.dat",
-    ):
+        filename: str | os.PathLike = "Cp-temperature_polyfit.dat",
+        filename_ev: str | os.PathLike = "entropy-volume.dat",
+        filename_cvv: str | os.PathLike = "Cv-volume.dat",
+        filename_dsdvt: str | os.PathLike = "dsdv-temperature.dat",
+    ) -> None:
         """Write C_P by fittings vs temperature in file."""
-        wve = open(filename_ev, "w")
-        wvcv = open(filename_cvv, "w")
-        for i in range(1, self._len):
-            t = self._temperatures[i]
-            wve.write("# temperature %20.15f\n" % t)
-            wve.write(
-                "# %20.15f %20.15f %20.15f %20.15f %20.15f\n"
-                % tuple(self._volume_entropy_parameters[i - 1])
-            )
-            wvcv.write("# temperature %20.15f\n" % t)
-            wvcv.write(
-                "# %20.15f %20.15f %20.15f %20.15f %20.15f\n"
-                % tuple(self._volume_cv_parameters[i - 1])
-            )
-            for ve, vcv in zip(self._volume_entropy[i - 1], self._volume_cv[i - 1]):
-                wve.write("%20.15f %20.15f\n" % tuple(ve))
-                wvcv.write("%20.15f %20.15f\n" % tuple(vcv))
-            wve.write("\n\n")
-            wvcv.write("\n\n")
-        wve.close()
-        wvcv.close()
+        assert self._temperatures is not None
+        assert self._cp_polyfit is not None
+        assert self._volume_entropy_parameters is not None
+        assert self._volume_cv_parameters is not None
+        assert self._volume_entropy is not None
+        assert self._volume_cv is not None
+        assert self._dsdv is not None
+        assert self._len is not None
 
-        w = open(filename, "w")
-        for i in range(self._len):
-            w.write("%20.15f %20.15f\n" % (self._temperatures[i], self._cp_polyfit[i]))
-        w.close()
+        with open(filename_ev, "w") as wve, open(filename_cvv, "w") as wvcv:
+            for i in range(1, self._len):
+                t = self._temperatures[i]
+                wve.write("# temperature %20.15f\n" % t)
+                wve.write(
+                    "# %20.15f %20.15f %20.15f %20.15f %20.15f\n"
+                    % tuple(self._volume_entropy_parameters[i - 1])
+                )
+                wvcv.write("# temperature %20.15f\n" % t)
+                wvcv.write(
+                    "# %20.15f %20.15f %20.15f %20.15f %20.15f\n"
+                    % tuple(self._volume_cv_parameters[i - 1])
+                )
+                for ve, vcv in zip(
+                    self._volume_entropy[i - 1], self._volume_cv[i - 1], strict=True
+                ):
+                    wve.write("%20.15f %20.15f\n" % tuple(ve))
+                    wvcv.write("%20.15f %20.15f\n" % tuple(vcv))
+                wve.write("\n\n")
+                wvcv.write("\n\n")
 
-        w = open(filename_dsdvt, "w")  # GPa
-        for i in range(self._len):
-            w.write(
-                "%20.15f %20.15f\n"
-                % (self._temperatures[i], self._dsdv[i] * 1e21 / Avogadro)
-            )
-        w.close()
+        with open(filename, "w") as w:
+            for i in range(self._len):
+                w.write(
+                    "%20.15f %20.15f\n" % (self._temperatures[i], self._cp_polyfit[i])
+                )
 
-    def get_gruneisen_temperature(self):
+        with open(filename_dsdvt, "w") as w:  # GPa
+            for i in range(self._len):
+                w.write(
+                    "%20.15f %20.15f\n"
+                    % (
+                        self._temperatures[i],
+                        self._dsdv[i] * 1e21 / get_physical_units().Avogadro,
+                    )
+                )
+
+    def get_gruneisen_temperature(self) -> NDArray[np.double]:
         """Return Grueneisen parameters at temperatures."""
         return self.gruneisen_temperature
 
-    def plot_gruneisen_temperature(self):
+    def plot_gruneisen_temperature(self) -> Any:
         """Return pyplot of Grueneisen parameter vs temperature."""
         import matplotlib.pyplot as plt
 
@@ -872,7 +1028,9 @@ class QHA:
 
         return plt
 
-    def plot_pdf_gruneisen_temperature(self, filename="gruneisen-temperature.pdf"):
+    def plot_pdf_gruneisen_temperature(
+        self, filename: str | os.PathLike = "gruneisen-temperature.pdf"
+    ) -> None:
         """Plot Grueneisen parameter vs temperature in pdf."""
         import matplotlib.pyplot as plt
 
@@ -888,19 +1046,34 @@ class QHA:
         plt.savefig(filename)
         plt.close()
 
-    def write_gruneisen_temperature(self, filename="gruneisen-temperature.dat"):
+    def write_gruneisen_temperature(
+        self, filename: str | os.PathLike = "gruneisen-temperature.dat"
+    ) -> None:
         """Write Grueneisen parameter vs temperature in file."""
-        w = open(filename, "w")
-        for i in range(self._len):
-            w.write(
-                "%20.15f %25.15f\n"
-                % (self._temperatures[i], self._gruneisen_parameters[i])
-            )
-        w.close()
+        assert self._temperatures is not None
+        assert self._gruneisen_parameters is not None
+        assert self._len is not None
+
+        with open(filename, "w") as w:
+            for i in range(self._len):
+                w.write(
+                    "%20.15f %25.15f\n"
+                    % (self._temperatures[i], self._gruneisen_parameters[i])
+                )
 
     def _plot_helmholtz_volume(
-        self, ax, thin_number=10, xlabel=r"Volume $(\AA^3)$", ylabel="Free energy"
-    ):
+        self,
+        ax: Any,
+        thin_number: int = 10,
+        xlabel: str = r"Volume $(\AA^3)$",
+        ylabel: str = "Free energy",
+    ) -> None:
+        assert self._temperatures is not None
+        assert self._equiv_parameters is not None
+        assert self._equiv_volumes is not None
+        assert self._equiv_energies is not None
+        assert self._free_energies is not None
+
         if self._energy_plot_factor is None:
             _energy_plot_factor = 1
             _ylabel = ylabel + " (eV)"
@@ -943,7 +1116,7 @@ class QHA:
                 )
                 ax.plot(
                     volume_points,
-                    self._eos(volume_points, *self._equiv_parameters[i])
+                    self._eos(volume_points, self._equiv_parameters[i])
                     * _energy_plot_factor
                     - e0,
                     "b-",
@@ -971,8 +1144,16 @@ class QHA:
         ax.set_ylabel(_ylabel)
 
     def _plot_volume_temperature(
-        self, ax, exp_data=None, xlabel="Temperature (K)", ylabel=r"Volume $(\AA^3)$"
-    ):
+        self,
+        ax: Any,
+        exp_data: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+        xlabel: str = "Temperature (K)",
+        ylabel: str = r"Volume $(\AA^3)$",
+    ) -> None:
+        assert self._temperatures is not None
+        assert self._equiv_volumes is not None
+        assert self._len is not None
+
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         ax.plot(self._temperatures[: self._len], self._equiv_volumes[: self._len], "r-")
@@ -983,31 +1164,42 @@ class QHA:
 
     def _plot_thermal_expansion(
         self,
-        ax,
-        xlabel="Temperature (K)",
-        ylabel=r"Thermal expansion $(\mathrm{K}^{-1})$",
-    ):
+        ax: Any,
+        xlabel: str = "Temperature (K)",
+        ylabel: str = r"Thermal expansion $(\mathrm{K}^{-1})$",
+    ) -> None:
+        assert self._temperatures is not None
+        assert self._thermal_expansions is not None
+        assert self._len is not None
+
         from matplotlib.ticker import ScalarFormatter
 
         class FixedScaledFormatter(ScalarFormatter):
-            def __init__(self):
+            def __init__(self) -> None:
                 super().__init__(useMathText=True)
 
-            def _set_orderOfMagnitude(self, range):
+            def _set_orderOfMagnitude(self, range: float) -> None:
                 self.orderOfMagnitude = -6
 
         ax.yaxis.set_major_formatter(FixedScaledFormatter())
         ax.ticklabel_format(style="sci", axis="y", scilimits=(0, 0))
 
-        beta = np.array(self._thermal_expansions)
+        beta = self._thermal_expansions
         ax.plot(self._temperatures[: self._len], beta[: self._len], "r-")
         ax.set_xlim(self._temperatures[0], self._temperatures[self._len - 1])
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
 
     def _plot_gibbs_temperature(
-        self, ax, xlabel="Temperature (K)", ylabel="Gibbs free energy (eV)"
-    ):
+        self,
+        ax: Any,
+        xlabel: str = "Temperature (K)",
+        ylabel: str = "Gibbs free energy (eV)",
+    ) -> None:
+        assert self._temperatures is not None
+        assert self._equiv_energies is not None
+        assert self._len is not None
+
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         ax.plot(
@@ -1016,8 +1208,15 @@ class QHA:
         ax.set_xlim(self._temperatures[0], self._temperatures[self._len - 1])
 
     def _plot_bulk_modulus_temperature(
-        self, ax, xlabel="Temperature (K)", ylabel="Bulk modulus (GPa)"
-    ):
+        self,
+        ax: Any,
+        xlabel: str = "Temperature (K)",
+        ylabel: str = "Bulk modulus (GPa)",
+    ) -> None:
+        assert self._temperatures is not None
+        assert self._equiv_bulk_modulus is not None
+        assert self._len is not None
+
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         ax.plot(
@@ -1027,17 +1226,21 @@ class QHA:
 
     def _plot_heat_capacity_P_numerical(
         self,
-        ax,
-        Z=1,
-        exp_data=None,
-        xlabel="Temperature (K)",
-        ylabel=r"$C\mathrm{_P}$ $\mathrm{(J/mol\cdot K)}$",
-    ):
+        ax: Any,
+        Z: int = 1,
+        exp_data: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+        xlabel: str = "Temperature (K)",
+        ylabel: str = r"$C\mathrm{_P}$ $\mathrm{(J/mol\cdot K)}$",
+    ) -> None:
+        assert self._temperatures is not None
+        assert self._cp_numerical is not None
+        assert self._len is not None
+
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         ax.plot(
             self._temperatures[: self._len],
-            np.array(self._cp_numerical[: self._len]) / Z,
+            self._cp_numerical[: self._len] / Z,
             "r-",
         )
 
@@ -1049,17 +1252,21 @@ class QHA:
 
     def _plot_heat_capacity_P_polyfit(
         self,
-        ax,
-        Z=1,
-        exp_data=None,
-        xlabel="Temperature (K)",
-        ylabel=r"$C\mathrm{_P}$ $\mathrm{(J/mol\cdot K)}$",
-    ):
+        ax: Any,
+        Z: int = 1,
+        exp_data: tuple[NDArray[np.double], NDArray[np.double]] | None = None,
+        xlabel: str = "Temperature (K)",
+        ylabel: str = r"$C\mathrm{_P}$ $\mathrm{(J/mol\cdot K)}$",
+    ) -> None:
+        assert self._temperatures is not None
+        assert self._cp_polyfit is not None
+        assert self._len is not None
+
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         ax.plot(
             self._temperatures[: self._len],
-            np.array(self._cp_polyfit[: self._len]) / Z,
+            self._cp_polyfit[: self._len] / Z,
             "r-",
         )
 
@@ -1070,8 +1277,15 @@ class QHA:
         ax.set_xlim(self._temperatures[0], self._temperatures[self._len - 1])
 
     def _plot_gruneisen_temperature(
-        self, ax, xlabel="Temperature (K)", ylabel="Gruneisen parameter"
-    ):
+        self,
+        ax: Any,
+        xlabel: str = "Temperature (K)",
+        ylabel: str = "Gruneisen parameter",
+    ) -> None:
+        assert self._temperatures is not None
+        assert self._gruneisen_parameters is not None
+        assert self._len is not None
+
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         ax.plot(
@@ -1081,120 +1295,104 @@ class QHA:
         )
         ax.set_xlim(self._temperatures[0], self._temperatures[self._len - 1])
 
-    def _set_thermal_expansion(self):
-        beta = [0.0]
-        for i in range(1, self._num_elems - 1):
-            dt = self._temperatures[i + 1] - self._temperatures[i - 1]
-            dv = self._equiv_volumes[i + 1] - self._equiv_volumes[i - 1]
-            beta.append(dv / dt / self._equiv_volumes[i])
+    def _set_thermal_expansion(self) -> None:
+        assert self._temperatures is not None
+        assert self._equiv_volumes is not None
 
-        self._thermal_expansions = beta
+        self._thermal_expansions = compute_volumetric_thermal_expansion(
+            self._temperatures, self._equiv_volumes
+        )
 
-    def _set_heat_capacity_P_numerical(self):
-        cp = []
-        g = np.array(self._equiv_energies) * EvTokJmol * 1000
-        cp.append(0.0)
+    def _set_heat_capacity_P_numerical(self) -> None:
+        assert self._temperatures is not None
+        assert self._equiv_energies is not None
 
-        for i in range(1, self._num_elems - 1):
-            t = self._temperatures[i]
-            parameters = np.polyfit(
-                self._temperatures[i - 1 : i + 2], g[i - 1 : i + 2], 2
-            )
-            cp.append(-(2 * parameters[0]) * t)
+        # phonopy.qha.calc works in eV/K; this class reports J/K/mol.
+        self._cp_numerical = (
+            compute_heat_capacity_p_numerical(self._temperatures, self._equiv_energies)
+            * _ev_to_jmol()
+        )
 
-        self._cp_numerical = cp
+    def _set_heat_capacity_P_polyfit(self) -> None:
+        assert self._temperatures is not None
+        assert self._equiv_volumes is not None
+        assert self._cv is not None
+        assert self._entropy is not None
+        assert self._num_elems is not None
 
-    def _set_heat_capacity_P_polyfit(self):
-        cp = [0.0]
-        dsdv = [0.0]
-        self._volume_entropy_parameters = []
-        self._volume_cv_parameters = []
-        self._volume_entropy = []
-        self._volume_cv = []
+        # The polynomial fits are linear in the fitted data, so scaling
+        # their coefficients converts them back to J/K/mol as well.
+        ev_to_jmol = _ev_to_jmol()
+        result = compute_heat_capacity_p_polyfit(
+            self._temperatures,
+            self._volumes,
+            self._equiv_volumes,
+            self._cv / ev_to_jmol,
+            self._entropy / ev_to_jmol,
+        )
+        self._cp_polyfit = result.cp * ev_to_jmol
+        self._dsdv = result.dsdv * ev_to_jmol
+        self._volume_cv_parameters = [
+            p * ev_to_jmol for p in result.volume_cv_parameters
+        ]
+        self._volume_entropy_parameters = [
+            p * ev_to_jmol for p in result.volume_entropy_parameters
+        ]
+        self._volume_cv = [
+            np.array([self._volumes, self._cv[j]]).T
+            for j in range(1, self._num_elems - 1)
+        ]
+        self._volume_entropy = [
+            np.array([self._volumes, self._entropy[j]]).T
+            for j in range(1, self._num_elems - 1)
+        ]
 
-        for j in range(1, self._num_elems - 1):
-            t = self._temperatures[j]
-            x = self._equiv_volumes[j]
+    def _set_entropy_and_enthalpy(self) -> None:
+        assert self._temperatures is not None
+        assert self._equiv_volumes is not None
+        assert self._equiv_energies is not None
+        assert self._entropy is not None
 
-            try:
-                parameters = np.polyfit(self._volumes, self._cv[j], 4)
-            except np.lib.polynomial.RankWarning as exc:
-                msg = ["Failed to fit heat capacities to polynomial of degree 4."]
-                if len(self._volumes) < 5:
-                    msg += ["At least 5 volume points are needed for the fitting."]
-                raise RuntimeError("\n".join(msg)) from exc
+        # S_el = -(dF_el/dT)_V is not stored on this path, so S and H
+        # from volume combinations are only exact for static U(V).
+        if self._electronic_energies.ndim != 1:
+            self._equiv_entropies = None
+            self._equiv_enthalpies = None
+            return
 
-            cv_p = np.dot(parameters, np.array([x**4, x**3, x**2, x, 1]))
-            self._volume_cv_parameters.append(parameters)
+        ev_to_jmol = _ev_to_jmol()
+        result = compute_entropy_enthalpy_temperature(
+            self._temperatures,
+            self._volumes,
+            self._equiv_volumes,
+            self._entropy / ev_to_jmol,
+            self._equiv_energies,
+        )
+        self._equiv_entropies = result.entropy * ev_to_jmol
+        self._equiv_enthalpies = result.enthalpy
 
-            try:
-                parameters = np.polyfit(self._volumes, self._entropy[j], 4)
-            except np.lib.polynomial.RankWarning as exc:
-                msg = ["Failed to fit entropies to polynomial of degree 4."]
-                if len(self._volumes) < 5:
-                    msg += ["At least 5 volume points are needed for the fitting."]
-                raise RuntimeError("\n".join(msg)) from exc
+    def _set_gruneisen_parameter(self) -> None:
+        assert self._equiv_volumes is not None
+        assert self._equiv_bulk_modulus is not None
+        assert self._thermal_expansions is not None
+        assert self._cv is not None
 
-            dsdv_t = np.dot(parameters[:4], np.array([4 * x**3, 3 * x**2, 2 * x, 1]))
-            self._volume_entropy_parameters.append(parameters)
+        self._gruneisen_parameters = compute_gruneisen_parameters(
+            self._volumes,
+            self._equiv_volumes,
+            self._equiv_bulk_modulus / get_physical_units().EVAngstromToGPa,
+            self._thermal_expansions,
+            self._cv / _ev_to_jmol(),
+        )
 
-            try:
-                parameters = np.polyfit(
-                    self._temperatures[j - 1 : j + 2],
-                    self._equiv_volumes[j - 1 : j + 2],
-                    2,
-                )
-            except np.lib.polynomial.RankWarning as exc:
-                msg = (
-                    "Failed to fit equilibrium volumes vs T to "
-                    "polynomial of degree 2."
-                )
-                raise RuntimeError(msg) from exc
-            dvdt = parameters[0] * 2 * t + parameters[1]
-
-            cp.append(cv_p + t * dvdt * dsdv_t)
-            dsdv.append(dsdv_t)
-
-            self._volume_cv.append(np.array([self._volumes, self._cv[j]]).T)
-            self._volume_entropy.append(np.array([self._volumes, self._entropy[j]]).T)
-
-        self._cp_polyfit = cp
-        self._dsdv = dsdv
-
-    def _set_gruneisen_parameter(self):
-        gamma = [0]
-        for i in range(1, self._num_elems - 1):
-            v = self._equiv_volumes[i]
-            kt = self._equiv_bulk_modulus[i]
-            beta = self._thermal_expansions[i]
-            try:
-                parameters = np.polyfit(self._volumes, self._cv[i], 4)
-            except np.lib.polynomial.RankWarning as exc:
-                msg = ["Failed to fit heat capacities to polynomial of degree 4."]
-                if len(self._volumes) < 5:
-                    msg += ["At least 5 volume points are needed for the fitting."]
-                raise RuntimeError("\n".join(msg)) from exc
-            cv = (
-                np.dot(parameters, [v**4, v**3, v**2, v, 1])
-                / v
-                / 1000
-                / EvTokJmol
-                * EVAngstromToGPa
-            )
-            if cv < 1e-10:
-                gamma.append(0.0)
-            else:
-                gamma.append(beta * kt / cv)
-        self._gruneisen_parameters = gamma
-
-    def _get_num_elems(self, temperatures):
+    def _get_num_elems(self, temperatures: NDArray[np.double]) -> int:
         if self._t_max is None:
             return len(temperatures)
         else:
             i = np.argmin(np.abs(temperatures - self._t_max))
-            return i + 1
+            return int(i) + 1
 
-    def _set_rcParams(self, plt):
+    def _set_rcParams(self, plt: Any) -> None:
         plt.rcParams["backend"] = "PDF"
         plt.rcParams["pdf.fonttype"] = 42
         plt.rcParams["font.family"] = "serif"

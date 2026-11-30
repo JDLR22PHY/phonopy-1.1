@@ -1,65 +1,49 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """File I/O related routines."""
-
-# Copyright (C) 2011 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
 
 from __future__ import annotations
 
 import io
+import os
 import pathlib
 import sys
-from typing import Optional
+import typing
+import warnings
+from collections.abc import Sequence
+from types import ModuleType
+from typing import Literal
 
 import numpy as np
-import yaml
+import yaml  # type: ignore[import-untyped]
+from numpy.typing import NDArray
 
 try:
-    from yaml import CLoader as Loader
+    from yaml import CLoader as Loader  # type: ignore[import-untyped]
 except ImportError:
-    from yaml import Loader
+    from yaml import Loader  # type: ignore[import-untyped]
 
 from phonopy.cui.settings import fracval
+from phonopy.exception import BORNFileParseError
+from phonopy.harmonic.displacement import (
+    DisplacementDataset,
+    Type1DisplacementDataset,
+    Type2DisplacementDataset,
+)
 from phonopy.structure.atoms import PhonopyAtoms
 from phonopy.structure.dataset import get_displacements_and_forces
 from phonopy.structure.symmetry import Symmetry, elaborate_borns_and_epsilon
 from phonopy.utils import similarity_transformation
 
+if typing.TYPE_CHECKING:
+    from phonopy.harmonic.dynamical_matrix import NacParams
+
 
 #
 # FORCE_SETS
 #
-def write_FORCE_SETS(dataset, filename="FORCE_SETS"):
+def write_FORCE_SETS(
+    dataset: DisplacementDataset, filename: str | os.PathLike = "FORCE_SETS"
+) -> None:
     """Write FORCE_SETS from dataset.
 
     See more detail in ``get_FORCE_SETS_lines``.
@@ -71,7 +55,9 @@ def write_FORCE_SETS(dataset, filename="FORCE_SETS"):
         w.write("\n")
 
 
-def get_FORCE_SETS_lines(dataset, forces=None):
+def get_FORCE_SETS_lines(
+    dataset: DisplacementDataset, forces: NDArray[np.double] | None = None
+) -> list[str]:
     """Generate FORCE_SETS string.
 
     See the format of dataset in the docstring of
@@ -86,98 +72,201 @@ def get_FORCE_SETS_lines(dataset, forces=None):
         if forces is not None:
             dataset["forces"] = forces
         return _get_FORCE_SETS_lines_type2(dataset)
+    else:
+        raise RuntimeError("Unknown dataset format.")
 
 
-def _get_FORCE_SETS_lines_type1(dataset, forces=None):
+def _get_FORCE_SETS_lines_type1(
+    dataset: Type1DisplacementDataset, forces: NDArray[np.double] | None = None
+) -> list[str]:
     num_atom = dataset["natom"]
     displacements = dataset["first_atoms"]
     if forces is None:
-        _forces = [x["forces"] for x in dataset["first_atoms"]]
+        forces_list: list[NDArray] = [x["forces"] for x in dataset["first_atoms"]]
     else:
-        _forces = forces
+        forces_list = list(forces)
+
+    # For mixed-species (site-mixture) supercells, per-disp forces carry
+    # one row per expanded constituent, which exceeds the supercell site
+    # count stored in ``natom``. Write the row count actually present in
+    # the force block on line 1 (n_expanded) so the parser can detect
+    # expanded mode by comparing it against the supercell size.
+    header_atom_count = num_atom
+    if forces_list:
+        header_atom_count = max(num_atom, forces_list[0].shape[0])
 
     lines = []
-    lines.append("%-5d" % num_atom)
+    lines.append("%-5d" % header_atom_count)
     lines.append("%-5d" % len(displacements))
     for count, disp in enumerate(displacements):
         lines.append("")
         lines.append("%-5d" % (disp["number"] + 1))
         lines.append("%20.16f %20.16f %20.16f" % tuple(disp["displacement"]))
-        for f in _forces[count]:
+        for f in forces_list[count]:
             lines.append("%15.10f %15.10f %15.10f" % tuple(f))
 
     return lines
 
 
-def _get_FORCE_SETS_lines_type2(dataset):
+def _get_FORCE_SETS_lines_type2(dataset: Type2DisplacementDataset) -> list[str]:
+    disps_shape = np.shape(dataset["displacements"])
+    forces_shape = np.shape(dataset["forces"])
+    if disps_shape != forces_shape:
+        raise ValueError(
+            f"Shape mismatch between displacements {disps_shape} and forces "
+            f"{forces_shape} in type-2 dataset."
+        )
     lines = []
-    for displacements, forces in zip(dataset["displacements"], dataset["forces"]):
-        for d, f in zip(displacements, forces):
+    for displacements, forces in zip(
+        dataset["displacements"], dataset["forces"], strict=True
+    ):
+        for d, f in zip(displacements, forces, strict=True):
             lines.append(("%15.8f" * 6) % (tuple(d) + tuple(f)))
 
     return lines
 
 
-def parse_FORCE_SETS(natom=None, filename="FORCE_SETS", to_type2=False):
+def parse_FORCE_SETS(
+    filename: str | os.PathLike = "FORCE_SETS",
+    *,
+    natom: int | None = None,
+    to_type2: bool | None = None,
+) -> DisplacementDataset:
     """Parse FORCE_SETS from file.
 
-    to_type2 : bool
-        dataset of type2 is returned when True.
+    The type of FORCE_SETS is decided from its first line (see
+    ``get_FORCE_SETS_type``).
+
+    Parameters
+    ----------
+    filename : str or os.PathLike, optional
+        FORCE_SETS file. Default is "FORCE_SETS".
+    natom : int or None, optional
+        Number of forces of each supercell calculated by the calculator.
+        Default is None.
+
+        For type-1 FORCE_SETS, ``natom`` is usually None, and the number of
+        forces on its first line is used as ``"natom"`` of the dataset. When
+        ``natom`` is given, it has to be the number on the first line.
+
+        Type-2 FORCE_SETS has no number of forces, and ``natom`` is given to
+        group its lines into the supercells. With the merge scheme of site
+        mixture, it is the number of atoms of the unmerged supercell. With
+        None, the lines are not grouped, and the displacements and the forces
+        have the shape (number of lines, 3).
+    to_type2 : bool, optional
+        Deprecated. When True, type-1 FORCE_SETS is returned as a type-2
+        dataset. Use ``phonopy.structure.dataset.get_displacements_and_forces``
+        instead. Default is None, which is False.
 
     Returns
     -------
-    dataset : dict
+    dataset : DisplacementDataset
         Displacement dataset. See Phonopy.dataset.
 
     """
-    with open(filename, "r") as f:
+    # REMOVE-AT-V5
+    if isinstance(filename, (int, np.integer)):
+        warnings.warn(
+            "The first argument of parse_FORCE_SETS is filename. Give natom as "
+            "a keyword argument.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        natom = int(filename)
+        filename = "FORCE_SETS"
+    with open(filename) as f:
         return _get_dataset(
             f,
             natom=natom,
-            to_type2=to_type2,
+            to_type2=_get_to_type2(to_type2, "parse_FORCE_SETS"),
         )
 
 
-def parse_FORCE_SETS_from_strings(strings, natom=None, to_type2=False):
-    """Parse FORCE_SETS from strings."""
-    return _get_dataset(io.StringIO(strings), natom=natom, to_type2=to_type2)
+def get_FORCE_SETS_type(filename: str | os.PathLike = "FORCE_SETS") -> Literal[1, 2]:
+    """Return type of FORCE_SETS, 1 or 2, from its first line.
+
+    The first line of type-1 FORCE_SETS has the number of atoms, and each line
+    of type-2 FORCE_SETS has a displacement and a force.
+
+    """
+    with open(filename) as f:
+        return _get_dataset_type(_get_line_ignore_blank(f).split())
 
 
-def _get_dataset(f, natom=None, to_type2=False):
+def parse_FORCE_SETS_from_strings(
+    strings: str, *, natom: int | None = None, to_type2: bool | None = None
+) -> DisplacementDataset:
+    """Parse FORCE_SETS from strings.
+
+    See ``parse_FORCE_SETS`` for the parameters.
+
+    """
+    return _get_dataset(
+        io.StringIO(strings),
+        natom=natom,
+        to_type2=_get_to_type2(to_type2, "parse_FORCE_SETS_from_strings"),
+    )
+
+
+def _get_to_type2(to_type2: bool | None, func_name: str) -> bool:
+    """Return to_type2, warning that the parameter is deprecated when given."""
+    if to_type2 is None:
+        return False
+    # REMOVE-AT-V5
+    warnings.warn(
+        f"to_type2 of {func_name} is deprecated. Use "
+        "phonopy.structure.dataset.get_displacements_and_forces instead.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    return to_type2
+
+
+def _get_dataset(
+    f: typing.TextIO, natom: int | None = None, to_type2: bool = False
+) -> DisplacementDataset:
     first_line_ary = _get_line_ignore_blank(f).split()
     f.seek(0)
-    if len(first_line_ary) == 1:
-        if natom is None or int(first_line_ary[0]) == natom:
-            dataset = _get_dataset_type1(f)
-        else:
-            msg = "Number of forces is not consistent with supercell setting."
-            raise RuntimeError(msg)
+    if _get_dataset_type(first_line_ary) == 1:
+        file_natom = int(first_line_ary[0])
+        if natom is not None and file_natom != natom:
+            raise RuntimeError(
+                f"Number of atoms in FORCE_SETS ({file_natom}) is not {natom}."
+            )
+        dataset = _get_dataset_type1(f)
 
         if to_type2:
-            disps, forces = get_displacements_and_forces(dataset)
+            disps, forces = get_displacements_and_forces(dataset)  # type: ignore[arg-type]
             return {"displacements": disps, "forces": forces}
         else:
             return dataset
 
-    elif len(first_line_ary) == 6:
-        return get_dataset_type2(f, natom)
+    return get_dataset_type2(f, natom)
 
 
-def _get_dataset_type1(f):
+def _get_dataset_type(first_line_ary: list[str]) -> Literal[1, 2]:
+    if len(first_line_ary) == 1:
+        return 1
+    if len(first_line_ary) == 6:
+        return 2
+    raise RuntimeError("Unknown dataset format.")
+
+
+def _get_dataset_type1(f: typing.TextIO) -> Type1DisplacementDataset:
     set_of_forces = []
     num_atom = int(_get_line_ignore_blank(f))
     num_displacements = int(_get_line_ignore_blank(f))
 
     for _ in range(num_displacements):
-        line = _get_line_ignore_blank(f)
-        atom_number = int(line)
-        line = _get_line_ignore_blank(f).split()
-        displacement = np.array([float(x) for x in line])
-        forces_tmp = []
+        atom_number = int(_get_line_ignore_blank(f))
+        disp_tokens = _get_line_ignore_blank(f).split()
+        displacement = np.array([float(x) for x in disp_tokens])
+        forces_rows: list[list[float]] = []
         for _ in range(num_atom):
-            line = _get_line_ignore_blank(f).split()
-            forces_tmp.append(np.array([float(x) for x in line]))
-        forces_tmp = np.array(forces_tmp, dtype="double")
+            force_tokens = _get_line_ignore_blank(f).split()
+            forces_rows.append([float(x) for x in force_tokens])
+        forces_tmp = np.array(forces_rows, dtype="double")
         forces = {
             "number": atom_number - 1,
             "displacement": displacement,
@@ -190,7 +279,9 @@ def _get_dataset_type1(f):
     return dataset
 
 
-def get_dataset_type2(f, natom):
+def get_dataset_type2(
+    f: typing.TextIO, natom: int | None = None
+) -> Type2DisplacementDataset:
     """Parse type2 FORCE_SETS text and return dataset."""
     data = np.loadtxt(f, dtype="double")
     if data.shape[1] != 6 or (natom and data.shape[0] % natom != 0):
@@ -210,14 +301,20 @@ def get_dataset_type2(f, natom):
     return dataset
 
 
-def _get_line_ignore_blank(f):
+def _get_line_ignore_blank(f: typing.TextIO) -> str:
     line = f.readline().strip()
     if line == "":
         line = _get_line_ignore_blank(f)
     return line
 
 
-def collect_forces(f, num_atom, hook, force_pos, word=None):
+def collect_forces(
+    f: typing.TextIO,
+    num_atom: int,
+    hook: str,
+    force_pos: Sequence[int],
+    word: str | None = None,
+) -> list[list[float]]:
     """General function to collect forces from lines of a text file.
 
     Parameters
@@ -270,7 +367,7 @@ def collect_forces(f, num_atom, hook, force_pos, word=None):
                 forces = []
                 break
         else:
-            return False
+            return []
 
         if len(forces) == num_atom:
             break
@@ -278,15 +375,22 @@ def collect_forces(f, num_atom, hook, force_pos, word=None):
     return forces
 
 
-def iter_collect_forces(filename, num_atom, hook, force_pos, word=None, max_iter=1000):
+def iter_collect_forces(
+    filename: str | os.PathLike,
+    num_atom: int,
+    hook: str,
+    force_pos: Sequence[int],
+    word: str | None = None,
+    max_iter: int = 1000,
+) -> list[list[float]]:
     """Repeat ``collect_forces`` to get the last set of forces in the file.
 
     Details of parameters are explained in ``collect_forces``.
 
     """
     with open(filename) as f:
-        forces = []
-        prev_forces = []
+        forces: list[list[float]] = []
+        prev_forces: list[list[float]] = []
 
         for i in range(max_iter):  # noqa B007
             forces = collect_forces(f, num_atom, hook, force_pos, word=word)
@@ -305,7 +409,11 @@ def iter_collect_forces(filename, num_atom, hook, force_pos, word=None, max_iter
 #
 # FORCE_CONSTANTS, force_constants.hdf5
 #
-def write_FORCE_CONSTANTS(force_constants, filename="FORCE_CONSTANTS", p2s_map=None):
+def write_FORCE_CONSTANTS(
+    force_constants: NDArray[np.double],
+    filename: str | os.PathLike = "FORCE_CONSTANTS",
+    p2s_map: NDArray[np.int64] | None = None,
+) -> None:
     """Write force constants in text file format.
 
     Parameters
@@ -318,7 +426,7 @@ def write_FORCE_CONSTANTS(force_constants, filename="FORCE_CONSTANTS", p2s_map=N
         Filename to be saved
     p2s_map: ndarray
         Primitive atom indices in supercell index system
-        dtype=intc
+        dtype=int64
 
     """
     lines = get_FORCE_CONSTANTS_lines(force_constants, p2s_map=p2s_map)
@@ -326,7 +434,9 @@ def write_FORCE_CONSTANTS(force_constants, filename="FORCE_CONSTANTS", p2s_map=N
         w.write("\n".join(lines))
 
 
-def get_FORCE_CONSTANTS_lines(force_constants, p2s_map=None):
+def get_FORCE_CONSTANTS_lines(
+    force_constants: NDArray[np.double], p2s_map: NDArray[np.int64] | None = None
+) -> list[str]:
     """Return text in FORCE_CONSTANTS format.
 
     See also ``write_FORCE_CONSTANTS``.
@@ -335,7 +445,7 @@ def get_FORCE_CONSTANTS_lines(force_constants, p2s_map=None):
     if p2s_map is not None and len(p2s_map) == force_constants.shape[0]:
         indices = p2s_map
     else:
-        indices = np.arange(force_constants.shape[0], dtype="intc")
+        indices = np.arange(force_constants.shape[0], dtype="int64")
 
     lines = []
     fc_shape = force_constants.shape
@@ -350,12 +460,12 @@ def get_FORCE_CONSTANTS_lines(force_constants, p2s_map=None):
 
 
 def write_force_constants_to_hdf5(
-    force_constants,
-    filename="force_constants.hdf5",
-    p2s_map=None,
-    physical_unit=None,
-    compression=None,
-):
+    force_constants: NDArray[np.double],
+    filename: str = "force_constants.hdf5",
+    p2s_map: NDArray[np.int64] | None = None,
+    physical_unit: str | None = None,
+    compression: Literal["gzip", "lzf"] | int | None = None,
+) -> None:
     """Write force constants in hdf5 format.
 
     Parameters
@@ -369,9 +479,9 @@ def write_force_constants_to_hdf5(
     p2s_map: ndarray
         Primitive atom indices in supercell index system
         shape=(n_patom,)
-        dtype=intc
+        dtype=int64
     physical_unit : str, optional
-        Physical unit used for force contants. Default is None.
+        Physical unit used for force constants. Default is None.
     compression : str or int, optional
         h5py's lossless compression filters (e.g., "gzip", "lzf").
         See the detail at docstring of h5py.Group.create_dataset. Default is
@@ -379,7 +489,7 @@ def write_force_constants_to_hdf5(
 
     """
     try:
-        import h5py
+        import h5py  # type: ignore[import-untyped]
     except ImportError as exc:
         raise ModuleNotFoundError("You need to install python-h5py.") from exc
 
@@ -390,13 +500,12 @@ def write_force_constants_to_hdf5(
         if p2s_map is not None:
             w.create_dataset("p2s_map", data=p2s_map)
         if physical_unit is not None:
-            dset = w.create_dataset(
-                "physical_unit", (1,), dtype="S%d" % len(physical_unit)
-            )
-            dset[0] = np.string_(physical_unit)
+            w.create_dataset("physical_unit", data=[physical_unit])
 
 
-def parse_FORCE_CONSTANTS(filename="FORCE_CONSTANTS", p2s_map=None):
+def parse_FORCE_CONSTANTS(
+    filename: str | os.PathLike = "FORCE_CONSTANTS", p2s_map: NDArray | None = None
+) -> NDArray:
     """Parse FORCE_CONSTANTS.
 
     Parameters
@@ -425,14 +534,18 @@ def parse_FORCE_CONSTANTS(filename="FORCE_CONSTANTS", p2s_map=None):
                     tensor.append([float(x) for x in fcfile.readline().split()])
                 force_constants[i, j] = tensor
 
-        check_force_constants_indices(idx, idx1, p2s_map, filename)
+        check_force_constants_indices(
+            tuple(idx), np.array(idx1, dtype="int64"), p2s_map, filename
+        )
 
         return force_constants
 
 
 def read_force_constants_hdf5(
-    filename="force_constants.hdf5", p2s_map=None, return_physical_unit=False
-):
+    filename: str | os.PathLike = "force_constants.hdf5",
+    p2s_map: NDArray | None = None,
+    return_physical_unit: bool = False,
+) -> NDArray | tuple[NDArray, str | None]:
     """Parse force_constants.hdf5.
 
     Parameters
@@ -447,7 +560,7 @@ def read_force_constants_hdf5(
 
     """
     try:
-        import h5py
+        import h5py  # type: ignore[import-untyped]
     except ImportError as exc:
         raise ModuleNotFoundError("You need to install python-h5py.") from exc
 
@@ -476,7 +589,12 @@ def read_force_constants_hdf5(
             return fc
 
 
-def check_force_constants_indices(shape, indices, p2s_map, filename):
+def check_force_constants_indices(
+    shape: tuple[int, ...],
+    indices: NDArray[np.int64],
+    p2s_map: NDArray[np.int64] | None,
+    filename: str | os.PathLike,
+) -> None:
     """Check consistency of force constants data type."""
     if shape[0] != shape[1] and p2s_map is not None:
         if len(p2s_map) != len(indices) or (p2s_map != indices).any():
@@ -489,12 +607,14 @@ def check_force_constants_indices(shape, indices, p2s_map, filename):
             raise RuntimeError("\n".join(lines))
 
 
-def parse_disp_yaml(filename="disp.yaml", return_cell=False):
+def parse_disp_yaml(
+    filename: str | os.PathLike = "disp.yaml", return_cell: bool = False
+) -> dict | tuple[dict, PhonopyAtoms]:
     """Read disp.yaml or phonopy_disp.yaml.
 
     This method was originally made for parsing disp.yaml. Later this
     started to work for phonopy_disp.yaml, too. But now this method is not
-    allowed to read phonopy_disp.yaml because of existance of PhonopyYaml
+    allowed to read phonopy_disp.yaml because of existence of PhonopyYaml
     class.
 
     """
@@ -532,7 +652,9 @@ def parse_disp_yaml(filename="disp.yaml", return_cell=False):
             return new_dataset
 
 
-def write_disp_yaml_from_dataset(dataset, supercell, filename="disp.yaml"):
+def write_disp_yaml_from_dataset(
+    dataset: dict, supercell: PhonopyAtoms, filename: str | os.PathLike = "disp.yaml"
+) -> None:
     """Write disp.yaml from dataset.
 
     This function is obsolete, because disp.yaml is obsolete.
@@ -544,7 +666,11 @@ def write_disp_yaml_from_dataset(dataset, supercell, filename="disp.yaml"):
     write_disp_yaml(displacements, supercell, filename=filename)
 
 
-def write_disp_yaml(displacements: dict, supercell: PhonopyAtoms, filename="disp.yaml"):
+def write_disp_yaml(
+    displacements: list,
+    supercell: PhonopyAtoms,
+    filename: str | os.PathLike = "disp.yaml",
+) -> None:
     """Write disp.yaml from displacements.
 
     This function is obsolete, because disp.yaml is obsolete.
@@ -552,27 +678,27 @@ def write_disp_yaml(displacements: dict, supercell: PhonopyAtoms, filename="disp
     """
     lines = []
     lines.append("natom: %4d" % len(supercell))
-    lines += _get_disp_yaml_lines(displacements, supercell)
+    lines += _get_disp_yaml_lines(displacements)
     lines.append(str(supercell))
 
     with open(filename, "w") as w:
         w.write("\n".join(lines))
 
 
-def _get_disp_yaml_lines(displacements, supercell):
+def _get_disp_yaml_lines(displacements: list) -> list[str]:
     lines = []
     lines.append("displacements:")
     for _, disp in enumerate(displacements):
         lines.append("- atom: %4d" % (disp[0] + 1))
         lines.append("  displacement:")
-        lines.append("    [ %20.16f,%20.16f,%20.16f ]" % tuple(disp[1:4]))
+        lines.append(f"    [ {disp[1]:z20.16f},{disp[2]:z20.16f},{disp[3]:z20.16f} ]")
     return lines
 
 
 #
 # DISP (old phonopy displacement format)
 #
-def parse_DISP(filename="DISP"):
+def parse_DISP(filename: str | os.PathLike = "DISP") -> list[list[float]]:
     """Parse DISP file.
 
     This function is obsolete, because DISP is obsolete.
@@ -592,7 +718,7 @@ def parse_DISP(filename="DISP"):
 #
 # Parse supercell in disp.yaml
 #
-def get_cell_from_disp_yaml(dataset):
+def get_cell_from_disp_yaml(dataset: dict) -> PhonopyAtoms:
     """Read cell from disp.yaml like file."""
     if "lattice" in dataset:
         lattice = dataset["lattice"]
@@ -625,9 +751,9 @@ def get_cell_from_disp_yaml(dataset):
 #
 # QPOINTS
 #
-def parse_QPOINTS(filename="QPOINTS"):
+def parse_QPOINTS(filename: str | os.PathLike = "QPOINTS") -> NDArray[np.double]:
     """Read QPOINTS file."""
-    with open(filename, "r") as f:
+    with open(filename) as f:
         num_qpoints = int(f.readline().strip())
         qpoints = []
         for _ in range(num_qpoints):
@@ -638,22 +764,27 @@ def parse_QPOINTS(filename="QPOINTS"):
 #
 # BORN
 #
-def write_BORN(primitive, borns, epsilon, filename="BORN"):
-    """Write BORN from NAC paramters."""
+def write_BORN(
+    primitive: PhonopyAtoms,
+    borns: NDArray[np.double],
+    epsilon: NDArray[np.double],
+    filename: str | os.PathLike = "BORN",
+) -> None:
+    """Write BORN from NAC parameters."""
     lines = get_BORN_lines(primitive, borns, epsilon)
     with open(filename, "w") as w:
         w.write("\n".join(lines))
 
 
 def get_BORN_lines(
-    unitcell,
-    borns,
-    epsilon,
-    factor=None,
-    primitive_matrix=None,
-    supercell_matrix=None,
-    symprec=1e-5,
-):
+    unitcell: PhonopyAtoms,
+    borns: NDArray[np.double],
+    epsilon: NDArray[np.double],
+    factor: float | None = None,
+    primitive_matrix: NDArray[np.double] | None = None,
+    supercell_matrix: NDArray[np.int64] | None = None,
+    symprec: float = 1e-5,
+) -> list[str]:
     """Generate text of BORN file."""
     borns, epsilon, atom_indices = elaborate_borns_and_epsilon(
         unitcell,
@@ -676,12 +807,18 @@ def get_BORN_lines(
     return lines
 
 
-def parse_BORN(primitive, symprec=1e-5, is_symmetry=True, filename="BORN"):
+def parse_BORN(
+    primitive: PhonopyAtoms,
+    symprec: float = 1e-5,
+    is_symmetry: bool = True,
+    filename: str | os.PathLike = "BORN",
+    lang: Literal["C", "Rust"] = "Rust",
+) -> NacParams:
     """Parse BORN file.
 
     Parameters
     ----------
-    primitive : Primitive
+    primitive : PhonopyAtoms
         Primitive cell.
     symprec : float, optional
         Symmetry tolerance. Default is 1e-5.
@@ -689,32 +826,47 @@ def parse_BORN(primitive, symprec=1e-5, is_symmetry=True, filename="BORN"):
         When True, parse values are symmetrized. Default is True.
     filename : str, optional
         Filename.
+    lang : Literal["C", "Rust"], optional
+        Backend used by the internal ``Symmetry`` construction
+        (atomic-permutation matcher). Default is "C".
 
     """
-    with open(filename, "r") as f:
-        return _parse_BORN_from_file_object(f, primitive, symprec, is_symmetry)
+    with open(filename) as f:
+        return _parse_BORN_from_file_object(
+            f, primitive, symprec, is_symmetry, lang=lang
+        )
 
 
 def parse_BORN_from_strings(
-    strings, primitive, symprec=1e-5, is_symmetry=True
-) -> Optional[dict]:
+    strings: str,
+    primitive: PhonopyAtoms,
+    symprec: float = 1e-5,
+    is_symmetry: bool = True,
+    lang: Literal["C", "Rust"] = "Rust",
+) -> NacParams:
     """Parse BORN file text.
 
     See `parse_BORN` for parameters.
 
     """
     f = io.StringIO(strings)
-    return _parse_BORN_from_file_object(f, primitive, symprec, is_symmetry)
+    return _parse_BORN_from_file_object(f, primitive, symprec, is_symmetry, lang=lang)
 
 
-def _parse_BORN_from_file_object(f, primitive, symprec, is_symmetry) -> Optional[dict]:
-    symmetry = Symmetry(primitive, symprec=symprec, is_symmetry=is_symmetry)
+def _parse_BORN_from_file_object(
+    f: typing.TextIO,
+    primitive: PhonopyAtoms,
+    symprec: float,
+    is_symmetry: bool,
+    lang: Literal["C", "Rust"] = "Rust",
+) -> NacParams:
+    symmetry = Symmetry(primitive, symprec=symprec, is_symmetry=is_symmetry, lang=lang)
     return get_born_parameters(f, primitive, symmetry)
 
 
 def get_born_parameters(
-    f: io.IOBase, primitive: PhonopyAtoms, prim_symmetry: Symmetry
-) -> Optional[dict]:
+    f: typing.TextIO, primitive: PhonopyAtoms, prim_symmetry: Symmetry
+) -> NacParams:
     """Parse BORN file text.
 
     Parameters
@@ -729,8 +881,8 @@ def get_born_parameters(
     """
     line_arr = f.readline().split()
     if len(line_arr) < 1:
-        print("BORN file format of line 1 is incorrect")
-        return None
+        msg = "BORN file format of line 1 is incorrect"
+        raise BORNFileParseError(msg)
 
     factor = None
     G_cutoff = None
@@ -755,8 +907,7 @@ def get_born_parameters(
     # Read dielectric constant
     line = f.readline().split()
     if not len(line) == 9:
-        print("BORN file format of line 2 is incorrect")
-        return None
+        raise BORNFileParseError("BORN file format of line 2 is incorrect")
     dielectric = np.reshape([float(x) for x in line], (3, 3))
 
     # Read Born effective charge
@@ -766,24 +917,31 @@ def get_born_parameters(
     for i in independent_atoms:
         line = f.readline().split()
         if len(line) == 0:
-            print("Number of lines for Born effect charge is not enough.")
-            return None
+            raise BORNFileParseError(
+                "Number of lines for Born effect charge is not enough."
+            )
         if not len(line) == 9:
-            print("BORN file format of line %d is incorrect" % (i + 3))
-            return None
+            raise BORNFileParseError(
+                "BORN file format of line %d is incorrect" % (i + 3)
+            )
         borns[i] = np.reshape([float(x) for x in line], (3, 3))
 
     # Check that the number of atoms in the BORN file was correct
     line = f.readline().split()
     if len(line) > 0:
-        print(
+        msg = (
             "Too many atoms in the BORN file (it should only contain "
             "symmetry-independent atoms)"
         )
-        return None
+        raise BORNFileParseError(msg)
 
     _expand_borns(borns, primitive, prim_symmetry)
-    non_anal = {"born": borns, "factor": factor, "dielectric": dielectric}
+    non_anal: NacParams = {
+        "born": borns,
+        "dielectric": dielectric,
+    }
+    if factor is not None:
+        non_anal["factor"] = factor
     if G_cutoff is not None:
         non_anal["G_cutoff"] = G_cutoff
     if Lambda is not None:
@@ -792,7 +950,9 @@ def get_born_parameters(
     return non_anal
 
 
-def _expand_borns(borns, primitive: PhonopyAtoms, prim_symmetry: Symmetry):
+def _expand_borns(
+    borns: NDArray[np.double], primitive: PhonopyAtoms, prim_symmetry: Symmetry
+) -> None:
     # Expand Born effective charges to all atoms in the primitive cell
     rotations = prim_symmetry.symmetry_operations["rotations"]
     map_operations = prim_symmetry.get_map_operations()
@@ -810,43 +970,52 @@ def _expand_borns(borns, primitive: PhonopyAtoms, prim_symmetry: Symmetry):
 #
 # phonopy.yaml
 #
-def is_file_phonopy_yaml(filename, keyword="phonopy"):
+def is_file_phonopy_yaml(
+    filename: str | os.PathLike,
+    keyword: str | None = None,
+    yaml_dict_keys: Sequence[str] | None = None,
+) -> bool:
     """Check whether the file is phonopy.yaml like file or not.
 
     Parameters
     ----------
     filename : str
         Filename.
-    keyword : str
-        When this keyword is found in dict keys returned by yaml loader,
-        this function return True.
-
-    Example
-    -------
-    The initial part of phonopy_disp.yaml is like below.
-
-        phonopy:
-          version: 2.7.0
-          frequency_unit_conversion_factor: 15.633302
-          symmetry_tolerance: 1.00000e-05
-          configuration:
-              cell_filename: "POSCAR-unitcell"
-              create_displacements: ".true."
-              primitive_axes: "auto"
-              dim: "2 2 2"
-        ...
+    keyword : str, optional
+        Deprecated and ignored. DeprecationWarning is issued when it is given.
+        Use yaml_dict_keys instead. Default is None.
+    yaml_dict_keys : list-like, optional
+        List of necessary keys in the yaml file. Default is None, which means
+        ("supercell_matrix", "unit_cell").
 
     """
+    # REMOVE-AT-V5
+    if keyword is not None:
+        warnings.warn(
+            "keyword of is_file_phonopy_yaml is deprecated and ignored. "
+            "Use yaml_dict_keys instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
+    def keys_exist(yaml_data: dict, keys: Sequence[str]) -> bool:
+        for key in keys:
+            if key not in yaml_data:
+                return False
+        return True
+
     myio = get_io_module_to_decompress(filename)
-    with myio.open(filename, "r") as f:
+    with myio.open(filename, "rb") as f:
         try:
             data = yaml.load(f, Loader=Loader)
-            if data is None:
+            if not isinstance(data, dict):
                 return False
-            if keyword in data:
-                return True
-            else:
-                return False
+            keys: Sequence[str] = (
+                yaml_dict_keys
+                if yaml_dict_keys is not None
+                else ("supercell_matrix", "unit_cell")
+            )
+            return keys_exist(data, keys)
         except yaml.YAMLError:
             return False
 
@@ -854,33 +1023,36 @@ def is_file_phonopy_yaml(filename, keyword="phonopy"):
 #
 # e-v.dat, thermal_properties.yaml
 #
-def read_thermal_properties_yaml(filenames):
+def read_thermal_properties_yaml(
+    filenames,
+) -> tuple[NDArray, NDArray, NDArray, NDArray, list, list]:
     """Read thermal_properties.yaml."""
     thermal_properties = []
     num_modes = []
     num_integrated_modes = []
     for filename in filenames:
-        with open(filename) as f:
+        myio = get_io_module_to_decompress(filename)
+        with myio.open(filename, "rb") as f:
             tp_yaml = yaml.load(f, Loader=Loader)
             thermal_properties.append(tp_yaml["thermal_properties"])
             if "num_modes" in tp_yaml and "num_integrated_modes" in tp_yaml:
                 num_modes.append(tp_yaml["num_modes"])
                 num_integrated_modes.append(tp_yaml["num_integrated_modes"])
 
-    temperatures = [v["temperature"] for v in thermal_properties[0]]
-    temp = []
-    cv = []
-    entropy = []
-    fe_phonon = []
+    temperatures_list = [v["temperature"] for v in thermal_properties[0]]
+    temp: list[list[float]] = []
+    cv_list: list[list[float]] = []
+    entropy_list: list[list[float]] = []
+    fe_phonon_list: list[list[float]] = []
     for _, tp in enumerate(thermal_properties):
         temp.append([v["temperature"] for v in tp])
-        if not np.allclose(temperatures, temp):
+        if not np.allclose(temperatures_list, temp):
             msg = [
                 "",
             ]
             msg.append("Check your input files")
             msg.append("Disagreement of temperature range or step")
-            for t, fname in zip(temp, filenames):
+            for t, fname in zip(temp, filenames, strict=True):
                 msg.append(
                     "%s: Range [ %d, %d ], Step %f"
                     % (fname, int(t[0]), int(t[-1]), t[1] - t[0])
@@ -888,19 +1060,22 @@ def read_thermal_properties_yaml(filenames):
             msg.append("")
             msg.append("Stop phonopy-qha")
             raise RuntimeError(msg)
-        cv.append([v["heat_capacity"] for v in tp])
-        entropy.append([v["entropy"] for v in tp])
-        fe_phonon.append([v["free_energy"] for v in tp])
+        cv_list.append([v["heat_capacity"] for v in tp])
+        entropy_list.append([v["entropy"] for v in tp])
+        fe_phonon_list.append([v["free_energy"] for v in tp])
 
     # shape=(temperatures, volumes)
-    cv = np.array(cv).T
-    entropy = np.array(entropy).T
-    fe_phonon = np.array(fe_phonon).T
+    cv = np.array(cv_list).T
+    entropy = np.array(entropy_list).T
+    fe_phonon = np.array(fe_phonon_list).T
+    temperatures = np.array(temperatures_list)
 
-    return (temperatures, cv, entropy, fe_phonon, num_modes, num_integrated_modes)
+    return temperatures, cv, entropy, fe_phonon, num_modes, num_integrated_modes
 
 
-def read_v_e(filename):
+def read_v_e(
+    filename: str | os.PathLike,
+) -> tuple[NDArray[np.double], NDArray[np.double]]:
     """Read v-e.dat file."""
     data = _parse_QHA_data(filename)
     if data.shape[1] != 2:
@@ -910,7 +1085,9 @@ def read_v_e(filename):
     return volumes, electronic_energies
 
 
-def read_efe(filename):
+def read_efe(
+    filename: str | os.PathLike,
+) -> tuple[NDArray[np.double], NDArray[np.double]]:
     """Read fe-v.dat (efe) file."""
     data = _parse_QHA_data(filename)
     temperatures = data[:, 0]
@@ -918,7 +1095,7 @@ def read_efe(filename):
     return temperatures, free_energies
 
 
-def _parse_QHA_data(filename):
+def _parse_QHA_data(filename: str | os.PathLike) -> NDArray[np.double]:
     data = []
     with open(filename) as f:
         for line in f:
@@ -931,7 +1108,7 @@ def _parse_QHA_data(filename):
         return np.array(data)
 
 
-def get_io_module_to_decompress(filename):
+def get_io_module_to_decompress(filename: str | os.PathLike) -> ModuleType:
     """Return io-module to decompress file.
 
     Filename extensions of lzma, xz, gzip, bz2 are supported.
@@ -958,7 +1135,7 @@ def get_io_module_to_decompress(filename):
         return io
 
 
-def get_supported_file_extensions_for_compression():
+def get_supported_file_extensions_for_compression() -> tuple[str, ...]:
     """Return file extensions for compression.
 
     This function must be coupled with `get_io_module_to_decompress`.

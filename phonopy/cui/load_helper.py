@@ -1,60 +1,45 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """Helper methods of phonopy loader."""
-
-# Copyright (C) 2018 Atsushi Togo
-# All rights reserved.
-#
-# This file is part of phonopy.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions
-# are met:
-#
-# * Redistributions of source code must retain the above copyright
-#   notice, this list of conditions and the following disclaimer.
-#
-# * Redistributions in binary form must reproduce the above copyright
-#   notice, this list of conditions and the following disclaimer in
-#   the documentation and/or other materials provided with the
-#   distribution.
-#
-# * Neither the name of the phonopy project nor the names of its
-#   contributors may be used to endorse or promote products derived
-#   from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
-# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
 
 from __future__ import annotations
 
+import dataclasses
+import os
 import pathlib
-from dataclasses import asdict
-from typing import Optional, Union
+import typing
+import warnings
+from collections.abc import Sequence
+from typing import Literal, cast
 
 import numpy as np
+from numpy.typing import NDArray
 
 from phonopy import Phonopy
-from phonopy.exception import ForcesetsNotFoundError
+from phonopy.exception import (
+    ForcesetsNotFoundError,
+    PypolymlpDevelopmentError,
+    PypolymlpFileNotFoundError,
+    PypolymlpTrainingDatasetNotFoundError,
+)
 from phonopy.file_IO import (
+    get_FORCE_SETS_type,
     parse_BORN,
     parse_FORCE_CONSTANTS,
     parse_FORCE_SETS,
     read_force_constants_hdf5,
 )
+from phonopy.harmonic.displacement import (
+    DisplacementDataset,
+    Type1DisplacementDataset,
+    Type2DisplacementDataset,
+)
+from phonopy.harmonic.dynamical_matrix import NacParams
 from phonopy.harmonic.force_constants import (
     compact_fc_to_full_fc,
     full_fc_to_compact_fc,
 )
 from phonopy.interface.calculator import (
+    StructureInfo,
     get_force_constant_conversion_factor,
     read_crystal_structure,
 )
@@ -63,21 +48,30 @@ from phonopy.interface.pypolymlp import (
     parse_mlp_params,
 )
 from phonopy.structure.atoms import PhonopyAtoms
-from phonopy.structure.cells import get_primitive_matrix
-from phonopy.structure.dataset import forces_in_dataset
+from phonopy.structure.cells import get_primitive_matrix, merge_weighted_species
+from phonopy.structure.dataset import forces_in_dataset, get_displacements_and_forces
 
 
 def get_cell_settings(
-    supercell_matrix=None,
-    primitive_matrix=None,
-    unitcell=None,
-    supercell=None,
-    unitcell_filename=None,
-    supercell_filename=None,
-    calculator=None,
-    symprec=1e-5,
-    log_level=0,
-):
+    supercell_matrix: (
+        Sequence[int] | Sequence[Sequence[int]] | NDArray[np.int64] | None
+    ) = None,
+    primitive_matrix: Sequence[Sequence[float]]
+    | Literal["P", "F", "I", "A", "C", "R", "auto"]
+    | NDArray[np.double]
+    | None = None,
+    unitcell: PhonopyAtoms | None = None,
+    supercell: PhonopyAtoms | None = None,
+    unitcell_filename: str | os.PathLike | None = None,
+    supercell_filename: str | os.PathLike | None = None,
+    calculator: str | None = None,
+    symprec: float = 1e-5,
+    log_level: int = 0,
+) -> tuple[
+    PhonopyAtoms | None,
+    Sequence[int] | Sequence[Sequence[int]] | NDArray[np.int64] | None,
+    Literal["auto"] | NDArray[np.double] | None,
+]:
     """Return crystal structures."""
     optional_structure_info = None
     if primitive_matrix is None or (
@@ -85,7 +79,7 @@ def get_cell_settings(
     ):
         pmat = "auto"
     else:
-        pmat = primitive_matrix
+        pmat = get_primitive_matrix(primitive_matrix, symprec=symprec)
 
     if unitcell_filename is not None:
         cell, optional_structure_info = _read_crystal_structure(
@@ -94,68 +88,114 @@ def get_cell_settings(
         smat = supercell_matrix
         if log_level:
             print(
-                'Unit cell structure was read from "%s".' % optional_structure_info[0]
+                "Unit cell structure was read from"
+                f' "{optional_structure_info.unitcell_filename}".'
             )
     elif supercell_filename is not None:
         cell, optional_structure_info = read_crystal_structure(
             filename=supercell_filename, interface_mode=calculator
         )
-        smat = np.eye(3, dtype="intc", order="C")
+        smat = np.eye(3, dtype="int64", order="C")
         if log_level:
             print(
-                'Supercell structure was read from "%s".' % optional_structure_info[0]
+                "Supercell structure was read from"
+                f' "{optional_structure_info.unitcell_filename}".'
             )
     elif unitcell is not None:
         cell = unitcell.copy()
         smat = supercell_matrix
     elif supercell is not None:
         cell = supercell.copy()
-        smat = np.eye(3, dtype="intc", order="C")
+        smat = np.eye(3, dtype="int64", order="C")
     else:
         raise RuntimeError("Cell has to be specified.")
 
     if optional_structure_info is not None and cell is None:
-        filename = optional_structure_info[0]
+        filename = optional_structure_info.unitcell_filename
         msg = "'%s' could not be found." % filename
         raise FileNotFoundError(msg)
-
-    pmat = get_primitive_matrix(pmat, symprec=symprec)
 
     return cell, smat, pmat
 
 
 def get_nac_params(
-    primitive=None,
-    nac_params=None,
-    born_filename=None,
-    is_nac=True,
-    nac_factor=None,
-    log_level=0,
-):
-    """Look for and return NAC parameters."""
+    primitive: PhonopyAtoms | None = None,
+    nac_params: NacParams | None = None,
+    nac_params_source: str | os.PathLike | None = None,
+    born_filename: str | os.PathLike | None = None,
+    is_nac: bool = True,
+    nac_factor: float | None = None,
+    log_level: int = 0,
+    lang: Literal["C", "Rust"] = "Rust",
+) -> NacParams | None:
+    """Look for and return NAC parameters.
+
+    Parameters
+    ----------
+    primitive : PhonopyAtoms
+        Primitive cell.
+    nac_params : NacParams
+        NAC parameters. See :class:`NacParams` for the entries.
+    nac_params_source : str or os.PathLike
+        File ``nac_params`` was read from, named in the log. The parameters
+        are passed in as a value, so this is the only way of saying where
+        they came from. Default is None, which logs nothing.
+    born_filename : str
+        Filename of BORN file.
+    is_nac : bool
+        Whether to read NAC parameters from BORN file.
+    nac_factor : float
+        Unit conversion factor for non-analytical term correction. This value is
+        set only when the NAC factor is unset by other means.
+    log_level : int
+        Log level.
+
+    Returns
+    -------
+    NacParams
+        Parameters used for non-analytical term correction 'born': ndarray
+            Born effective charges. shape=(primitive cell atoms, 3, 3),
+            dtype='double', order='C'
+        'dielectric': ndarray
+            Dielectric constant tensor. shape=(3, 3), dtype='double', order='C'
+        'factor': float, optional
+            Unit conversion factor.
+
+    """
     if born_filename is not None:
-        _nac_params = parse_BORN(primitive, filename=born_filename)
+        if primitive is None:
+            raise ValueError(
+                "Primitive cell has to be specified when born_filename is given."
+            )
+        _nac_params = parse_BORN(primitive, filename=born_filename, lang=lang)
         if log_level:
             print('NAC parameters were read from "%s".' % born_filename)
     elif nac_params is not None:  # nac_params input or phonopy_yaml.nac_params
         _nac_params = nac_params
+        if log_level and nac_params_source is not None:
+            print(f'NAC parameters were read from "{nac_params_source}".')
     elif is_nac and pathlib.Path("BORN").exists():
-        _nac_params = parse_BORN(primitive, filename="BORN")
+        if primitive is None:
+            raise ValueError(
+                "Primitive cell has to be specified when born_filename is given."
+            )
+        _nac_params = parse_BORN(primitive, filename="BORN", lang=lang)
         if log_level:
-            print('NAC params were read from "BORN".')
+            print('NAC parameters were read from "BORN".')
     else:
         _nac_params = None
 
-    if _nac_params is not None:
-        if "factor" not in _nac_params or _nac_params["factor"] is None:
-            _nac_params["factor"] = nac_factor
+    if _nac_params and "factor" not in _nac_params and nac_factor is not None:
+        _nac_params["factor"] = nac_factor
 
     return _nac_params
 
 
 def read_force_constants_from_hdf5(
-    filename="force_constants.hdf5", p2s_map=None, calculator=None
-):
+    filename: str | os.PathLike = "force_constants.hdf5",
+    p2s_map: NDArray[np.int64] | None = None,
+    calculator: str | None = None,
+) -> NDArray[np.double]:
     """Convert force constants physical unit.
 
     Each calculator interface has own default force constants physical unit.
@@ -178,70 +218,285 @@ def read_force_constants_from_hdf5(
         return fc * factor
 
 
-def set_dataset_and_force_constants(
+def select_and_load_dataset(
     phonon: Phonopy,
-    dataset: Optional[dict],
-    phonopy_yaml_filename: Optional[str] = None,
-    fc: Optional[np.ndarray] = None,  # From phonopy_yaml
-    force_constants_filename: Optional[str] = None,
-    force_sets_filename: Optional[str] = None,
-    fc_calculator: Optional[str] = None,
-    fc_calculator_options: Optional[str] = None,
-    produce_fc: bool = True,
+    yaml_dataset: DisplacementDataset | None = None,
+    yaml_filename: str | os.PathLike | typing.IO | None = None,
+    force_sets_filename: str | os.PathLike | None = None,
+    log_level: int = 0,
+) -> DisplacementDataset | None:
+    """Return displacement-force dataset of phonon.
+
+    The dataset in the yaml is returned when it has forces. Otherwise, the
+    dataset is read from FORCE_SETS by ``read_force_sets``. Otherwise, the
+    dataset in the yaml (displacements only, or None) is returned.
+
+    When the displacements in FORCE_SETS do not match those in the yaml, a
+    warning is issued and those in FORCE_SETS are used.
+
+    Parameters
+    ----------
+    phonon : Phonopy
+        Phonopy of the dataset.
+    yaml_dataset : DisplacementDataset or None, optional
+        Dataset in the yaml. Default is None.
+    yaml_filename : str, os.PathLike, IO or None, optional
+        Name of the yaml file, used in messages. Default is None.
+    force_sets_filename : str, os.PathLike or None, optional
+        FORCE_SETS file to read. See ``read_force_sets``. Default is None.
+    log_level : int, optional
+        Log level. Default is 0.
+
+    Returns
+    -------
+    DisplacementDataset or None
+        Displacement-force dataset, or the displacement dataset of the yaml
+        when no forces are found. None when neither is found.
+
+    """
+    dataset = None
+    source = None
+    if not forces_in_dataset(yaml_dataset):
+        dataset = read_force_sets(
+            force_sets_filename,
+            supercell=phonon.supercell,
+            unmerged_supercell=phonon.unmerged_supercell,
+        )
+        if dataset is not None:
+            source = (
+                "FORCE_SETS" if force_sets_filename is None else force_sets_filename
+            )
+            _check_force_sets_displacements(
+                dataset, yaml_dataset, source, yaml_filename
+            )
+    if dataset is None:
+        dataset = yaml_dataset
+        if isinstance(yaml_filename, (str, os.PathLike)):
+            source = yaml_filename
+
+    if log_level:
+        if forces_in_dataset(dataset):
+            print(f'Displacement-force dataset was read from "{source}".')
+        elif dataset is not None:
+            print(f'Displacement dataset was read from "{source}".')
+
+    return dataset
+
+
+def read_force_sets(
+    filename: str | os.PathLike | None = None,
+    *,
+    supercell: PhonopyAtoms,
+    unmerged_supercell: PhonopyAtoms | None = None,
+) -> DisplacementDataset | None:
+    """Read FORCE_SETS of a supercell.
+
+    The forces in FORCE_SETS have to be on the atoms of the supercell, or of
+    the unmerged supercell with the merge scheme of site mixture. Otherwise
+    RuntimeError is raised.
+
+    With the merge scheme of site mixture, the lines of type-2 FORCE_SETS are
+    of the atoms of the unmerged supercell, and the displacements of the atoms
+    of each site have to be the same. They are returned as the displacements
+    of the sites with the forces on the atoms.
+
+    Parameters
+    ----------
+    filename : str, os.PathLike or None, optional
+        FORCE_SETS file. With None, "FORCE_SETS" in the current directory is
+        read when it exists. Default is None.
+    supercell : PhonopyAtoms
+        Supercell of the displacements, i.e., of the sites with the merge
+        scheme of site mixture.
+    unmerged_supercell : PhonopyAtoms or None, optional
+        Unmerged supercell with the merge scheme of site mixture, whose atoms
+        have the forces. Default is None.
+
+    Returns
+    -------
+    DisplacementDataset or None
+        Dataset in FORCE_SETS. None when ``filename`` is None and
+        "FORCE_SETS" does not exist.
+
+    """
+    if filename is None:
+        if not pathlib.Path("FORCE_SETS").exists():
+            return None
+        filename = "FORCE_SETS"
+    natom = len(supercell)
+    if unmerged_supercell is None:
+        n_atoms_in_file = natom
+    else:
+        n_atoms_in_file = len(unmerged_supercell)
+
+    if get_FORCE_SETS_type(filename) == 1:
+        d1 = cast(Type1DisplacementDataset, parse_FORCE_SETS(filename=filename))
+        if d1["natom"] != n_atoms_in_file:
+            raise RuntimeError(
+                f'"{filename}" has forces on {d1["natom"]} atoms, but the '
+                f"supercell has {n_atoms_in_file} atoms."
+            )
+        # With the merge scheme, the displaced atoms are the sites.
+        d1["natom"] = natom
+        return d1
+
+    dataset = parse_FORCE_SETS(natom=n_atoms_in_file, filename=filename)
+    if unmerged_supercell is None:
+        return dataset
+
+    # With the merge scheme, the displacements of the atoms of each site are
+    # those of the site.
+    d2 = cast(Type2DisplacementDataset, dataset)
+    _, site_indices = merge_weighted_species(unmerged_supercell)
+    disps = d2["displacements"]
+    first_atoms = np.unique(site_indices, return_index=True)[1]
+    site_disps = disps[:, first_atoms]
+    if not np.allclose(disps, site_disps[:, site_indices], atol=1e-8):
+        raise RuntimeError(
+            f'Atoms of a site have different displacements in "{filename}".'
+        )
+    return {"displacements": site_disps, "forces": d2["forces"]}
+
+
+def _check_force_sets_displacements(
+    force_sets_dataset: DisplacementDataset,
+    yaml_dataset: DisplacementDataset | None,
+    force_sets_filename: str | os.PathLike,
+    yaml_filename: str | os.PathLike | typing.IO | None,
+) -> None:
+    """Check that displacements in FORCE_SETS are those in the yaml.
+
+    Both are compared as arrays of displacements of all atoms. Type-1
+    FORCE_SETS has to have the same displacements as the yaml. Type-2
+    FORCE_SETS can have the first part of the displacements of the yaml, as
+    written when forces of only some of the supercells are calculated.
+
+    """
+    if yaml_dataset is None:
+        return
+    yaml_disps = get_displacements_and_forces(yaml_dataset)[0]
+    fs_disps = get_displacements_and_forces(force_sets_dataset)[0]
+    if "first_atoms" in force_sets_dataset:
+        is_count_ok = len(fs_disps) == len(yaml_disps)
+    else:
+        is_count_ok = len(fs_disps) <= len(yaml_disps)
+    if (
+        not is_count_ok
+        or fs_disps.shape[1:] != yaml_disps.shape[1:]
+        or not np.allclose(fs_disps, yaml_disps[: len(fs_disps)], atol=1e-6)
+    ):
+        if isinstance(yaml_filename, (str, os.PathLike)):
+            yaml_name = f'"{yaml_filename}"'
+        else:
+            yaml_name = "the yaml data"
+        warnings.warn(
+            f'Displacements in "{force_sets_filename}" do not match those in '
+            f'{yaml_name}. Those in "{force_sets_filename}" are used.',
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def select_and_extract_force_constants(
+    phonon: Phonopy,
+    phonopy_yaml_filename: str | os.PathLike | None = None,
+    force_constants: NDArray[np.double] | None = None,
+    force_constants_filename: str | os.PathLike | None = None,
+    is_compact_fc: bool = True,
+    log_level: int = 0,
+) -> NDArray[np.double] | None:
+    """Extract force constants.
+
+    1. From fc (ndarray) in phonopy_yaml.
+    2. From FORCE_CONSTANTS file or force_constants.hdf5 file.
+
+    """
+    _fc = None
+    _force_constants_filename = None
+    if force_constants is not None:  # 1
+        _fc = force_constants
+        _force_constants_filename = phonopy_yaml_filename
+    elif force_constants_filename is not None:  # 2
+        _fc = _read_force_constants_file(phonon, force_constants_filename)
+        _force_constants_filename = force_constants_filename
+    elif phonon.force_constants is None:
+        # unless provided these from phonopy_yaml.
+        if pathlib.Path("FORCE_CONSTANTS").exists():
+            _fc = _read_force_constants_file(phonon, "FORCE_CONSTANTS")
+            _force_constants_filename = "FORCE_CONSTANTS"
+        elif pathlib.Path("force_constants.hdf5").exists():
+            _fc = _read_force_constants_file(phonon, "force_constants.hdf5")
+            _force_constants_filename = "force_constants.hdf5"
+
+    if _fc is not None:
+        if log_level and _force_constants_filename is not None:
+            print(f'Force constants were read from "{_force_constants_filename}".')
+        if not is_compact_fc and _fc.shape[0] != _fc.shape[1]:
+            _fc = compact_fc_to_full_fc(phonon.primitive, _fc, log_level=log_level)
+        elif is_compact_fc and _fc.shape[0] == _fc.shape[1]:
+            _fc = full_fc_to_compact_fc(phonon.primitive, _fc, log_level=log_level)
+
+    return _fc
+
+
+def produce_force_constants(
+    phonon: Phonopy,
+    fc_calculator: Literal["traditional", "symfc", "alm"] | None = None,
+    fc_calculator_options: str | None = None,
     symmetrize_fc: bool = True,
     is_compact_fc: bool = True,
-    use_pypolymlp: bool = False,
-    mlp_params: Optional[dict] = None,
-    displacement_distance: Optional[float] = None,
-    number_of_snapshots: Optional[int] = None,
-    random_seed: Optional[int] = None,
+    use_symfc_projector: bool = False,
     log_level: int = 0,
-):
-    """Set displacement-force dataset and force constants."""
-    _set_dataset(
-        phonon,
-        dataset,
-        phonopy_yaml_filename,
-        force_sets_filename,
-        use_pypolymlp,
-        log_level,
+) -> None:
+    """Produce force constants.
+
+    The traditional (finite-difference) force constants calculator cannot
+    process a type-II dataset, i.e., one where all atoms are displaced
+    simultaneously in each supercell. When no calculator is specified and the
+    dataset is type-II, symfc is used instead of raising an exception.
+
+    """
+    _fc_calculator = _resolve_fc_calculator(
+        fc_calculator, phonon.dataset, log_level=log_level
     )
-
-    _set_force_constants(
-        phonon,
-        phonopy_yaml_filename,
-        fc,
-        force_constants_filename,
-        is_compact_fc,
-        log_level,
-    )
-
-    if use_pypolymlp:
-        _run_pypolymlp_to_compute_forces(
-            phonon,
-            mlp_params,
-            displacement_distance=displacement_distance,
-            number_of_snapshots=number_of_snapshots,
-            random_seed=random_seed,
-            log_level=log_level,
+    try:
+        phonon.produce_force_constants(
+            calculate_full_force_constants=(not is_compact_fc),
+            fc_calculator=_fc_calculator,
+            fc_calculator_options=fc_calculator_options,
         )
-
-    if (
-        phonon.force_constants is None
-        and produce_fc
-        and forces_in_dataset(phonon.dataset)
-    ):
-        _produce_force_constants(
-            phonon,
-            fc_calculator,
-            fc_calculator_options,
-            symmetrize_fc,
-            is_compact_fc,
-            log_level,
-        )
+        if symmetrize_fc:
+            if _fc_calculator is None:
+                phonon.symmetrize_force_constants(
+                    show_drift=True, use_symfc_projector=use_symfc_projector
+                )
+            elif _fc_calculator == "traditional":
+                phonon.symmetrize_force_constants(
+                    show_drift=True, use_symfc_projector=False
+                )
+    except ForcesetsNotFoundError:
+        if log_level:
+            print("Displacement-force dataset was not found. ")
 
 
-def check_nac_params(nac_params: dict, unitcell: PhonopyAtoms, pmat: np.ndarray):
+def _resolve_fc_calculator(
+    fc_calculator: Literal["traditional", "symfc", "alm"] | None,
+    dataset: DisplacementDataset | None,
+    log_level: int = 0,
+) -> Literal["traditional", "symfc", "alm"] | None:
+    """Choose symfc for a type-II dataset when no calculator is specified."""
+    if fc_calculator is not None or dataset is None:
+        return fc_calculator
+    if "displacements" not in dataset:
+        return fc_calculator
+    if log_level:
+        print("Type-II dataset was found. Symfc is used as force constants calculator.")
+    return "symfc"
+
+
+def check_nac_params(
+    nac_params: NacParams, unitcell: PhonopyAtoms, pmat: NDArray[np.double]
+) -> None:
     """Check number of Born effective charges."""
     borns = nac_params["born"]
     if len(borns) != np.rint(len(unitcell) * np.linalg.det(pmat)).astype(int):
@@ -249,175 +504,159 @@ def check_nac_params(nac_params: dict, unitcell: PhonopyAtoms, pmat: np.ndarray)
         raise ValueError(msg)
 
 
-def _set_dataset(
+def move_force_dataset_to_mlp_dataset(phonon: Phonopy) -> None:
+    """Move a force dataset to mlp_dataset for MLP training.
+
+    A dataset with forces is the MLP training dataset, so it is moved to
+    mlp_dataset. A displacement-only dataset (e.g. from phonopy_disp.yaml)
+    has no forces and is discarded: an existing MLP (polymlp.yaml) is loaded
+    instead, and new displacements/forces are generated by it. In both cases
+    phonon.dataset is cleared so that it is not mistaken for an evaluated
+    dataset later on.
+
+    A type-1 dataset with forces, or a type-2 dataset with forces and without
+    supercell energies, cannot be used for training, and
+    PypolymlpTrainingDatasetNotFoundError is raised.
+
+    """
+    if phonon.dataset is None:
+        return
+    if forces_in_dataset(phonon.dataset):
+        if "first_atoms" in phonon.dataset:
+            msg_list = [
+                "Type-1 displacement-force dataset (e.g., FORCE_SETS made from",
+                "supercells with one displaced atom each) cannot be used for",
+                "training MLPs. A type-2 dataset is needed, e.g., made from",
+                "supercells with random displacements generated by "
+                '"phonopy-init --rd".',
+            ]
+            raise PypolymlpTrainingDatasetNotFoundError("\n".join(msg_list))
+        if "supercell_energies" not in phonon.dataset:
+            msg_list = [
+                "Supercell energies are needed for training MLPs, but the",
+                "displacement-force dataset has none. FORCE_SETS cannot hold",
+                "them. Make phonopy_params.yaml, which holds them, by",
+                '"phonopy-init --sp -f" with the calculator outputs.',
+            ]
+            raise PypolymlpTrainingDatasetNotFoundError("\n".join(msg_list))
+        phonon.mlp_dataset = phonon.dataset
+    phonon.dataset = None
+
+
+def develop_or_load_pypolymlp(
     phonon: Phonopy,
-    dataset: Optional[dict],
-    phonopy_yaml_filename: Optional[str] = None,
-    force_sets_filename: Optional[str] = None,
-    use_pypolymlp: bool = False,
+    mlp_params: str | dict | PypolymlpParams | None = None,
+    mlp_filename: str | os.PathLike | None = None,
     log_level: int = 0,
-):
-    natom = len(phonon.supercell)
-    _dataset = None
-    _force_sets_filename = None
-    if forces_in_dataset(dataset):
-        _dataset = dataset
-        _force_sets_filename = phonopy_yaml_filename
-    elif force_sets_filename is not None:
-        _dataset = parse_FORCE_SETS(natom=natom, filename=force_sets_filename)
-        _force_sets_filename = force_sets_filename
-    elif pathlib.Path("FORCE_SETS").exists():
-        _dataset = parse_FORCE_SETS(natom=natom)
-        _force_sets_filename = "FORCE_SETS"
-    else:
-        _dataset = dataset
-
-    if log_level:
-        if forces_in_dataset(_dataset):
-            print(f'Displacement-force dataset was read from "{_force_sets_filename}".')
-        elif _dataset is not None:
-            print(f'Displacement dataset was read from "{_force_sets_filename}".')
-
-    if use_pypolymlp:
-        phonon.mlp_dataset = _dataset
-    else:
-        phonon.dataset = _dataset
-
-
-def _run_pypolymlp_to_compute_forces(
-    phonon: Phonopy,
-    mlp_params: Union[str, dict, PypolymlpParams],
-    displacement_distance: Optional[float] = None,
-    number_of_snapshots: Optional[int] = None,
-    random_seed: Optional[int] = None,
-    mlp_filename: str = "phonopy.pmlp",
-    log_level: int = 0,
-):
+) -> None:
     """Run pypolymlp to compute forces."""
     if log_level:
         print("-" * 29 + " pypolymlp start " + "-" * 30)
-        print("Pypolymlp is a generator of polynomial machine learning potentials.")
-        print("Please cite the paper: A. Seko, J. Appl. Phys. 133, 011101 (2023).")
-        print("Pypolymlp is developed at https://github.com/sekocha/pypolymlp.")
-        if mlp_params:
-            print("Parameters:")
-            for k, v in asdict(parse_mlp_params(mlp_params)).items():
-                if v is not None:
-                    print(f"  {k}: {v}")
+        _show_pypolymlp_header(mlp_params=mlp_params)
 
-    if forces_in_dataset(phonon.mlp_dataset):
-        if log_level:
-            print("Developing MLPs by pypolymlp...", flush=True)
-        phonon.develop_mlp(params=mlp_params)
-        phonon.mlp.save_mlp(filename=mlp_filename)
-        if log_level:
-            print(f'MLPs were written into "{mlp_filename}"', flush=True)
-    else:
-        if pathlib.Path(mlp_filename).exists():
-            if log_level:
-                print(f'Load MLPs from "{mlp_filename}".')
-            phonon.load_mlp(mlp_filename)
-        else:
-            raise RuntimeError(f'"{mlp_filename}" is not found.')
+    _load_pypolymlp(phonon, mlp_filename=mlp_filename, log_level=log_level)
+
+    if phonon.mlp is None:
+        _develop_and_save_pypolymlp(
+            phonon,
+            mlp_params=mlp_params,
+            mlp_filename=mlp_filename,
+            log_level=log_level,
+        )
 
     if log_level:
         print("-" * 30 + " pypolymlp end " + "-" * 31, flush=True)
 
-    if displacement_distance is None:
-        _displacement_distance = 0.001
-    else:
-        _displacement_distance = displacement_distance
 
-    if log_level:
-        if number_of_snapshots:
-            print("Generate random displacements")
-            print(
-                "  Twice of number of snapshots will be generated "
-                "for plus-minus displacements."
-            )
-        else:
-            print("Generate displacements")
-        print(
-            f"  Displacement distance: {_displacement_distance:.5f}".rstrip("0").rstrip(
-                "."
-            )
-        )
-    phonon.generate_displacements(
-        distance=_displacement_distance,
-        is_plusminus=True,
-        number_of_snapshots=number_of_snapshots,
-        random_seed=random_seed,
-    )
+def _show_pypolymlp_header(
+    mlp_params: str | dict | PypolymlpParams | None = None,
+) -> None:
+    """Show pypolymlp header."""
+    import pypolymlp
 
-    if log_level:
-        print(
-            f"Evaluate forces in {len(phonon.displacements)} supercells "
-            "by pypolymlp",
-            flush=True,
-        )
-
-    if phonon.supercells_with_displacements is None:
-        raise RuntimeError("Displacements are not set. Run generate_displacements.")
-
-    phonon.evaluate_mlp()
+    print(f"Pypolymlp version {pypolymlp.__version__}")
+    print("Pypolymlp is a generator of polynomial machine learning potentials.")
+    print("Please cite the paper: A. Seko, J. Appl. Phys. 133, 011101 (2023).")
+    print("Pypolymlp is developed at https://github.com/sekocha/pypolymlp.")
 
 
-def _set_force_constants(
+def _load_pypolymlp(
     phonon: Phonopy,
-    phonopy_yaml_filename: Optional[str] = None,
-    fc: Optional[np.ndarray] = None,  # From phonopy_yaml
-    force_constants_filename: Optional[str] = None,
-    is_compact_fc: bool = True,
+    mlp_filename: str | os.PathLike | None = None,
     log_level: int = 0,
-):
-    _fc = None
-    _force_constants_filename = None
-    if fc is not None:
-        _fc = fc
-        _force_constants_filename = phonopy_yaml_filename
-    elif force_constants_filename is not None:
-        _fc = _read_force_constants_file(
-            phonon,
-            force_constants_filename,
-            is_compact_fc=is_compact_fc,
-            log_level=log_level,
-        )
-        _force_constants_filename = force_constants_filename
-    elif phonon.force_constants is None:
-        # unless provided these from phonopy_yaml.
-        if pathlib.Path("FORCE_CONSTANTS").exists():
-            _fc = _read_force_constants_file(
-                phonon,
-                "FORCE_CONSTANTS",
-                is_compact_fc=is_compact_fc,
-                log_level=log_level,
-            )
-            _force_constants_filename = "FORCE_CONSTANTS"
-        elif pathlib.Path("force_constants.hdf5").exists():
-            _fc = _read_force_constants_file(
-                phonon,
-                "force_constants.hdf5",
-                is_compact_fc=is_compact_fc,
-                log_level=log_level,
-            )
-            _force_constants_filename = "force_constants.hdf5"
+) -> None:
+    """Load MLPs from polymlp.yaml or phonopy.pmlp."""
+    _mlp_filename = None
+    if mlp_filename is None:
+        suffixes = (".yaml", ".pmlp", ".xz", ".gz", ".bz2", ".lzma")
+        for default_mlp_filename in ["polymlp.yaml", "phonopy.pmlp", "phono3py.pmlp"]:
+            for path in sorted(pathlib.Path().glob(f"{default_mlp_filename}*")):
+                if path.suffix in suffixes:
+                    _mlp_filename = path
+                    break
+            if _mlp_filename is not None:
+                if log_level and "pmlp" in default_mlp_filename:
+                    print(f'Loading MLPs from "{_mlp_filename}" is obsolete.')
+                break
+    else:
+        _mlp_filename = mlp_filename
 
-    if _fc is not None:
-        if not is_compact_fc and _fc.shape[0] != _fc.shape[1]:
-            _fc = compact_fc_to_full_fc(phonon, _fc, log_level=log_level)
-        elif is_compact_fc and _fc.shape[0] == _fc.shape[1]:
-            _fc = full_fc_to_compact_fc(phonon, _fc, log_level=log_level)
-        phonon.force_constants = _fc
+    if _mlp_filename is None:
+        return None
+
+    if log_level:
+        print(f'Load MLPs from "{_mlp_filename}".')
+
+    if not pathlib.Path(_mlp_filename).exists():
+        raise PypolymlpFileNotFoundError(f'"{_mlp_filename}" is not found.')
+
+    phonon.load_mlp(_mlp_filename)
+
+
+def _develop_and_save_pypolymlp(
+    phonon: Phonopy,
+    mlp_params: str | dict | PypolymlpParams | None = None,
+    mlp_filename: str | os.PathLike | None = None,
+    log_level: int = 0,
+) -> None:
+    """Develop MLPs by pypolymlp and save them into polymlp.yaml."""
+    if forces_in_dataset(phonon.mlp_dataset):
+        if mlp_params is None:
+            pmlp_params = PypolymlpParams()
+        else:
+            pmlp_params = parse_mlp_params(mlp_params)
         if log_level:
-            print(f'Force constants were read from "{_force_constants_filename}".')
+            print("Parameters:")
+            for k, v in dataclasses.asdict(pmlp_params).items():
+                if v is not None:
+                    print(f"  {k}: {v}")
+            print("Developing MLPs by pypolymlp...", flush=True)
+
+        try:
+            phonon.develop_mlp(params=pmlp_params)
+        except PypolymlpDevelopmentError as e:
+            if log_level:
+                print("-" * 30 + " pypolymlp end " + "-" * 31, flush=True)
+            raise PypolymlpDevelopmentError(str(e)) from e
+
+        if mlp_filename is None:
+            _mlp_filename = "polymlp.yaml"
+        else:
+            _mlp_filename = mlp_filename
+        phonon.save_mlp(filename=_mlp_filename, optimal=pmlp_params.optimal)
+        if log_level:
+            print(f'MLPs were written into "{_mlp_filename}"', flush=True)
+    else:
+        raise PypolymlpTrainingDatasetNotFoundError(
+            "Pypolymlp training dataset is not found."
+        )
 
 
 def _read_force_constants_file(
-    phonon: Phonopy, force_constants_filename, is_compact_fc=True, log_level=0
-):
-    dot_split = force_constants_filename.split(".")
+    phonon: Phonopy, force_constants_filename: str | os.PathLike
+) -> NDArray[np.double]:
     p2s_map = phonon.primitive.p2s_map
-    if len(dot_split) > 1 and dot_split[-1] == "hdf5":
+    if pathlib.Path(force_constants_filename).suffix == ".hdf5":
         _fc = read_force_constants_from_hdf5(
             filename=force_constants_filename,
             p2s_map=p2s_map,
@@ -426,38 +665,12 @@ def _read_force_constants_file(
     else:
         _fc = parse_FORCE_CONSTANTS(filename=force_constants_filename, p2s_map=p2s_map)
 
-    if is_compact_fc and _fc.shape[0] == _fc.shape[1]:
-        _fc = full_fc_to_compact_fc(phonon, _fc, log_level=log_level)
-    elif not is_compact_fc and _fc.shape[0] != _fc.shape[1]:
-        _fc = compact_fc_to_full_fc(phonon, _fc, log_level=log_level)
-
     return _fc
 
 
-def _produce_force_constants(
-    phonon: Phonopy,
-    fc_calculator: Optional[str],
-    fc_calculator_options: Optional[str],
-    symmetrize_fc: bool,
-    is_compact_fc: bool,
-    log_level: int,
-):
-    try:
-        phonon.produce_force_constants(
-            calculate_full_force_constants=(not is_compact_fc),
-            fc_calculator=fc_calculator,
-            fc_calculator_options=fc_calculator_options,
-        )
-        if symmetrize_fc:
-            phonon.symmetrize_force_constants(show_drift=(log_level > 0))
-            if log_level:
-                print("Force constants were symmetrized.")
-    except ForcesetsNotFoundError:
-        if log_level:
-            print("Displacement-force datast was not found. ")
-
-
-def _read_crystal_structure(filename=None, interface_mode=None):
+def _read_crystal_structure(
+    filename: str | os.PathLike | None = None, interface_mode: str | None = None
+) -> tuple[PhonopyAtoms | None, StructureInfo]:
     try:
         return read_crystal_structure(filename=filename, interface_mode=interface_mode)
     except FileNotFoundError:

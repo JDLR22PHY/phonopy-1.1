@@ -2,6 +2,745 @@
 
 # Change Log
 
+## Nov-30-2026: Version 4.12.0
+
+- phonopy is built as a pure Python package with setuptools, and PyPI has one
+  wheel for all platforms. `pip install` no longer builds the C extension, and
+  the environment variable `PHONOPY_NO_C_EXT` is no longer used. The
+  computationally heavy parts run in phonors, as before. The C extension is
+  needed only for `lang="C"` and `--legacy-backend`. It is built by hand with
+  CMake; see {ref}`install_c_extension`. Without the C extension, these options
+  fall back to the Rust backend.
+- Bug fix: The atom-projected moments of the phonon DOS with a frequency range
+  (`freq_min` and `freq_max`) were normalized for each Cartesian direction
+  separately, and the three results were averaged. The three Cartesian
+  components are now summed before the normalization, as in the atom-projected
+  DOS. The moments over all frequencies do not change.
+- `Phonopy.replicate` and the methods using it pass `distinguish_symbol_index`
+  and `lang` to the new `Phonopy` instance. Before, the new instance used the
+  default values of these parameters.
+- `hermitianize_dynamical_matrix` of `Phonopy` is deprecated, and it will be
+  removed in v5. The dynamical matrix is always Hermitianized.
+  `get_dynamical_matrix(..., hermitianize=False)` in
+  `phonopy.harmonic.dynamical_matrix` gives the dynamical matrix without it.
+- `group_velocity_delta_q` of `Phonopy` and the `GV_DELTA_Q` tag are
+  deprecated, and they will be removed in v5. Group velocities are calculated
+  with the analytical derivative of the dynamical matrix by default. Finite
+  difference remains available with `GroupVelocity(q_length=...)`.
+- Command-line option names with underscores, deprecated since v1.12.2, will
+  not be accepted in v5. The deprecation warning says so. An empty
+  command-line argument no longer raises `IndexError`.
+- `phonopy.load` with a phonopy.yaml-like file accepts `primitive_matrix`
+  given as a NumPy array. Before, it raised `ValueError`.
+- The thermal displacements are computed from the thermal displacement
+  matrices in one loop over the mesh. The results agree with those of v4.11.0
+  within 4e-14 (relative) for Si and SnO2.
+
+## Nov-21-2026: Version 4.11.0
+
+- phonors 0.9.0 or later is required.
+- Bug fix: With zero magnetic moments, spglib returns a grey magnetic space
+  group, in which every operation appears with and without time reversal.
+  `Symmetry.symmetry_operations` had each of these operations twice, and the
+  symfc projector failed with `IndexError`. Each operation now appears once.
+- `Phonopy` raises `ValueError` when a lattice vector of the primitive cell
+  moves an atom onto an atom with a different magnetic moment. Before, the
+  primitive cell kept the magnetic moment of one of these atoms, and the
+  primitive matrix was accepted. A lattice vector that reverses every magnetic
+  moment is still accepted.
+- `PhonopyAtoms` copies `species_ids` that is given to it. Before, the array
+  was shared with the caller and between a cell and its copy.
+- Bug fix: `reciprocal_lattice` in `modulation.yaml` was wrong when the matrix
+  of the basis vectors was not symmetric.
+- The phase of a modulation is measured from the element of the eigenvector
+  with the largest magnitude. The elements of atoms related by lattice
+  translations have the same magnitude, and the element chosen among them
+  depended on rounding errors. The first of these elements is chosen now.
+- `modulation.yaml` has the phonopy version at the top, and its crystal
+  structures are written in the same format as in `phonopy.yaml`.
+- The second derivative of the dynamical matrix is removed. It was an
+  experimental feature that was correct only without NAC or with the NAC of
+  Wang.
+- `mode_cv` of `phonopy.phonon.thermal_properties`, deprecated in v4.10.0, is
+  removed.
+- `is_trigonal` of `Phonopy.generate_displacements`, the `--trigonal` option
+  and the `TRIGONAL` tag are deprecated. They were not documented, and they
+  will be removed in v5.
+- The `get_*_dict` methods of `Phonopy` and `PhonopyQHA`, and `PhonopyQHA`
+  itself, are kept until v6.0. The migration guide to v5 said that they were
+  removed in v5.0.
+- `VelocityMatrix` moved from phono3py to `phonopy.phonon.velocity_matrix`.
+
+## Nov-06-2026: Version 4.10.0
+
+- Bug fix: `phonopy.load` and
+  `Phonopy.symmetrize_force_constants(use_symfc_projector=True)` symmetrize
+  force constants by the symfc projector. Symfc searched the space group by
+  itself from the atomic positions and numbers, with its tolerance of 1e-5. The
+  projector now imposes the symmetry operations of `Phonopy.symmetry`, and symfc
+  uses `symprec` of phonopy as its tolerance.
+- With magnetic moments, the symfc projector imposed the space group of the
+  crystal structure, where the magnetic moments were ignored. It now imposes
+  the rotations and translations of the magnetic space group, where time
+  reversal is ignored. The force constants change when the magnetic space group
+  does not contain every operation of the space group, with or without time
+  reversal.
+- With `is_symmetry=False`, the force constants symmetrized by the symfc
+  projector change. The only symmetry operations of `Phonopy.symmetry` are
+  lattice translations, so the projector does not impose the space group.
+- With a `symprec` larger than 1e-5, the force constants symmetrized by the
+  symfc projector can change. For example, when the atoms of NaCl are about
+  1e-3 Angstrom away from their symmetric positions and `symprec=1e-2` is used,
+  phonopy finds the full space group, but symfc with its tolerance of 1e-5 found
+  only a part of it. The projector now imposes the full space group.
+- `symmetrize_by_projector` has the new keyword argument `symmetry`. When this
+  argument is not given, symfc searches the space group by itself as before.
+- symfc>=1.8 is required.
+- The phonon population of thermal displacements is calculated at every
+  temperature above 0 K. It was set to zero at and below 1 K. Thermal
+  displacements use `bose_einstein_dist`, which is written with `exp(-x)` and
+  does not overflow at low temperature.
+- A negative `freq_min` of thermal displacements raises `ValueError`.
+- `bose_einstein_dist` moved to `phonopy.phonon.thermal_properties`. The old
+  location in `phonopy.phonon.random_displacements` is deprecated.
+- `phonopy.phonon.thermal_properties.mode_cv` is deprecated. It is not used in
+  phonopy and will be removed.
+- Parsing `vasprun.xml` is faster.
+
+## Nov-05-2026: Version 4.9.0
+
+- The Niggli and Delaunay reductions of `get_reduced_bases` are done by
+  phonopy (`phonopy.structure.lattice_reduction`) instead of spglib. Where
+  spglib succeeds, the reduced basis vectors are the same as those of spglib
+  within rounding. The reductions also succeed for lattices for which spglib
+  failed: lattices for which the steps of the Niggli reduction cycle at the
+  tolerance, and strongly skewed lattices that need more than 1000 steps.
+- `phonopy.phonon.grid.relocate_BZ_grid_address` is public. It returns the
+  grid addresses of the generalized regular grid relocated into the first
+  Brillouin zone, with all the images of the grid points on the BZ surface.
+  It was named `_relocate_BZ_grid_address`.
+
+## Oct-24-2026: Version 4.8.6
+
+- Bug fix: `GridMatrix` did not use the GR-grid for a primitive cell whose
+  magnetic moments are all zero. With zero magnetic moments, every symmetry
+  operation appears also with time reversal, and the cell was judged as a
+  non-primitive cell.
+
+## Oct-24-2026: Version 4.8.5
+
+- Maintenance release.
+
+## Oct-23-2026: Version 4.8.4
+
+- `-0.0` is written as `0.0` in the yaml output of crystal structures,
+  displacement datasets, forces, force constants and NAC parameters (e.g.,
+  `phonopy_disp.yaml`, `phonopy.yaml` and `str(PhonopyAtoms)`), and in the
+  lattice vectors of `POSCAR` and of the pw.x input. The values themselves
+  are unchanged.
+- In the phonopy.yaml mode, a file given as the positional argument, by `-c`
+  or by `CELL_FILENAME` that is not readable as a phonopy.yaml-like file is
+  an error. It was silently replaced by `phonopy_disp.yaml` or `phonopy.yaml`
+  of the current directory. A supercell matrix given by `DIM` that differs
+  from that of the phonopy.yaml is reported.
+
+## Oct-10-2026: Version 4.8.3
+
+- `phonopy-vasp-efe` takes energy(sigma->0) from `vasprun.xml`. The way the
+  energies are written in `vasprun.xml` changed in VASP 6, and for VASP 6
+  the energy without entropy had been taken instead. energy(sigma->0) is now
+  taken for both VASP 5 and VASP 6.
+- The energy grid of the electronic thermal properties by the linear
+  tetrahedron method is placed so that the chemical potential at 0 K is at
+  the midpoint of two adjacent grid points. The electronic free energies
+  change slightly.
+- `--electronic-window` and `--electronic-spacing` options of
+  `phonopy-vasp-efe`, and `electronic_window`, `electronic_spacing` and
+  `symmetrize_tetrahedra` parameters of `run_qha`.
+- The phonon heat capacity and entropy are computed by expressions that are
+  numerically stable at low temperature.
+
+## Oct-09-2026: Version 4.8.2
+
+- Python 3.10 is no longer supported. Python 3.11 or later is required.
+- Electronic thermal properties are updated. See
+  {ref}`electronic_thermal_properties`.
+- The first parameter of `phonopy.file_IO.parse_FORCE_SETS` is `filename`,
+  and `natom` is given as a keyword argument. Giving the number of atoms as
+  the first argument still works and is deprecated. `to_type2` of
+  `parse_FORCE_SETS` and `parse_FORCE_SETS_from_strings` is deprecated; use
+  `phonopy.structure.dataset.get_displacements_and_forces` to get the
+  displacements and forces of a type-1 dataset as arrays.
+- Writing type-2 FORCE_SETS raises an error when the displacements and the
+  forces have different shapes.
+
+## Oct-04-2026: Version 4.8.1
+
+- `rounding` option (`"nearest"` or `"ceiling"`) of `length2mesh`,
+  `GridMatrix`, and `BZGrid`. The default `"nearest"` is unchanged.
+
+## Oct-02-2026: Version 4.8.0
+
+- Bug fix: the Born effective charges that `phonopy-vasp-born` read from
+  `vaspout.h5` were transposed. `vaspout.h5` stores the Born effective charge
+  tensor of each atom transposed relative to `vasprun.xml`, and phonopy did
+  not transpose it back. The NAC parameters were wrong when a tensor is not
+  symmetric. This bug was present since v4.4.0.
+- `IRREPS_SYMMETRY_ADAPTED` tag (`--irreps-symmetry-adapted`, and
+  `symmetry_adapted` of `Phonopy.run_irreps`). When it is on, the degenerate
+  bands in the `IRREPS` calculation are found from the representation of the
+  little group of _q_, and not from how close their frequencies are. The
+  default is off. See {ref}`symmetry_adapted_modes`.
+- phonors 0.6.0 or later is required.
+
+## Sep-27-2026: Version 4.7.2
+
+- Fix two tests that failed on Windows when acoustic modes at Gamma entered
+  the thermal displacement matrices. The tests now set `FMIN`. No change in
+  the calculations.
+
+## Sep-27-2026: Version 4.7.1
+
+- `exclude_gamma_acoustic` (`EXCLUDE_GAMMA_ACOUSTIC`, `--exclude-gamma-acoustic`)
+  now also applies to the thermal displacements and the thermal displacement
+  matrices (`TDISP`, `TDISPMAT`, `Phonopy.run_thermal_displacements` and
+  `Phonopy.run_thermal_displacement_matrices`). It is off by default in v4.x and
+  will be on by default in v5.0. See {ref}`migration_v5`.
+- Without this option, a `GammaAcousticWarning` is issued when an acoustic mode
+  at Gamma enters the sums of the thermal displacements. With the default
+  `FMIN` of 0, such a mode makes the thermal displacements meaningless.
+
+## Sep-27-2026: Version 4.7.0
+
+- Experimental `--symmetrize-tetrahedra` option of `phonopy-vasp-efe` and
+  `phonopy-anisotropic-qha`. It averages the tetrahedron weights of the
+  electronic free energy over the point group. See {ref}`migration_v5`.
+- Bug fix: the phonon DOS by the tetrahedron method used the wrong grid when a
+  sampling mesh given by a length was rebuilt as a generalized regular grid.
+  The frequencies were placed at q-points they did not belong to. This bug was
+  present since v4.0.0. The DOS is now computed on the grid of the mesh.
+- In the tetrahedron method, when a sampling frequency was exactly equal to the
+  frequency at a vertex of a tetrahedron, the tetrahedron gave zero weight. It
+  now gives the weight that the frequencies close to the vertex frequency give.
+  Results computed by the tetrahedron method may therefore change slightly.
+- `Phonopy.symmetrize_force_constants_by_space_group` and the averaging of the
+  Born effective charges run faster. `phonopy.harmonic.force_constants.set_tensor_symmetry_PJ` is
+  deprecated. Use `symmetrize_force_constants_by_space_group` instead.
+- Removed without a deprecation period: the module
+  `phonopy.phonon.tetrahedron_mesh` with `TetrahedronMesh`,
+  `get_all_tetrahedra_relative_grid_address` and
+  `get_tetrahedra_integration_weight` of `phonopy.phonon.tetrahedron_method`,
+  and `get_grid_point_from_address_py` of `phonopy.phonon.grid`.
+  `get_tetrahedra_frequencies` is now in `phonopy.phonon.tetrahedron_method`,
+  and `TetrahedronMethod` is written in pure Python.
+- Phonopy requires phonors 0.5.0 or later.
+
+## Sep-24-2026: Version 4.6.0
+
+- Experimental release of {ref}`the anisotropic thermal expansion
+  <aniso-thermal-expansion>`. The lattice parameters are sampled on a grid, and
+  the free energy is minimized over them at each temperature, so that each
+  crystal axis has its own thermal expansion coefficient. The commands are
+  `phonopy-strain-cells`, `phonopy-anisotropic-qha-dataset` and
+  `phonopy-anisotropic-qha`. The command-line options, the
+  `aniso_qha_dataset.hdf5` layout and the APIs may change between releases
+  without a deprecation period. The details of the implementation are
+  described in <https://arxiv.org/abs/2609.24336>.
+- NEW {ref}`EXCLUDE_GAMMA_ACOUSTIC <exclude_gamma_acoustic_tag>` tag,
+  `--exclude-gamma-acoustic` option and `exclude_gamma_acoustic` keyword of
+  `Phonopy.run_thermal_properties`. They exclude the three acoustic modes at
+  {math}`\Gamma` from the free energy, the entropy, the heat capacity and the
+  zero-point energy. The acoustic modes are taken to be the three modes at
+  {math}`\Gamma` with the smallest absolute frequencies {math}`|\nu|`. An
+  imaginary mode is stored as a negative frequency, so a large imaginary mode is
+  not taken for an acoustic one. The default is off in this version. Phonopy prints a warning when an
+  acoustic mode at {math}`\Gamma` enters the sums, and the default will change
+  to on in phonopy v5.
+- Behavior change: `phonopy-mlpsscha` and `MLPSSCHA` exclude the three acoustic
+  modes at {math}`\Gamma` from the harmonic part of the SSCHA free energy by
+  default. The free energies therefore differ from those of phonopy 4.5.
+  `--no-exclude-gamma-acoustic` (`exclude_gamma_acoustic=False`) recovers the
+  previous behavior.
+- `QHAResult.entropy_temperature` and `QHAResult.enthalpy_temperature` give the
+  entropy and the enthalpy of the system at constant pressure. The entropy is
+  taken from a polynomial fit of {math}`S(V)` at the equilibrium volume, and
+  the enthalpy is {math}`H = G + TS`. The deprecated `PhonopyQHA` has the same
+  two properties. (PR #988 by @shaneraphel)
+- Behavior change: the arrays of `QHAResult` returned by `run_qha` are in eV,
+  angstrom and K. Entropies and heat capacities are in eV/K, and bulk moduli
+  are in eV/angstrom^3. They were in J/K/mol and GPa before. The `pressure`
+  argument of `run_qha` stays in GPa. The files written by
+  `phonopy.qha.output` are converted back and are unchanged.
+- `BZGrid.gp_Gamma` returns `None` for a grid that does not contain
+  {math}`\Gamma`, such as a mesh shifted by half a grid spacing. Before, it
+  returned the grid point at address (0, 0, 0), which is not {math}`\Gamma` on
+  such a grid. `Mesh.gamma_index` gives the index of {math}`\Gamma` among the
+  irreducible q-points, or `None`.
+- The pypolymlp interface requires pypolymlp 0.21.3 or later.
+
+## Sep-08-2026: Version 4.5.0
+
+- Added the Octopus code interface and {ref}`its documentation
+  <octopus_interface>`. `--octopus` runs the phonopy command through it, and
+  `phonopy-octopus-born` writes `BORN` from an Octopus calculation.
+- NEW `phonopy-mlpsscha` runs one SSCHA calculation, at one temperature, with a
+  pypolymlp potential, and writes its iterations to `mlpsscha.hdf5`, which
+  `phonopy.sscha.trace.read_sscha_trace_hdf5` reads back as an `SSCHATrace`.
+  `--all-force-constants` keeps the force constants of every iteration, so
+  that a transient can be dropped and the rest averaged afterwards.
+  {ref}`The SSCHA page <polymlp-sscha>` is rewritten around the command.
+- The `--sscha` option of the `phonopy` command is deprecated in favor of
+  `phonopy-mlpsscha` and warns when used. It still runs, and no page documents
+  it any more. `phonopy-mlpsscha` takes the potential as a file, so a run that
+  used to train it in the same call becomes two: `phonopy --pypolymlp ...` to
+  write `polymlp.yaml`, then `phonopy-mlpsscha`.
+- `MLPSSCHA.supercell_energy` reports the energy of the supercell without
+  displacements, which the SSCHA free energy is measured from and which was
+  computed and then discarded, and `MLPSSCHA.n_cell` the number of primitive
+  cells in the supercell, which takes it to the unit the free energy is
+  reported in. `sscha_free_energies.yaml` records the supercell energy beside
+  the other settings, and each iteration now reports `potential_energy` and
+  `harmonic_potential_energy`, the two terms `anharmonic` is the difference of.
+- The SSCHA free energy of each iteration is reported with its statistical
+  error, as `free_energy_error`. The file holding it, `phonopy_sscha.yaml`, is
+  renamed `sscha_free_energies.yaml`, and each iteration draws its
+  displacements from a seed derived from the run's seed instead of reusing one
+  seed. `SSCHATrace` keeps every iteration so that the transient can be chosen
+  after the sampling, and `MLPSSCHA` accepts `fc_calculator_options`.
+- Two experimental commands take over parts of `phonopy-init`: `phonopy-collect`
+  creates `FORCE_SETS` (`phonopy_params.yaml` when given `--sp` option) from the
+  calculator output files given as its arguments, and `phonopy-symmetry` shows
+  the symmetry of a cell. Both are on trial and may change.
+- Bug fix: the non-analytical term correction factor is 1 for every interface
+  that keeps cells in bohr and force constants in hartree/bohr^2, namely Elk,
+  DFTB+, TURBOMOLE, Fleur, exciting and Octopus. That is e^2/(4 pi eps0) in
+  those units, and it is what {ref}`the table <nac_default_value_interfaces>`
+  documents for all six. Elk, TURBOMOLE and Fleur had carried 14.399652, the
+  eV*angstrom value, since v3.4.0, DFTB+ since its interface was added, and
+  exciting since v4.4.0. Running NAC through them shifted the LO frequencies.
+- Behavior change: `phonopy-vasp-efe` integrates the electronic free energy by
+  the linear tetrahedron method over the mesh each `vasprun.xml` describes,
+  where it used to sum Fermi-Dirac occupations over the irreducible k-points.
+  The sum needs far more k-points to converge, so `fe-v.dat` moves: on the
+  copper example, 120 irreducible k-points of a 16x16x16 mesh, by 11 per cent
+  of the temperature-dependent part at 1000 K. `--k-point-sum` restores the
+  previous behavior, and a file whose k-points are not a mesh takes the sum as
+  before. The first line of `fe-v.dat` now names the route that produced it.
+- Behavior change: random displacements at finite temperature are drawn
+  differently. Their distribution is unchanged, but the random stream moves: a
+  seeded run gives different displacements than in phonopy 4.4 and earlier.
+  `sampling_matrix="eigenvector"` recovers the previous behavior.
+- Supercell file names are now zero-padded to a uniform number of digits. The
+  padding grows when the largest displacement number needs more digits than the
+  minimum of three, so 1000 supercells give `POSCAR-0001`, ..., `POSCAR-1000`
+  instead of `POSCAR-001`, ..., `POSCAR-1000`. Fewer than 1000 supercells are
+  named as before.
+- Behavior change: with `--pypolymlp`, displacement generation no longer forces
+  plus-minus pairs, but follows `--pm` (the `PM` tag) as every other path does,
+  whose default is `auto`. Fewer supercells are therefore generated: `--rd N`
+  gives N supercells instead of 2N, and `-d` omits the counter displacements
+  that symmetry does not require. Add `--pm` to recover the previous
+  displacements. The forces of a machine-learning potential are smooth enough
+  that the error cancellation of plus-minus pairs is not needed.
+- `phonopy.load` now falls back to symfc for a type-II dataset (random
+  displacements, where all atoms are displaced simultaneously) when
+  `fc_calculator` is unspecified, instead of raising an exception. This matches
+  the command line behavior.
+- Behavior change: the command line no longer selects symfc for a type-I
+  dataset (one displaced atom per supercell). The traditional
+  finite-difference calculator is used again, followed by symmetrization with
+  the symfc projector. Add `--fc-calculator symfc` to recover the previous
+  force constants. The choice of the force constants calculator now depends on
+  the dataset type alone and is shared by the command line and `phonopy.load`.
+- The pypolymlp interface exposes the ridge penalties of the fit as
+  `reg_alpha_params`. With `optimal=False`, every potential pypolymlp fitted
+  over them is written as `filename`.v01, `filename`.v02, ..., beside a log of
+  their penalties and test errors, instead of only the one with the smallest
+  test error. The training data objects accept indexing, so that a dataset can
+  be sliced before it is fitted.
+- The thermal properties of QHA accept `is_gamma_center`, which keeps the
+  sampling mesh Gamma-centred.
+- Bug fix: `bose_einstein_dist` returns the T -> 0 limit at T=0, which is zero
+  for a positive frequency and -1 for a negative one, where it used to divide
+  by zero.
+- Speed up of the harmonic free energy and of the random structure generation
+  at finite temperature.
+
+## Jul-17-2026: Version 4.4.0
+
+- Added the exciting code interface and its documentation.
+- The VASP interface reads `vaspout.h5` for forces, MLP datasets, and NAC
+  parameters, and selects energy(sigma->0) according to the VASP version.
+- The LAMMPS interface sorts atoms by atom id and preserves the input atom
+  type label order in supercell output.
+- Speed up of thermal properties (vectorized pure-Python path) and of the
+  electronic free energy calculation (scipy root-finding and vectorized
+  entropy).
+- Bug fix: the dynamical structure factor now propagates the frequency
+  conversion factor.
+- Bug fix: `random_displacements` is preserved after temperature-based
+  displacement generation.
+
+## Jul-01-2026: Version 4.3.1
+
+- The LAMMPS interface now reads atomic masses from the `Masses` section of a
+  LAMMPS structure file. Added a silicon ACE example and reworked the LAMMPS
+  documentation.
+
+## Jun-28-2026: Version 4.3.0
+
+- Batched diagonalization of dynamical matrices for mesh and q-points phonon
+  calculations using the Rust backend (`phonors`-backed). This raises the
+  minimum `phonors` requirement to 0.3.0.
+- `vasprun.xml` parser and `phonopy-vasp-efe` now support mesh sampling of
+  `KPOINTS_OPT`.
+- Added `--scale-factor` option to `phonopy-vasp-efe`, and progress output that
+  can be suppressed with `--quiet`.
+
+## Jun-23-2026: Version 4.2.2
+
+- `debye_frequency` is now an attribute of `TotalDos`; the corresponding
+  `Phonopy` getter is deprecated. The DOS smearing distribution is
+  selected through the constructor instead of setter methods.
+- Refactoring of `PhonopyAtoms` and related cell generation functions.
+
+## Jun-15-2026: Version 4.2.1
+
+- Fix a NumPy error in the equation-of-state (EOS) fit used by QHA.
+
+## Jun-09-2026: Version 4.2.0
+
+- `run_*` methods now return result objects (e.g. `run_band_structure`
+  returns a `BandStructure`). The corresponding `get_*_dict` accessors
+  are deprecated, and the legacy `factor` argument has been removed.
+- Result objects share a unified `plot(ax)` signature. Figure-level
+  plotting helpers moved to `phonopy.phonon.plot`, and the global
+  side effects of the old plot functions were removed.
+- Added `NacParams` TypedDict; documented result objects and NAC
+  parameters.
+- Added `Phonopy.replicate`; `Phonopy.copy` is deprecated.
+- Added a development documentation page describing the architecture
+  principles.
+
+## May-25-2026: Version 4.1.0
+
+- Analytical derivative of the dynamical matrix is now available for
+  Gonze-Lee non-analytical term correction. The dipole-dipole derivative
+  is implemented in Python and in the Rust backend
+  (`phonors.derivative_recip_dipole_dipole`); group-velocity calculation
+  with Gonze-Lee NAC now uses the analytical derivative by default. The
+  finite-difference path is still available by setting `GV_DELTA_Q` (or
+  `--gv-delta-q`). To reproduce the previous behavior (v4.0.1 and
+  earlier), set `GV_DELTA_Q = 1e-5` (the former implicit default for
+  Gonze-Lee NAC).
+
+## May-18-2026: Version 4.0.1
+
+- Bug fix: `AttributeError` in `phonopy-init` when plotting with certain
+  graph attributes.
+
+## May-16-2026: Version 4.0.0
+
+Major breaking changes. See {ref}`migration_v4` for the upgrade guide.
+
+- CLI split into `phonopy-init` (setup: displacements, FORCE_SETS /
+  FORCE_CONSTANTS conversion, `--symmetry`) and `phonopy` (phonon
+  calculation). `phonopy-load` is kept as a deprecated alias of
+  `phonopy`. The `phonopy` argument parser now rejects setup flags
+  (`-d`, `--rd`, `-f`, `--fz`, `--fc`, `--symmetry`) and points the user
+  to `phonopy-init`.
+- `primitive_matrix` default changed to `"auto"` across `Phonopy`,
+  `phonopy.load`, and the CLI (`--pa`). Pass `"P"` (or `--pa P`) for
+  the identity transformation. A value stored in a phonopy.yaml file
+  still takes priority over the default.
+- `--nac` was removed. NAC is now enabled automatically when a `BORN`
+  file is present or `nac_params` is stored in `phonopy.yaml`. Pass
+  `--nonac` to disable NAC explicitly.
+- Auto-fall back to full force constants when the input "primitive" cell
+  is not actually primitive (e.g. an I-centered conventional cell) and
+  symfc detects a smaller true primitive cell. The previous behaviour
+  produced shape-mismatched compact force constants and crashed during
+  drift evaluation or post-symmetrisation.
+- Rust backend (`phonors` crate) is now the default and a required
+  runtime dependency. `Phonopy()`, `phonopy.load()`, and the CLI run on
+  Rust out of the box. The C extension is retained as a legacy backend
+  selectable via `lang="C"` or the new `--legacy-backend` flag
+  (conf-file equivalent: `LEGACY_BACKEND = .true.`). The previous
+  `--rust` flag becomes a deprecated no-op. A no-C-extension build is
+  available via `PHONOPY_NO_C_EXT=1` at install time. See
+  {ref}`rust_backend`.
+- The behaviour when a sampling mesh breaks the primitive-cell point-group
+  symmetry has changed. As a result, mesh-based calculations (DOS, thermal
+  properties, etc.) on such meshes may give different numerical results
+  from previous versions. When the mesh was specified by a length (float
+  input), the grid is now rebuilt as a generalized regular grid that keeps
+  full point-group symmetry; the resulting `mesh_numbers` may differ from
+  the regular-grid value.
+- Bug fix: copy-by-reference issue in `qpoints.py`.
+
+## Apr-23-2026: Version 3.5.1
+
+- Release to follow the change of symfc.
+
+## Apr-9-2026: Version 3.5.0
+
+- Maintenance release.
+
+## Mar-28-2026: Version 3.4.0
+
+- Maintenance release.
+
+## Mar-27-2026: Version 3.3.0
+
+- Refactoring of `PhonopyYaml` class.
+
+## Mar-21-2026: Version 3.2.1
+
+- Minor refactoring of `Phonopy` class.
+
+## Mar-18-2026: Version 3.2.0
+
+- Remove deprecated parameters from `Phonopy.__init__()`: `frequency_scale_factor`,
+  `dynamical_matrix_decimals`, `force_constants_decimals`, `store_dense_svecs`, and
+  `set_factor_by_calculator`.
+- Major refactoring has been made.
+
+## Mar-10-2026: Version 3.1.0
+
+- Fix the handler for writing supercell files across various calculators.
+
+## Mar-05-2026: Version 3.0.1
+
+- Fix `isotope_data` in `atomic_data.py` (#737).
+
+## Mar-04-2026: Version 3.0.0
+
+- Most of integer numpy arrays were migrated from `numpy.intc` to `numpy.int64`,
+  and corresponding C-extension interfaces were aligned to `int64_t`. Basically
+  no big change from version 2.48.0 except for this.
+
+## Feb-15-2026: Version 2.48.0
+
+- Maintenance release with refactoring of calculator interface base.
+
+## Jan-05-2026: Version 2.47.1
+
+- Just for releasing pypi package.
+
+## Jan-05-2026: Version 2.47.0
+
+- Bug fix for the `--save-params` option when used with the `--fz` option to
+  write energies in `phonopy_params.yaml` for the VASP interface. This bug
+  existed in all older versions.
+
+## Dec-23-2025: Version 2.46.1
+
+- Bug fix for calling non-existent methods.
+
+## Dec-21-2025: Version 2.46.0
+
+- Drop python 3.9 support.
+- HDF5 datasets compression in `mesh.hdf5`, `band.hdf5`, and `qpoints.hdf5` by
+  default.
+
+## Dec-9-2025: Version 2.45.1
+
+- Limit nanobind<2.10.0 for windows build.
+
+## Dec-9-2025: Version 2.45.0
+
+- Maintenance release including avoiding nanobind 2.10.0.
+
+## Oct-29-2025: Version 2.44.0
+
+- The `FREQUENCY_CONVERSION_FACTOR` tag (`--factor` option) is deprecated. Using
+  the `factor` parameter in `Phonopy.__init__()` will emit a warning. For
+  unsupported calculators, it is recommended to use displacement-force datasets
+- Spglib dependency updated to v2.5.
+
+## Oct-29-2025: Version 2.43.6
+
+- Fix to write `tdispmat.cif` (PR 663).
+
+## Oct-18-2025: Version 2.43.5
+
+- Fix test for conda-forge deployment.
+
+## Oct-18-2025: Version 2.43.4
+
+- Fix test for deploying windows package.
+
+## Oct-18-2025: Version 2.43.3
+
+- Bug fix `PH_Q2R`.
+
+## Sep-1-2025: Version 2.43.2
+
+- Maintenance release.
+
+## Aug-5-2025: Version 2.43.1
+
+- Fixed a specific combination use case of `phonopy` command (PR 626).
+
+## Aug-2-2025: Version 2.43.0
+
+- Maintenance release.
+
+## Jul-21-2025: Version 2.42.0
+
+- Maintenance release.
+
+## Jul-19-2025: Version 2.41.4
+
+- Fixed issue where irreps were not shown.
+
+## Jul-17-2025: Version 2.41.3
+
+- Fixed issue where the `--pa` option (`PRIMITIVE_AXIS` tag) was not working.
+
+## Jul-16-2025: Version 2.41.2
+
+- Fixed critical bug in dynamic structure factor calculation for
+  non-centrosymmetric crystals.
+
+## Jul-3-2025: Version 2.41.1
+
+- Updated version dependency for symfc
+- Deprecated `factor` parameter in `Phonopy` class initialization
+- Added `set_factor_by_calculator` boolean parameter to `Phonopy` class
+  instantiation, which automatically handles unit conversion factor to THz,
+  corresponding to the `factor` parameter, when True and used with the
+  `calculator` parameter.
+
+## Jun-26-2025: Version 2.41.0
+
+- Major refactoring of command-user interface. Most of routines behind the
+  `phonopy` and `phonopy-load` commands were unified.
+- For `phonopy-load`, symfc-projector is used to symmetrize force constants
+  calculated by finite difference approach as the default behavior. The previous
+  behavior of the symmetrization can be recovered by `--fc-calculator
+  traditional` option.
+
+## Jun-15-2025: Version 2.40.0
+
+- `--rd-auto-factor` command option (`RD_NUMBER_ESTIMATION_FACTOR` tag) was
+  added.
+
+## Jun-11-2025: Version 2.39.0
+
+- Collection of small updates.
+- Questaal interface was added.
+
+## Arp-30-2025: Version 2.38.2
+
+- `phonopy.interface.calculator.get_default_physical_units` is deprecated and
+  replaced by `get_calculator_physical_units`.
+- The collection of physical units and conversion factors in `phonopy.units` is
+  deprecated. Instead, use the function
+  `phonopy.physical_units.get_physical_units()`. This function returns the
+  dataclass `PhysicalUnits`. See the docstring for details about accessible
+  physical units. Note that `Kb_j` and `Kb` have been renamed to `KB_J` and
+  `KB`, respectively. `VaspToTHz` was renamed to `DefaultToTHz`. Most of unit
+  convertion factors of force calculators to phonon frequency THz were moved to
+  `phonopy.interface.calculator.get_calculator_physical_units`.
+
+## Arp-15-2025: Version 2.38.1
+
+- Maintenance release including minor updates.
+
+## Mar-3-2025: Version 2.38.0
+
+- Update for using the latest pypolymlp's MLP output format
+
+## Feb-27-2025: Version 2.37.1
+
+- Bug fix that `phonopy` command could not read a config file.
+
+## Feb-7-2025: Version 2.37.0
+
+- Change the number of supercells with random displacements generated by `--rd
+  auto`. The number will be roughly twice.
+
+## Feb-5-2025: Version 2.36.0
+
+- Minor change of estimating number of supercells with random displacements,
+  i.e., `--rd auto`. This requires symfc>=1.3.0.
+
+## Jan-27-2025: Version 2.35.0
+
+- Update for Windows build: `dtype="long"` was replaced by `dtype="int64"`. In
+  C, `long` was replaced by `int64_t`.
+
+## Jan-16-2025: Version 2.34.1
+
+- Maintenance release including minor updates and bug fix.
+
+## Jan-1-2025: Version 2.34.0
+
+- Maintenance release.
+
+## Dec-28-2024: Version 2.33.4
+
+- Restore symfc dependency.
+
+## Dec-18-2024: Version 2.33.3
+
+- Fix for Windows build: `dtype="int_"` was replaced by `dtype="long"`.
+- Drop symfc dependency because symfc seems not working on Windows.
+
+## Dec-13-2024: Version 2.33.2v
+
+- Update symfc version dependency.
+
+## Dec-13-2024: Version 2.33.1
+
+- Add another dataset for the crystallographic point group -6m2.
+- Bug fix for reading forces with `-f` CLI option.
+
+## Dec-12-2024: Version 2.33.0
+
+- The default choice for storing atomic pair vectors in the `Primitive` class
+  has been updated. Previously, the API had `store_dense_svecs=False` as the
+  default, but now it is `store_dense_svecs=True`.
+
+## Dec-5-2024: Version 2.32.0
+
+- Maintenance release including refactoring of SSCHA interface
+
+## Nov-30-2024: Version 2.31.2
+
+- `INCLUDE_BORN` tag and `--include-born` option were removed. NAC params are
+  always included in `phonopy.yaml` when they are available.
+
+## Nov-28-2024: Version 2.31.1
+
+- Experimental implementation of SSCHA using pypolymlp and symfc.
+
+## Nov-13-2024: Version 2.31.0
+
+- Maintenance release along with refactoring of MLP interface.
+
+## Nov-13-2024: Version 2.30.1
+
+- Release for attempting conda-forge packaging except for a few very minor
+  change.
+
+## Nov-9-2024: Version 2.30.0
+
+- The symfc package (https://github.com/symfc/symfc) was made a necessary
+  package from this version.
+- Default force constants calculator for `phonopy-load` command was changed to
+  `symfc`. The previous behaviour is recovered by `phonopy-load --fc-calculator
+  traditional`.
+
+## Oct-25-2024: Version 2.29.1
+
+- Release for conda-forge packaging.
+
+## Oct-22-2024: Version 2.29.0
+
+- Maintenance release including minor fixes and updates.
+
 ## Sep-12-2024: Version 2.28.0
 
 - Maintenance release including minor fixes and updates.
@@ -255,7 +994,8 @@
   spglib. So spglib has to be installed separately. But for normal cases, it is
   handled by the package manager.
 - A new way of using phonopy from command line is proposed at
-  {ref}`phonopy_load_command`.
+  {ref}`phonopy_command` (originally introduced as the `phonopy-load`
+  command).
 - Castep interface was added by @ladyteam.
 
 ## May-3-2020: Version 2.6.1

@@ -1,74 +1,45 @@
-/* Copyright (C) 2015 Atsushi Togo */
-/* All rights reserved. */
-
-/* This file is part of phonopy. */
-
-/* Redistribution and use in source and binary forms, with or without */
-/* modification, are permitted provided that the following conditions */
-/* are met: */
-
-/* * Redistributions of source code must retain the above copyright */
-/*   notice, this list of conditions and the following disclaimer. */
-
-/* * Redistributions in binary form must reproduce the above copyright */
-/*   notice, this list of conditions and the following disclaimer in */
-/*   the documentation and/or other materials provided with the */
-/*   distribution. */
-
-/* * Neither the name of the phonopy project nor the names of its */
-/*   contributors may be used to endorse or promote products derived */
-/*   from this software without specific prior written permission. */
-
-/* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS */
-/* "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT */
-/* LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS */
-/* FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE */
-/* COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, */
-/* INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, */
-/* BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; */
-/* LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER */
-/* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT */
-/* LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN */
-/* ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE */
-/* POSSIBILITY OF SUCH DAMAGE. */
+/* SPDX-License-Identifier: BSD-3-Clause */
 
 #include "derivative_dynmat.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+
 #define PI 3.14159265358979323846
 
 static void get_derivative_dynmat_at_q(
-    double (*derivative_dynmat)[2], const long i, const long j,
-    const double *ddnac, const double *dnac, const long is_nac,
-    const long num_patom, const long num_satom, const double *fc,
+    double (*derivative_dynmat)[2], const int64_t i, const int64_t j,
+    const double *ddnac, const double *dnac, const int64_t is_nac,
+    const int64_t num_patom, const int64_t num_satom, const double *fc,
     const double *q, const double *lattice, /* column vector */
-    const double (*svecs)[3], const long (*multi)[2], const double *mass,
-    const long *s2p_map, const long *p2s_map);
+    const double (*svecs)[3], const int64_t (*multi)[2], const double *mass,
+    const int64_t *s2p_map, const int64_t *p2s_map);
 static void get_derivative_nac(double *ddnac, double *dnac,
-                               const long num_patom, const double *lattice,
+                               const int64_t num_patom, const double *lattice,
                                const double *mass, const double *q,
                                const double *born, const double *dielectric,
                                const double *q_direction, const double factor);
-static double get_A(const long atom_i, const long cart_i, const double q[3],
-                    const double *born);
+static double get_A(const int64_t atom_i, const int64_t cart_i,
+                    const double q[3], const double *born);
 static double get_C(const double q[3], const double *dielectric);
-static double get_dA(const long atom_i, const long cart_i, const long cart_j,
-                     const double *born);
-static double get_dC(const long cart_i, const long cart_j, const long cart_k,
-                     const double q[3], const double *dielectric);
+static double get_dA(const int64_t atom_i, const int64_t cart_i,
+                     const int64_t cart_j, const double *born);
+static double get_dC(const int64_t cart_i, const int64_t cart_j,
+                     const int64_t cart_k, const double q[3],
+                     const double *dielectric);
 
 void ddm_get_derivative_dynmat_at_q(
-    double (*derivative_dynmat)[2], const long num_patom, const long num_satom,
-    const double *fc, const double *q,
+    double (*derivative_dynmat)[2], const int64_t num_patom,
+    const int64_t num_satom, const double *fc, const double *q,
     const double *lattice, /* column vector */
     const double *reclat,  /* column vector */
-    const double (*svecs)[3], const long (*multi)[2], const double *mass,
-    const long *s2p_map, const long *p2s_map, const double nac_factor,
+    const double (*svecs)[3], const int64_t (*multi)[2], const double *mass,
+    const int64_t *s2p_map, const int64_t *p2s_map, const double nac_factor,
     const double *born, const double *dielectric, const double *q_direction,
-    const long is_nac, const long use_openmp) {
-    long i, j, k, ij, adrs, adrsT;
+    const int64_t is_nac, const int64_t use_openmp) {
+    int64_t i, j, k, ij, adrs, adrsT;
     double factor;
     double *ddnac, *dnac;
 
@@ -127,16 +98,14 @@ void ddm_get_derivative_dynmat_at_q(
     }
 }
 
-void get_derivative_dynmat_at_q(double (*derivative_dynmat)[2], const long i,
-                                const long j, const double *ddnac,
-                                const double *dnac, const long is_nac,
-                                const long num_patom, const long num_satom,
-                                const double *fc, const double *q,
-                                const double *lattice, /* column vector */
-                                const double (*svecs)[3],
-                                const long (*multi)[2], const double *mass,
-                                const long *s2p_map, const long *p2s_map) {
-    long k, l, m, n, adrs, m_pair, i_pair, svecs_adrs;
+void get_derivative_dynmat_at_q(
+    double (*derivative_dynmat)[2], const int64_t i, const int64_t j,
+    const double *ddnac, const double *dnac, const int64_t is_nac,
+    const int64_t num_patom, const int64_t num_satom, const double *fc,
+    const double *q, const double *lattice, /* column vector */
+    const double (*svecs)[3], const int64_t (*multi)[2], const double *mass,
+    const int64_t *s2p_map, const int64_t *p2s_map) {
+    int64_t k, l, m, n, adrs, m_pair, i_pair, svecs_adrs;
     double coef[3], real_coef[3], imag_coef[3];
     double c, s, phase, mass_sqrt, fc_elem, real_phase, imag_phase;
     double ddm_real[3][3][3], ddm_imag[3][3][3];
@@ -239,11 +208,11 @@ void get_derivative_dynmat_at_q(double (*derivative_dynmat)[2], const long i,
 /* D_nac = a * AB/C */
 /* dD_nac = a * D_nac * (A'/A + B'/B - C'/C) */
 static void get_derivative_nac(double *ddnac, double *dnac,
-                               const long num_patom, const double *reclat,
+                               const int64_t num_patom, const double *reclat,
                                const double *mass, const double *q,
                                const double *born, const double *dielectric,
                                const double *q_direction, const double factor) {
-    long i, j, k, l, m;
+    int64_t i, j, k, l, m;
     double a, b, c, da, db, dc, mass_sqrt;
     double q_cart[3];
 
@@ -286,9 +255,9 @@ static void get_derivative_nac(double *ddnac, double *dnac,
     }
 }
 
-static double get_A(const long atom_i, const long cart_i, const double q[3],
-                    const double *born) {
-    long i;
+static double get_A(const int64_t atom_i, const int64_t cart_i,
+                    const double q[3], const double *born) {
+    int64_t i;
     double sum;
 
     sum = 0;
@@ -300,7 +269,7 @@ static double get_A(const long atom_i, const long cart_i, const double q[3],
 }
 
 static double get_C(const double q[3], const double *dielectric) {
-    long i, j;
+    int64_t i, j;
     double sum;
 
     sum = 0;
@@ -313,13 +282,14 @@ static double get_C(const double q[3], const double *dielectric) {
     return sum;
 }
 
-static double get_dA(const long atom_i, const long cart_i, const long cart_j,
-                     const double *born) {
+static double get_dA(const int64_t atom_i, const int64_t cart_i,
+                     const int64_t cart_j, const double *born) {
     return born[atom_i * 9 + cart_j * 3 + cart_i];
 }
 
-static double get_dC(const long cart_i, const long cart_j, const long cart_k,
-                     const double q[3], const double *dielectric) {
+static double get_dC(const int64_t cart_i, const int64_t cart_j,
+                     const int64_t cart_k, const double q[3],
+                     const double *dielectric) {
     if (cart_k == 0) {
         return (2 * q[0] * dielectric[0] +
                 q[1] * (dielectric[1] + dielectric[3]) +

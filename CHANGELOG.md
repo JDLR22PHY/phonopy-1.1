@@ -1,5 +1,23 @@
 # Changelog
 
+## [4.12.0-pam] - 2026-11-30
+
+### Changed
+- Upgraded repository base from Phonopy `v2.28.0` to Phonopy `v4.12.0` (pure-Python packaging with Rust `phonors` backend and `symfc>=1.8`)
+- Replaced hardcoded frequency labels (`cm⁻¹` / `THz`) across PAM bands, PAMDOS, integration outputs, and `Postprocessing_scripts/plot_phonon_dispersion_color.py` with automatic frequency unit detection and conversion matching Phonopy's `--factor` / `unit_conversion_factor` (supporting THz, cm⁻¹, meV, eV, and custom factors, plus explicit `xlabel`/`ylabel` overrides)
+- Converted frequencies automatically to eV for the Bose–Einstein distribution in `phonon_angular_momentum` regardless of the active frequency unit, with numerically stable handling for $\omega \le 0$
+- Ported `PAMDos` tetrahedron integration to Phonopy v4's `TetrahedronDOSAccumulator` (single-pass Rust/Python support)
+
+### Added
+- Recorded `frequency_unit_conversion_factor` in `band.yaml` metadata so downstream PAM and plotting scripts automatically detect and convert frequency units
+- Added `--factor`, `--frequency-unit`, `--ylabel`, `--fmin`, and `--fmax` CLI options to `Postprocessing_scripts/plot_phonon_dispersion_color.py`
+
+### Fixed
+- Fixed `Mesh.eigenvectors` transposition before passing to `phonon_angular_momentum` in `PAMDos`
+- Fixed NumPy 2.x compatibility by using `np.trapezoid` (with fallback to `np.trapz`)
+- Fixed PAM CLI defaults (`default=None`) so mesh symmetry is only disabled when `--pamdos` is explicitly enabled, and fixed `UnboundLocalError` when running `--pamdos` without `-p`
+- Restored `Dos.set_draw_area` default `npts=200` for upstream compatibility while keeping `npts=600` in `PAMDos`
+
 ## [Unreleased] - 2025-04-09
 
 ### Added
