@@ -79,6 +79,11 @@ from phonopy.phonon.plot import (
 )
 from phonopy.phonon.qpoints import QpointsDict, QpointsPhonon
 from phonopy.phonon.random_displacements import RandomDisplacements
+from phonopy.phonon.species_bands import (
+    calculate_species_bands,
+    plot_species_bands,
+    write_species_bands_data,
+)
 from phonopy.phonon.thermal_displacement import (
     ThermalDisplacementMatrices,
     ThermalDisplacementMatricesDict,
@@ -2813,6 +2818,157 @@ class Phonopy:
             output_file, distances, frequencies, Jxyz, segment_nqpoint
         )
         return Jxyz, distances, frequencies, segment_nqpoint, labels
+
+    # Species-projected band structure
+    def run_species_bands_from_yaml(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        frequency_scale_factor: float | None = None,
+    ):
+        """Calculate atomic-species-projected band weights from a band.yaml file."""
+        (
+            species_list,
+            weights,
+            distances,
+            frequencies,
+            segment_nqpoint,
+            labels,
+            _,
+            _,
+        ) = calculate_species_bands(
+            yaml_file=yaml_file,
+            unit_conversion_factor=self._unit_conversion_factor,
+            calculator=self._calculator,
+            frequency_scale_factor=frequency_scale_factor,
+        )
+        return species_list, weights, distances, frequencies, segment_nqpoint, labels
+
+    def write_species_bands(
+        self,
+        output_file: str | os.PathLike,
+        distances: np.ndarray,
+        frequencies: np.ndarray,
+        species_list: Sequence[str],
+        weights: np.ndarray,
+        frequency_unit: str | None = None,
+    ) -> None:
+        """Write species-projected band structure data to a text file."""
+        write_species_bands_data(
+            output_file=output_file,
+            distances=distances,
+            frequencies=frequencies,
+            species_list=species_list,
+            weights=weights,
+            frequency_unit=frequency_unit,
+            unit_conversion_factor=self._unit_conversion_factor,
+            calculator=self._calculator,
+        )
+
+    def write_species_bands_from_yaml(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        output_file: str | os.PathLike = "species_bands_data.txt",
+        frequency_scale_factor: float | None = None,
+    ):
+        """Calculate and write species-projected band weights from a band.yaml file."""
+        (
+            species_list,
+            weights,
+            distances,
+            frequencies,
+            segment_nqpoint,
+            labels,
+        ) = self.run_species_bands_from_yaml(
+            yaml_file=yaml_file,
+            frequency_scale_factor=frequency_scale_factor,
+        )
+        self.write_species_bands(
+            output_file=output_file,
+            distances=distances,
+            frequencies=frequencies,
+            species_list=species_list,
+            weights=weights,
+        )
+        return species_list, weights, distances, frequencies, segment_nqpoint, labels
+
+    def plot_species_bands(
+        self,
+        distances: np.ndarray,
+        frequencies: np.ndarray,
+        species_list: Sequence[str],
+        weights: np.ndarray,
+        segment_nqpoint,
+        labels=None,
+        method: str = "mixed",
+        element_colors: dict[str, tuple[float, float, float]] | None = None,
+        colors_file: str | os.PathLike | None = None,
+        figsize: tuple[float, float] = (10.0, 7.0),
+        ax=None,
+        ylabel: str | None = None,
+        fmin: float | None = None,
+        fmax: float | None = None,
+    ):
+        """Plot phonon dispersion colored by atomic species contributions."""
+        return plot_species_bands(
+            distances=distances,
+            frequencies=frequencies,
+            species_list=species_list,
+            weights=weights,
+            segment_nqpoint=segment_nqpoint,
+            labels=labels,
+            method=method,
+            element_colors=element_colors,
+            colors_file=colors_file,
+            figsize=figsize,
+            ax=ax,
+            ylabel=ylabel,
+            unit_conversion_factor=self._unit_conversion_factor,
+            calculator=self._calculator,
+            fmin=fmin,
+            fmax=fmax,
+        )
+
+    def plot_species_bands_from_yaml(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        method: str = "mixed",
+        element_colors: dict[str, tuple[float, float, float]] | None = None,
+        colors_file: str | os.PathLike | None = None,
+        figsize: tuple[float, float] = (10.0, 7.0),
+        ax=None,
+        ylabel: str | None = None,
+        fmin: float | None = None,
+        fmax: float | None = None,
+        frequency_scale_factor: float | None = None,
+    ):
+        """Calculate and plot species-projected phonon bands from a band.yaml file."""
+        (
+            species_list,
+            weights,
+            distances,
+            frequencies,
+            segment_nqpoint,
+            labels,
+        ) = self.run_species_bands_from_yaml(
+            yaml_file=yaml_file,
+            frequency_scale_factor=frequency_scale_factor,
+        )
+        return self.plot_species_bands(
+            distances=distances,
+            frequencies=frequencies,
+            species_list=species_list,
+            weights=weights,
+            segment_nqpoint=segment_nqpoint,
+            labels=labels,
+            method=method,
+            element_colors=element_colors,
+            colors_file=colors_file,
+            figsize=figsize,
+            ax=ax,
+            ylabel=ylabel,
+            fmin=fmin,
+            fmax=fmax,
+        )
 
     def plot_band_structure_and_pam_dos(
         self,

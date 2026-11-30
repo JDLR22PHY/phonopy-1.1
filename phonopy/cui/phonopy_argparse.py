@@ -1040,6 +1040,27 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Minimum |J| threshold for PAM-resolved DOS (default: 1e-5)",
     )
+    parser.add_argument(
+        "--species-bands",
+        dest="species_bands",
+        action="store_true",
+        default=None,
+        help="Calculate and plot atomic-species-projected phonon band structure from band.yaml",
+    )
+    parser.add_argument(
+        "--species-method",
+        dest="species_method",
+        choices=["mixed", "scatter"],
+        default=None,
+        help="Coloring method for --species-bands: mixed or scatter (default: mixed)",
+    )
+    parser.add_argument(
+        "--species-colors",
+        dest="species_colors",
+        type=str,
+        default=None,
+        help="Path to a VESTA elements.ini colors file for --species-bands",
+    )
 
 
 class _MigratedToInitAction(argparse.Action):
@@ -1376,6 +1397,9 @@ class PhonopyMockArgs:
     pam_threshold: float | None = None
     pamdos: bool | None = None
     site_mixture: str | None = None
+    species_bands: bool | None = None
+    species_colors: str | os.PathLike | None = None
+    species_method: str | None = None
     primitive_axes: str | None = None
     qpoints: str | None = None
     save_params: bool | None = None

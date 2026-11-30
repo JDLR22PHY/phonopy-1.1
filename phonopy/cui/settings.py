@@ -1212,6 +1212,9 @@ class PhonopySettings(Settings):
         self.pam_threshold: float = 1e-5
         self.int_pamdos: bool = False
         self.with_pam_bands: bool = False
+        self.species_bands: bool = False
+        self.species_method: str = "mixed"
+        self.species_colors: str | None = None
         self.fc_spg_symmetry: bool = False
         self.fits_Debye_model: bool = False
         self.max_frequency: float | None = None
@@ -1344,6 +1347,15 @@ class PhonopyConfParser(ConfParser[PhonopySettings]):
 
         if "pam_threshold" in arg_list and args.pam_threshold is not None:
             self._confs["pam_threshold"] = args.pam_threshold
+
+        if "species_bands" in arg_list and args.species_bands is not None:
+            self._confs["species_bands"] = ".true." if args.species_bands else ".false."
+
+        if "species_method" in arg_list and args.species_method is not None:
+            self._confs["species_method"] = args.species_method
+
+        if "species_colors" in arg_list and args.species_colors is not None:
+            self._confs["species_colors"] = str(args.species_colors)
 
         if "pdos" in arg_list:
             if args.pdos is not None:
@@ -1768,6 +1780,22 @@ class PhonopyConfParser(ConfParser[PhonopySettings]):
             if conf_key == "pam_threshold":
                 self._set_parameter("pam_threshold", float(confs["pam_threshold"]))
 
+            if conf_key == "species_bands":
+                if confs["species_bands"].lower() == ".true.":
+                    self._set_parameter("species_bands", True)
+                elif confs["species_bands"].lower() == ".false.":
+                    self._set_parameter("species_bands", False)
+
+            if conf_key == "species_method":
+                method_val = str(confs["species_method"]).strip().lower()
+                if method_val in ("mixed", "scatter"):
+                    self._set_parameter("species_method", method_val)
+
+            if conf_key == "species_colors":
+                colors_val = str(confs["species_colors"]).strip()
+                if colors_val:
+                    self._set_parameter("species_colors", colors_val)
+
             if conf_key == "debye_model":
                 if confs["debye_model"].lower() == ".true.":
                     self._set_parameter("fits_debye_model", True)
@@ -2119,6 +2147,18 @@ class PhonopyConfParser(ConfParser[PhonopySettings]):
 
         if "pam_threshold" in params:
             settings.pam_threshold = params["pam_threshold"]
+
+        if "species_bands" in params:
+            settings.species_bands = params["species_bands"]
+            if params["species_bands"]:
+                settings.run_mode = "species_bands"
+                settings.is_eigenvectors = True
+
+        if "species_method" in params:
+            settings.species_method = params["species_method"]
+
+        if "species_colors" in params:
+            settings.species_colors = params["species_colors"]
 
         if "fits_debye_model" in params:
             settings.fits_Debye_model = params["fits_debye_model"]

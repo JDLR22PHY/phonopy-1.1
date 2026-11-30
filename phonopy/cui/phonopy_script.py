@@ -108,12 +108,14 @@ _PHONON_RUN_MODES = (
     "irreps",
     "qpoints",
     "pam",
+    "species_bands",
 )
 _PHONON_RUN_MODE_OPTIONS = (
     "Mesh sampling (MESH, --mesh)",
     "Q-points (QPOINTS, --qpoints)",
     "Band structure (BAND, --band)",
     "Phonon angular momentum (PAM_BANDS, --pam-bands)",
+    "Species-projected bands (SPECIES_BANDS, --species-bands)",
     "Animation (ANIME, --anime)",
     "Modulation (MODULATION, --modulation)",
     "Characters of Irreps (IRREPS, --irreps)",
@@ -1767,6 +1769,65 @@ def _run_pam_bands(
             plt.show()
 
 
+def _run_species_bands(
+    phonon: Phonopy, settings: PhonopySettings, plot_conf: dict, log_level: int
+) -> None:
+    """Run atomic-species-projected phonon band structure from band.yaml."""
+    if not os.path.exists("band.yaml"):
+        if log_level:
+            print_error_message(
+                "band.yaml file not found. Run band structure calculation first."
+            )
+            print_error_message(
+                "Use BAND = or --band option (with --eigenvectors) to calculate band structure."
+            )
+            if log_level > 0:
+                print_error()
+        return
+
+    if log_level:
+        print("Calculating atomic-species-projected bands based on band.yaml...")
+
+    output_file = "species_bands_data.txt"
+    (
+        species_list,
+        weights,
+        distances,
+        frequencies,
+        segment_nqpoint,
+        labels,
+    ) = phonon.write_species_bands_from_yaml(
+        yaml_file="band.yaml",
+        output_file=output_file,
+    )
+
+    if log_level:
+        print(f"Species band weights have been written to '{output_file}'")
+
+    if plot_conf["plot_graph"]:
+        import matplotlib.pyplot as plt
+
+        fig = phonon.plot_species_bands(
+            distances=distances,
+            frequencies=frequencies,
+            species_list=species_list,
+            weights=weights,
+            segment_nqpoint=segment_nqpoint,
+            labels=labels,
+            method=settings.species_method,
+            colors_file=settings.species_colors,
+            fmin=settings.min_frequency,
+            fmax=settings.max_frequency,
+        )
+        if plot_conf["save_graph"]:
+            figname = "species_bands.png"
+            fig.savefig(figname, dpi=300, bbox_inches="tight")
+            if log_level:
+                print(f"Species-projected band plot has been saved to '{figname}'")
+        else:
+            plt.show()
+
+
 def _run_calculation(
     phonon: Phonopy, settings: PhonopySettings, plot_conf: dict, log_level: int
 ) -> None:
@@ -1783,6 +1844,8 @@ def _run_calculation(
         _run_mesh(phonon, settings, plot_conf, log_level)
     elif run_mode == "pam":
         _run_pam_bands(phonon, settings, plot_conf, log_level)
+    elif run_mode == "species_bands":
+        _run_species_bands(phonon, settings, plot_conf, log_level)
     elif run_mode == "anime":
         _run_animation(phonon, settings, log_level)
     elif run_mode == "modulation":

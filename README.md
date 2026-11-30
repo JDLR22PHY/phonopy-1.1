@@ -30,8 +30,10 @@ coloring.
   Integrates the positive and negative PAMDOS channels over `[--fmin, --fmax]` and writes the net difference (`int_pamdos_results.dat`).
 - **Combined Band + PAMDOS Plot (`--with-pam-bands`):**
   Plots PAM-colored phonon band structure alongside the PAM-resolved DOS with shared dynamic frequency units and custom colormaps (`--pam-cmap`).
-- **Element-Projected Dispersion Coloring (`Postprocessing_scripts/plot_phonon_dispersion_color.py`):**
-  Visualizes element-weighted phonon dispersion curves with automatic frequency unit detection and conversion (`--factor`, `--frequency-unit`, `--ylabel`, `--fmin`, `--fmax`). See `Postprocessing_scripts/README_phonon_coloring.md`.
+- **Atomic-Species-Projected Bands (`--species-bands`):**
+  Computes normalized atomic-species contributions along band paths from `band.yaml` (`species_bands_data.txt`) and plots element-colored dispersions (`species_bands.png`) with built-in VESTA colors, supporting `--species-method {mixed,scatter}`, `--species-colors`, `--factor`, `--fmin`, and `--fmax`.
+- **Standalone Post-Processing Script (`Postprocessing_scripts/plot_phonon_dispersion_color.py`):**
+  Standalone script for element-weighted phonon dispersion coloring with automatic frequency unit detection and conversion. See `Postprocessing_scripts/README_phonon_coloring.md`.
 
 ## Installation
 
@@ -88,6 +90,9 @@ In Phonopy v4, `phonopy` directly runs calculations from `phonopy_params.yaml` /
 
 - `--pamdos`: Calculate PAM-resolved DOS (`pam_dos.dat`).
 - `--pam-bands`: Calculate PAM along band structure paths from `band.yaml` (`pam_data.txt`).
+- `--species-bands`: Calculate and plot atomic-species-projected bands from `band.yaml` (`species_bands_data.txt`, `species_bands.png`).
+- `--species-method {mixed,scatter}`: Coloring method for `--species-bands` (default: `mixed`).
+- `--species-colors FILE`: Custom VESTA colors file for `--species-bands` (uses built-in VESTA table by default).
 - `--pam-temperature FLOAT`: Temperature in K for Bose–Einstein factor (default: `0`).
 - `--pam-threshold FLOAT`: Minimum $|J|$ threshold for plotting PAM points (default: `1e-5`).
 - `--pam-cmap STR`: Matplotlib colormap name for PAM band plots (default: `seismic`).
