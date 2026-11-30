@@ -13,6 +13,8 @@
 - Added `--factor`, `--frequency-unit`, `--ylabel`, `--fmin`, and `--fmax` CLI options to `Postprocessing_scripts/plot_phonon_dispersion_color.py`
 
 ### Fixed
+- Removed duplicate factor of 2 in `phonon_angular_momentum` so $l_\alpha = \epsilon^\dagger M_\alpha \epsilon \in [-1, 1]$ and $J_\alpha = l_\alpha (n_{\mathrm{Bose}} + 1/2)$ in units of $\hbar$ (Zhang & Niu, PRL 112, 085503, 2014)
+- Added gauge-invariant diagonalization of $M_\alpha$ within degenerate frequency subspaces in `phonon_angular_momentum` (`degeneracy_tolerance=1e-4` THz by default)
 - Fixed `Mesh.eigenvectors` transposition before passing to `phonon_angular_momentum` in `PAMDos`
 - Fixed NumPy 2.x compatibility by using `np.trapezoid` (with fallback to `np.trapz`)
 - Fixed PAM CLI defaults (`default=None`) so mesh symmetry is only disabled when `--pamdos` is explicitly enabled, and fixed `UnboundLocalError` when running `--pamdos` without `-p`

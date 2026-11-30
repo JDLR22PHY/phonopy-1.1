@@ -34,6 +34,7 @@ from typing import Any
 
 import numpy as np
 
+from phonopy.phonon.degeneracy import DEFAULT_CUTOFF, degenerate_sets
 from phonopy.physical_units import (
     get_calculator_physical_units,
     get_physical_units,
@@ -133,8 +134,21 @@ def phonon_angular_momentum(
     polar_vec: np.ndarray,
     temp: float = 0.0,
     freq_to_THz: float = 1.0,
+    degeneracy_tolerance: float | None = DEFAULT_CUTOFF,
 ) -> np.ndarray:
     """Calculate phonon angular momentum (PAM) in units of ℏ.
+
+    Evaluates :math:`J_\\alpha(\\mathbf{q}, \\nu) = l_\\alpha(\\mathbf{q}, \\nu)
+    \\left(n_{\\mathrm{Bose}}(\\omega, T) + \\tfrac{1}{2}\\right)` (in units of
+    :math:`\\hbar`), where :math:`l_\\alpha = \\epsilon^\\dagger M_\\alpha
+    \\epsilon \\in [-1, 1]` and :math:`(M_\\alpha)_{\\beta\\gamma} =
+    -i\\varepsilon_{\\alpha\\beta\\gamma}` (Zhang & Niu, PRL 112, 085503, 2014).
+
+    Within degenerate frequency subspaces (defined by ``degeneracy_tolerance``
+    in THz), the Hermitian operator :math:`M_\\alpha` is projected onto the
+    degenerate subspace and diagonalized independently for each Cartesian axis
+    :math:`\\alpha \\in \\{x, y, z\\}` so that the resulting PAM eigenvalues are
+    gauge-invariant with respect to the arbitrary basis returned by ``eigh``.
 
     Parameters
     ----------
@@ -149,7 +163,12 @@ def phonon_angular_momentum(
         Temperature in Kelvin (default: 0.0).
     freq_to_THz : float, optional
         Multiplicative factor converting ``freq`` into THz for the
-        Bose-Einstein distribution (default: 1.0).
+        Bose-Einstein distribution and degeneracy detection (default: 1.0).
+    degeneracy_tolerance : float or None, optional
+        Frequency difference threshold in THz below which modes at the same
+        q-point are treated as degenerate and diagonalized in the
+        :math:`M_\\alpha` basis (default: ``1e-4`` THz). Set to ``None`` or
+        ``0`` to disable degenerate-subspace diagonalization.
 
     Returns
     -------
@@ -162,12 +181,13 @@ def phonon_angular_momentum(
     thz_to_ev = physical_units.THzToEv  # eV/THz
 
     freq_arr = np.asarray(freq, dtype=np.float64)
+    freqs_thz = freq_arr * freq_to_THz
 
     # Handle temperature effects with numerically stable Bose-Einstein factor.
     if np.isclose(temp, 0.0):
         nbose: float | np.ndarray = 0.5
     else:
-        freq_ev = freq_arr * freq_to_THz * thz_to_ev
+        freq_ev = freqs_thz * thz_to_ev
         positive = freq_ev > 1e-12
         x = np.clip(np.where(positive, freq_ev / (kb * temp), 1.0), 1e-12, 700.0)
         nbose = np.where(positive, 0.5 + np.exp(-x) / (-np.expm1(-x)), 0.5)
@@ -184,7 +204,9 @@ def phonon_angular_momentum(
     else:  # Already shape=(nqpts, nbnds, natoms, 3)
         E = polar_vec
 
-    # Component pairs for angular momentum calculation (Jx, Jy, Jz)
+    # Component pairs for angular momentum calculation (Jx, Jy, Jz):
+    # l_alpha = <e | M_alpha | e> = sum_kappa Im(e1^* e2 - e1 e2^*)
+    #         = 2 * sum_kappa Im(e1^* e2) in [-1, 1].
     ixyz = [[1, 2], [2, 0], [0, 1]]
 
     Jxyz = np.zeros((3, freq_arr.shape[0], freq_arr.shape[1]), dtype=np.float64)
@@ -192,7 +214,34 @@ def phonon_angular_momentum(
     for ii in range(3):
         e1 = E[:, :, :, ixyz[ii][0]]
         e2 = E[:, :, :, ixyz[ii][1]]
-        Jxyz[ii] = 2.0 * np.sum(e1.conj() * e2 - e1 * e2.conj(), axis=2).imag
+        Jxyz[ii] = np.sum(e1.conj() * e2 - e1 * e2.conj(), axis=2).imag
+
+    # Diagonalize M_alpha within degenerate subspaces so PAM is gauge-invariant.
+    if (
+        degeneracy_tolerance is not None
+        and degeneracy_tolerance > 0.0
+        and freqs_thz.shape[1] > 1
+    ):
+        sorted_freqs = np.sort(freqs_thz, axis=1)
+        deg_q_indices = np.flatnonzero(
+            np.any(np.diff(sorted_freqs, axis=1) < degeneracy_tolerance, axis=1)
+        )
+        for q_idx in deg_q_indices:
+            for band_indices in degenerate_sets(
+                freqs_thz[q_idx], cutoff=degeneracy_tolerance
+            ):
+                if len(band_indices) <= 1:
+                    continue
+                E_sub = E[q_idx, band_indices]  # shape: (d, natoms, 3)
+                for ii in range(3):
+                    u1 = E_sub[:, :, ixyz[ii][0]]  # (d, natoms)
+                    u2 = E_sub[:, :, ixyz[ii][1]]  # (d, natoms)
+                    # Projected Hermitian matrix L_ab = <e_a | M_alpha | e_b>
+                    mat = -1j * (u1.conj() @ u2.T) + 1j * (u2.conj() @ u1.T)
+                    mat = 0.5 * (mat + mat.conj().T)
+                    Jxyz[ii, q_idx, band_indices] = np.linalg.eigvalsh(mat)
+                if isinstance(nbose, np.ndarray):
+                    nbose[q_idx, band_indices] = np.mean(nbose[q_idx, band_indices])
 
     return Jxyz * nbose  # shape=(3, nqpts, nbnds)
 

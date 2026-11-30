@@ -103,10 +103,10 @@ def test_phonon_angular_momentum_units_and_stability():
     freqs_cm = freqs_thz * pu.THzToCm
     freqs_mev = freqs_thz * pu.THzToEv * 1000.0
 
-    # At T=0, nbose = 0.5 and 2 * Im(e_x* e_y - e_x e_y*) * 0.5 = +-1.0
+    # At T=0, nbose = 0.5 and l_z = Im(e_x* e_y - e_x e_y*) = +-1.0 -> J_z = +-0.5 hbar
     J_t0 = phonon_angular_momentum(freqs_thz, polar_vec, temp=0.0)
     assert J_t0.shape == (3, 1, 3)
-    np.testing.assert_allclose(J_t0[2, 0, :], [1.0, -1.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(J_t0[2, 0, :], [0.5, -0.5, 0.0], atol=1e-12)
     np.testing.assert_allclose(J_t0[:2], 0.0, atol=1e-12)
 
     # At T=300 K, THz, cm^-1, and meV inputs give identical PAM when freq_to_THz is set
@@ -121,6 +121,64 @@ def test_phonon_angular_momentum_units_and_stability():
     np.testing.assert_allclose(J_thz, J_cm, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(J_thz, J_mev, rtol=1e-12, atol=1e-12)
     assert J_thz[2, 0, 0] > J_t0[2, 0, 0]
+
+
+def test_phonon_angular_momentum_degenerate_subspaces_gauge_invariance():
+    """Diagonalizing M_alpha in degenerate subspaces yields gauge-invariant PAM."""
+    pu = get_physical_units()
+
+    # 2-fold degenerate linearly polarized basis in xy + 1 non-degenerate z mode
+    e_x = np.array([1.0, 0.0, 0.0], dtype=np.complex128)
+    e_y = np.array([0.0, 1.0, 0.0], dtype=np.complex128)
+    e_z = np.array([0.0, 0.0, 1.0], dtype=np.complex128)
+    E_linear = np.array([[e_x, e_y, e_z]])  # (1, 3, 3)
+
+    freqs_thz = np.array([[4.0, 4.0 + 1e-6, 7.0]])
+    freqs_cm = freqs_thz * pu.THzToCm
+
+    # Without degenerate-subspace diagonalization, linear basis gives J_z = 0
+    J_no_deg = phonon_angular_momentum(
+        freqs_thz, E_linear, temp=0.0, degeneracy_tolerance=None
+    )
+    np.testing.assert_allclose(J_no_deg, 0.0, atol=1e-12)
+
+    # With degenerate-subspace diagonalization, M_z eigenvalues are [-1, +1] -> J_z = [-0.5, +0.5]
+    J_deg = phonon_angular_momentum(freqs_thz, E_linear, temp=0.0)
+    np.testing.assert_allclose(J_deg[2, 0, :], [-0.5, 0.5, 0.0], atol=1e-12)
+    np.testing.assert_allclose(J_deg[:2, 0, :], 0.0, atol=1e-12)
+
+    # Apply an arbitrary unitary rotation inside the 2D degenerate subspace
+    theta = 0.73
+    phi = 1.29
+    U = np.array(
+        [
+            [np.cos(theta), np.exp(1j * phi) * np.sin(theta)],
+            [-np.exp(-1j * phi) * np.sin(theta), np.cos(theta)],
+        ],
+        dtype=np.complex128,
+    )
+    E_rot = E_linear.copy()
+    E_rot[0, :2, :] = U @ E_linear[0, :2, :]
+
+    J_rot_t0 = phonon_angular_momentum(freqs_thz, E_rot, temp=0.0)
+    np.testing.assert_allclose(J_rot_t0, J_deg, atol=1e-12)
+
+    # Gauge invariance also holds at T = 300 K and in cm^-1 units
+    J_lin_300 = phonon_angular_momentum(freqs_thz, E_linear, temp=300.0)
+    J_rot_300_cm = phonon_angular_momentum(
+        freqs_cm, E_rot, temp=300.0, freq_to_THz=1.0 / pu.THzToCm
+    )
+    np.testing.assert_allclose(J_rot_300_cm, J_lin_300, rtol=1e-12, atol=1e-12)
+
+    # 3-fold degenerate subspace: M_x, M_y, M_z each have eigenvalues [-1, 0, +1] -> [-0.5, 0, +0.5]
+    freqs_3deg = np.array([[3.0, 3.0, 3.0]])
+    rng = np.random.default_rng(42)
+    A = rng.standard_normal((3, 3)) + 1j * rng.standard_normal((3, 3))
+    Q, _ = np.linalg.qr(A)
+    E_3rot = Q[None, :, :]  # (1, 3, 3)
+    J_3deg = phonon_angular_momentum(freqs_3deg, E_3rot, temp=0.0)
+    for axis in range(3):
+        np.testing.assert_allclose(J_3deg[axis, 0, :], [-0.5, 0.0, 0.5], atol=1e-12)
 
 
 @pytest.mark.parametrize("use_tetrahedron_method", [True, False])
