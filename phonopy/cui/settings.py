@@ -1210,6 +1210,8 @@ class PhonopySettings(Settings):
         self.pam_temperature: float = 0.0
         self.pam_cmap: str = "seismic"
         self.pam_threshold: float = 1e-5
+        self.pam_species: bool = False
+        self.pam_select_species: list[str] | None = None
         self.int_pamdos: bool = False
         self.with_pam_bands: bool = False
         self.species_bands: bool = False
@@ -1347,6 +1349,12 @@ class PhonopyConfParser(ConfParser[PhonopySettings]):
 
         if "pam_threshold" in arg_list and args.pam_threshold is not None:
             self._confs["pam_threshold"] = args.pam_threshold
+
+        if "pam_species" in arg_list and args.pam_species is not None:
+            self._confs["pam_species"] = ".true." if args.pam_species else ".false."
+
+        if "pam_select_species" in arg_list and args.pam_select_species is not None:
+            self._confs["pam_select_species"] = str(args.pam_select_species)
 
         if "species_bands" in arg_list and args.species_bands is not None:
             self._confs["species_bands"] = ".true." if args.species_bands else ".false."
@@ -1780,6 +1788,17 @@ class PhonopyConfParser(ConfParser[PhonopySettings]):
             if conf_key == "pam_threshold":
                 self._set_parameter("pam_threshold", float(confs["pam_threshold"]))
 
+            if conf_key == "pam_species":
+                if confs["pam_species"].lower() == ".true.":
+                    self._set_parameter("pam_species", True)
+                elif confs["pam_species"].lower() == ".false.":
+                    self._set_parameter("pam_species", False)
+
+            if conf_key == "pam_select_species":
+                raw = str(confs["pam_select_species"]).replace(",", " ").split()
+                if raw:
+                    self._set_parameter("pam_select_species", raw)
+
             if conf_key == "species_bands":
                 if confs["species_bands"].lower() == ".true.":
                     self._set_parameter("species_bands", True)
@@ -2147,6 +2166,13 @@ class PhonopyConfParser(ConfParser[PhonopySettings]):
 
         if "pam_threshold" in params:
             settings.pam_threshold = params["pam_threshold"]
+
+        if "pam_species" in params:
+            settings.pam_species = params["pam_species"]
+
+        if "pam_select_species" in params:
+            settings.pam_select_species = params["pam_select_species"]
+            settings.pam_species = True
 
         if "species_bands" in params:
             settings.species_bands = params["species_bands"]

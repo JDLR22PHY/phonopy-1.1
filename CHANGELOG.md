@@ -9,6 +9,7 @@
 - Ported `PAMDos` tetrahedron integration to Phonopy v4's `TetrahedronDOSAccumulator` (single-pass Rust/Python support)
 
 ### Added
+- Added atomic-species-resolved PAM decomposition along bands (`--pam-bands --pam-species` and `--pam-select-species`), generating per-species data (`pam_data_<species>.txt`) and separate plots (`pam_<species>.png`) with exact sum rule $\sum_s J_\alpha^{(s)} = J_\alpha^{\mathrm{total}}$ including in degenerate subspaces
 - Integrated atomic-species-projected band structure directly into Phonopy (`phonopy/phonon/species_bands.py`, `Phonopy` API, and CLI flags `--species-bands`, `--species-method {mixed,scatter}`, `--species-colors`) with built-in VESTA colors, `species_bands_data.txt` export, and automatic frequency unit/label handling
 - Recorded `frequency_unit_conversion_factor` in `band.yaml` metadata so downstream PAM and plotting scripts automatically detect and convert frequency units
 - Added `--factor`, `--frequency-unit`, `--ylabel`, `--fmin`, and `--fmax` CLI options to `Postprocessing_scripts/plot_phonon_dispersion_color.py`

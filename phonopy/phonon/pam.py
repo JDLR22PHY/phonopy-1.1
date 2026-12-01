@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -246,6 +247,165 @@ def phonon_angular_momentum(
     return Jxyz * nbose  # shape=(3, nqpts, nbnds)
 
 
+def phonon_angular_momentum_by_species(
+    freq: np.ndarray,
+    polar_vec: np.ndarray,
+    symbols: Sequence[str],
+    temp: float = 0.0,
+    freq_to_THz: float = 1.0,
+    degeneracy_tolerance: float | None = DEFAULT_CUTOFF,
+) -> tuple[np.ndarray, list[str], dict[str, np.ndarray]]:
+    """Calculate total and atomic-species-resolved phonon angular momentum (PAM).
+
+    Decomposes the phonon angular momentum into atomic-species contributions:
+
+    .. math::
+
+        J_\\alpha^{(s)}(\\mathbf{q}, \\nu)
+        = \\left( \\sum_{\\kappa \\in s}
+          \\operatorname{Im}\\!\\left(
+              \\epsilon_{\\mathbf{q}\\nu,\\kappa,\\beta_1}^*
+              \\epsilon_{\\mathbf{q}\\nu,\\kappa,\\beta_2}
+              - \\epsilon_{\\mathbf{q}\\nu,\\kappa,\\beta_1}
+              \\epsilon_{\\mathbf{q}\\nu,\\kappa,\\beta_2}^*
+          \\right) \\right)
+          \\left( n_{\\mathrm{Bose}}(\\omega_{\\mathbf{q}\\nu}, T)
+                 + \\tfrac{1}{2} \\right) \\hbar
+
+    satisfying the exact sum rule
+    :math:`\\sum_s J_\\alpha^{(s)}(\\mathbf{q}, \\nu) = J_\\alpha^{\\mathrm{total}}(\\mathbf{q}, \\nu)`.
+
+    Within degenerate frequency subspaces, the total Hermitian operator
+    :math:`M_\\alpha` is diagonalized and the rotated eigenstates are used to
+    evaluate each species' contribution so that the sum rule holds identically
+    and opposing species contributions are resolved consistently in the
+    :math:`M_\\alpha` eigenbasis.
+
+    Parameters
+    ----------
+    freq : np.ndarray
+        Phonon frequencies, shape ``(nqpts, nbnds)``.
+    polar_vec : np.ndarray
+        Phonon eigenvectors, shape ``(nqpts, nbnds, natoms, 3)`` or
+        ``(nqpts, nbnds, 3*natoms)``.
+    symbols : Sequence[str]
+        Atomic symbols for the primitive cell (length ``natoms``).
+    temp : float, optional
+        Temperature in Kelvin (default: 0.0).
+    freq_to_THz : float, optional
+        Factor converting ``freq`` into THz (default: 1.0).
+    degeneracy_tolerance : float or None, optional
+        Frequency threshold in THz for degenerate-subspace diagonalization
+        (default: ``1e-4`` THz).
+
+    Returns
+    -------
+    tuple[np.ndarray, list[str], dict[str, np.ndarray]]
+        ``(Jxyz_total, species_list, Jxyz_by_species)`` where ``Jxyz_total``
+        and each ``Jxyz_by_species[sym]`` have shape ``(3, nqpts, nbnds)``,
+        and ``species_list`` preserves the order of first appearance in
+        ``symbols``.
+
+    """
+    physical_units = get_physical_units()
+    kb = physical_units.KB  # eV/K
+    thz_to_ev = physical_units.THzToEv  # eV/THz
+
+    freq_arr = np.asarray(freq, dtype=np.float64)
+    freqs_thz = freq_arr * freq_to_THz
+
+    if np.isclose(temp, 0.0):
+        nbose: float | np.ndarray = 0.5
+    else:
+        freq_ev = freqs_thz * thz_to_ev
+        positive = freq_ev > 1e-12
+        x = np.clip(np.where(positive, freq_ev / (kb * temp), 1.0), 1e-12, 700.0)
+        nbose = np.where(positive, 0.5 + np.exp(-x) / (-np.expm1(-x)), 0.5)
+
+    if len(polar_vec.shape) == 3:
+        num_atoms = polar_vec.shape[2] // 3
+        if polar_vec.shape[2] != 3 * num_atoms:
+            raise ValueError(
+                f"Eigenvectors third dimension size {polar_vec.shape[2]} "
+                "is not divisible by 3."
+            )
+        E = polar_vec.reshape(polar_vec.shape[0], polar_vec.shape[1], num_atoms, 3)
+    else:
+        E = polar_vec
+        num_atoms = E.shape[2]
+
+    if len(symbols) != num_atoms:
+        raise ValueError(
+            f"Length of symbols ({len(symbols)}) does not match number of atoms ({num_atoms})."
+        )
+
+    species_list: list[str] = []
+    species_indices: dict[str, list[int]] = {}
+    for atom_idx, sym in enumerate(symbols):
+        if sym not in species_indices:
+            species_list.append(sym)
+            species_indices[sym] = []
+        species_indices[sym].append(atom_idx)
+
+    ixyz = [[1, 2], [2, 0], [0, 1]]
+    nqpts, nbnds = freq_arr.shape
+    Jxyz_total = np.zeros((3, nqpts, nbnds), dtype=np.float64)
+    Jxyz_by_species: dict[str, np.ndarray] = {
+        sym: np.zeros((3, nqpts, nbnds), dtype=np.float64) for sym in species_list
+    }
+
+    for ii in range(3):
+        e1 = E[:, :, :, ixyz[ii][0]]
+        e2 = E[:, :, :, ixyz[ii][1]]
+        l_atom = (e1.conj() * e2 - e1 * e2.conj()).imag  # (nqpts, nbnds, natoms)
+        Jxyz_total[ii] = np.sum(l_atom, axis=2)
+        for sym in species_list:
+            Jxyz_by_species[sym][ii] = np.sum(l_atom[:, :, species_indices[sym]], axis=2)
+
+    if (
+        degeneracy_tolerance is not None
+        and degeneracy_tolerance > 0.0
+        and freqs_thz.shape[1] > 1
+    ):
+        sorted_freqs = np.sort(freqs_thz, axis=1)
+        deg_q_indices = np.flatnonzero(
+            np.any(np.diff(sorted_freqs, axis=1) < degeneracy_tolerance, axis=1)
+        )
+        for q_idx in deg_q_indices:
+            for band_indices in degenerate_sets(
+                freqs_thz[q_idx], cutoff=degeneracy_tolerance
+            ):
+                if len(band_indices) <= 1:
+                    continue
+                E_sub = E[q_idx, band_indices]  # (d, natoms, 3)
+                for ii in range(3):
+                    c1, c2 = ixyz[ii]
+                    u1 = E_sub[:, :, c1]  # (d, natoms)
+                    u2 = E_sub[:, :, c2]  # (d, natoms)
+                    mat = -1j * (u1.conj() @ u2.T) + 1j * (u2.conj() @ u1.T)
+                    mat = 0.5 * (mat + mat.conj().T)
+                    evals, eigvecs_sub = np.linalg.eigh(mat)
+                    # Rotate degenerate subspace into M_alpha eigenbasis:
+                    # |e_tilde_m> = sum_a V_{a, m} |e_a>
+                    E_rot = np.einsum("am,akc->mkc", eigvecs_sub, E_sub)
+                    r1 = E_rot[:, :, c1]
+                    r2 = E_rot[:, :, c2]
+                    l_atom_rot = (r1.conj() * r2 - r1 * r2.conj()).imag  # (d, natoms)
+                    Jxyz_total[ii, q_idx, band_indices] = evals
+                    for sym in species_list:
+                        Jxyz_by_species[sym][ii, q_idx, band_indices] = np.sum(
+                            l_atom_rot[:, species_indices[sym]], axis=1
+                        )
+                if isinstance(nbose, np.ndarray):
+                    nbose[q_idx, band_indices] = np.mean(nbose[q_idx, band_indices])
+
+    Jxyz_total = Jxyz_total * nbose
+    for sym in species_list:
+        Jxyz_by_species[sym] = Jxyz_by_species[sym] * nbose
+
+    return Jxyz_total, species_list, Jxyz_by_species
+
+
 def read_band_yaml(
     filename: str | os.PathLike,
     return_metadata: bool = False,
@@ -328,6 +488,7 @@ def read_band_yaml(
             "frequency_unit_conversion_factor": data.get(
                 "frequency_unit_conversion_factor"
             ),
+            "symbols": [pt["symbol"] for pt in data.get("points", [])],
         }
         return (*result, metadata)
     return result
@@ -430,6 +591,143 @@ def calculate_pam(
         return Jxyz
 
 
+def calculate_pam_by_species(
+    yaml_file: str | os.PathLike | None = None,
+    freq: np.ndarray | None = None,
+    polar_vec: np.ndarray | None = None,
+    symbols: Sequence[str] | None = None,
+    temp: float = 0.0,
+    unit_conversion_factor: float | None = None,
+    calculator: str | None = None,
+    frequency_scale_factor: float | None = None,
+    selected_species: Sequence[str] | None = None,
+):
+    """Calculate total and species-resolved PAM from a YAML file or arrays.
+
+    Parameters
+    ----------
+    yaml_file : str or os.PathLike, optional
+        Path to ``band.yaml``.
+    freq, polar_vec, symbols : optional
+        Direct arrays and atomic symbols when ``yaml_file`` is ``None``.
+    temp : float, optional
+        Temperature in Kelvin (default: 0.0).
+    unit_conversion_factor : float, optional
+        Target Phonopy frequency unit conversion factor.
+    calculator : str, optional
+        Calculator interface name.
+    frequency_scale_factor : float, optional
+        Explicit multiplicative scale factor on top of YAML frequencies.
+    selected_species : Sequence[str], optional
+        Subset of chemical symbols to retain in the returned species dict.
+        When ``None``, all species present in the structure are included.
+
+    Returns
+    -------
+    tuple
+        If ``yaml_file`` is provided:
+        ``(Jxyz_total, Jxyz_by_species, species_list, distances, frequencies,
+        segment_nqpoint, labels)``.
+        Otherwise: ``(Jxyz_total, Jxyz_by_species, species_list)``.
+
+    """
+
+    def _filter_species(
+        all_species: list[str], by_species: dict[str, np.ndarray]
+    ) -> tuple[list[str], dict[str, np.ndarray]]:
+        if selected_species is None:
+            return all_species, by_species
+        requested = [s.strip() for s in selected_species if s and s.strip()]
+        if not requested or (len(requested) == 1 and requested[0].lower() == "all"):
+            return all_species, by_species
+        missing = [s for s in requested if s not in by_species]
+        if missing:
+            raise ValueError(
+                f"Requested species {missing} not found in structure. "
+                f"Available species: {all_species}."
+            )
+        # Deduplicate while preserving requested order
+        ordered = list(dict.fromkeys(requested))
+        return ordered, {s: by_species[s] for s in ordered}
+
+    if yaml_file is not None:
+        (
+            Bcell,
+            distances,
+            frequencies,
+            qpoints,
+            segment_nqpoint,
+            labels,
+            eigvec,
+            metadata,
+        ) = read_band_yaml(yaml_file, return_metadata=True)
+        if eigvec.size == 0:
+            raise ValueError("PHONON EIGENVECTORS MUST NOT BE EMPTY!")
+        yaml_symbols = metadata.get("symbols") or []
+        if not yaml_symbols:
+            raise ValueError(
+                "band.yaml does not contain atomic 'points' metadata required "
+                "for species-resolved PAM."
+            )
+
+        calc = calculator if calculator is not None else metadata.get("calculator")
+        default_factor = get_calculator_physical_units(calc).factor
+        yaml_factor = metadata.get("frequency_unit_conversion_factor")
+
+        effective_factor = yaml_factor if yaml_factor is not None else default_factor
+        if frequency_scale_factor is not None:
+            frequencies = frequencies * float(frequency_scale_factor)
+            effective_factor = effective_factor * float(frequency_scale_factor)
+        elif unit_conversion_factor is not None:
+            scale = float(unit_conversion_factor) / float(effective_factor)
+            if not np.isclose(scale, 1.0, rtol=1e-6):
+                frequencies = frequencies * scale
+            effective_factor = float(unit_conversion_factor)
+
+        _, _, freq_to_THz = resolve_frequency_unit(
+            unit_conversion_factor=effective_factor,
+            calculator=calc,
+            default_factor=default_factor,
+        )
+
+        E_complex = eigvec[..., 0] + 1j * eigvec[..., 1]
+        Jxyz_total, all_species, Jxyz_by_species = phonon_angular_momentum_by_species(
+            frequencies,
+            E_complex,
+            symbols=yaml_symbols,
+            temp=temp,
+            freq_to_THz=freq_to_THz,
+        )
+        species_list, Jxyz_by_species = _filter_species(all_species, Jxyz_by_species)
+        return (
+            Jxyz_total,
+            Jxyz_by_species,
+            species_list,
+            distances,
+            frequencies,
+            segment_nqpoint,
+            labels,
+        )
+    else:
+        if freq is None or polar_vec is None or symbols is None:
+            raise ValueError(
+                "Either yaml_file or freq, polar_vec, and symbols must be provided."
+            )
+        _, _, freq_to_THz = resolve_frequency_unit(
+            unit_conversion_factor=unit_conversion_factor,
+            calculator=calculator,
+        )
+        Jxyz_total, all_species, Jxyz_by_species = phonon_angular_momentum_by_species(
+            freq,
+            polar_vec,
+            symbols=symbols,
+            temp=temp,
+            freq_to_THz=freq_to_THz,
+        )
+        species_list, Jxyz_by_species = _filter_species(all_species, Jxyz_by_species)
+        return Jxyz_total, Jxyz_by_species, species_list
+
+
 def write_pam_data(
     output_file: str | os.PathLike,
     distances: np.ndarray,
@@ -437,6 +735,7 @@ def write_pam_data(
     Jxyz: np.ndarray,
     segment_nqpoint,
     frequency_unit: str | None = None,
+    species: str | None = None,
 ) -> None:
     """Write phonon angular momentum data to a text file.
 
@@ -457,11 +756,15 @@ def write_pam_data(
         List of numbers of q-points in each segment.
     frequency_unit : str, optional
         Frequency unit label for the file header (e.g. ``"THz"`` or ``"cm⁻¹"``).
+    species : str, optional
+        Atomic species symbol when writing species-resolved PAM data.
 
     """
     freq_col = f"Frequency ({frequency_unit})" if frequency_unit else "Frequency"
     with open(output_file, "w") as f:
         f.write("# Data organized by band\n")
+        if species is not None:
+            f.write(f"# Species: {species}\n")
         f.write("# Each band is separated by a blank line\n")
         f.write(f"# Columns: Distance\t{freq_col}\tJx\tJy\tJz\n\n")
         _, nbnds = frequencies.shape
@@ -495,6 +798,7 @@ def plot_pam_bands_from_data(
     ylabel: str | None = None,
     unit_conversion_factor: float | None = None,
     calculator: str | None = None,
+    species: str | None = None,
 ):
     """Plot phonon angular momentum (PAM) projection on band structure.
 
@@ -611,7 +915,10 @@ def plot_pam_bands_from_data(
             calculator=calculator,
         )
     ax.set_ylabel(ylabel)
-    ax.set_title(f"J{direction} Band Structure")
+    if species is not None:
+        ax.set_title(f"J{direction} ({species}) Band Structure")
+    else:
+        ax.set_title(f"J{direction} Band Structure")
 
     return fig, ax, s_m
 
@@ -633,6 +940,9 @@ def plot_pam_data(
     ylabel: str | None = None,
     unit_conversion_factor: float | None = None,
     calculator: str | None = None,
+    species: str | None = None,
+    fmin: float | None = None,
+    fmax: float | None = None,
 ):
     """Plot phonon angular momentum (PAM) along the phonon dispersion.
 
@@ -769,6 +1079,12 @@ def plot_pam_data(
             ax_cur.set_xticklabels(labels)
 
         ax_cur.set_ylabel(ylabel)
+        if fmin is not None or fmax is not None:
+            cur_ymin, cur_ymax = ax_cur.get_ylim()
+            ax_cur.set_ylim(
+                fmin if fmin is not None else cur_ymin,
+                fmax if fmax is not None else cur_ymax,
+            )
 
         divider = make_axes_locatable(ax_cur)
         cax = divider.append_axes(
@@ -786,15 +1102,21 @@ def plot_pam_data(
         )
         cbar.ax.tick_params(which="both", labelsize="small")
 
+        axis_name = "xyz"[comp]
+        if species is not None:
+            cbar_label = rf"$J_{{{axis_name}}}^{{\mathrm{{{species}}}}}\,/\,\hbar$"
+        else:
+            cbar_label = rf"$J_{{{axis_name}}}\,/\,\hbar$"
+
         if layout == "h":
             cbar.ax.xaxis.set_ticks_position("top")
             cbar.ax.xaxis.set_label_position("top")
-            cbar.ax.set_xlabel(r"$J_{}\,/\,\hbar$".format("xyz"[comp]))
+            cbar.ax.set_xlabel(cbar_label)
         else:
             cbar.ax.text(
                 1.60,
                 1.02,
-                r"$J_{}\,/\,\hbar$".format("xyz"[comp]),
+                cbar_label,
                 ha="left",
                 va="bottom",
                 fontweight="bold",
@@ -802,5 +1124,13 @@ def plot_pam_data(
                 bbox=dict(boxstyle="round", facecolor="white", alpha=0.5, lw=0.5),
             )
 
-    plt.tight_layout(pad=1.0)
+    if species is not None:
+        fig.suptitle(
+            f"Phonon Angular Momentum — {species}",
+            fontsize=12,
+            fontweight="bold",
+        )
+        plt.tight_layout(pad=1.0, rect=(0.0, 0.0, 1.0, 0.97))
+    else:
+        plt.tight_layout(pad=1.0)
     return fig

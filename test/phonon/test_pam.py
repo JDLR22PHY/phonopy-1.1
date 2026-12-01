@@ -19,7 +19,9 @@ from phonopy.cui.phonopy_script import main
 from phonopy.cui.settings import PhonopyConfParser
 from phonopy.phonon.pam import (
     calculate_pam,
+    calculate_pam_by_species,
     phonon_angular_momentum,
+    phonon_angular_momentum_by_species,
     read_band_yaml,
     resolve_frequency_unit,
     resolve_frequency_unit_from_scale,
@@ -493,3 +495,146 @@ def test_postprocessing_plot_phonon_dispersion_color_dynamic_units(
     assert ax.get_ylabel() == r"Frequency (cm$^{-1}$)"
     assert ax.get_ylim()[1] > np.max(freqs_cm)
     plt.close("all")
+
+
+def test_pam_by_species_opposing_rotations_and_degeneracy():
+    """Species-resolved PAM resolves opposing species signs and satisfies exact sum rule."""
+    # Two atoms [A, B]: atom A rotates positively (weight 0.7), atom B negatively (weight 0.3)
+    # Normalization: 0.7 + 0.3 = 1.0 -> l_z(A) = +0.7, l_z(B) = -0.3, l_z(total) = +0.4
+    # At T=0 (nbose=0.5): J_z(A) = +0.35, J_z(B) = -0.15, J_z(total) = +0.20
+    e_mode0 = np.array(
+        [
+            [np.sqrt(0.7 / 2.0), 1j * np.sqrt(0.7 / 2.0), 0.0],  # Atom A (+)
+            [np.sqrt(0.3 / 2.0), -1j * np.sqrt(0.3 / 2.0), 0.0],  # Atom B (-)
+        ],
+        dtype=np.complex128,
+    )
+    # Two degenerate modes in xy plane across atoms A & B with arbitrary linear basis
+    e_deg1 = np.array([[np.sqrt(0.6), 0.0, 0.0], [np.sqrt(0.4), 0.0, 0.0]], dtype=np.complex128)
+    e_deg2 = np.array([[0.0, np.sqrt(0.6), 0.0], [0.0, np.sqrt(0.4), 0.0]], dtype=np.complex128)
+    polar_vec = np.array([[e_mode0, e_deg1, e_deg2]])  # (1, 3, 2, 3)
+    freqs = np.array([[5.0, 8.0, 8.0 + 1e-6]])
+
+    J_tot, species, J_sp = phonon_angular_momentum_by_species(
+        freqs, polar_vec, symbols=["A", "B"], temp=0.0
+    )
+    assert species == ["A", "B"]
+
+    # Mode 0: opposing species contributions, A wins (+0.35 vs -0.15 -> +0.20)
+    np.testing.assert_allclose(J_sp["A"][2, 0, 0], 0.35, atol=1e-12)
+    np.testing.assert_allclose(J_sp["B"][2, 0, 0], -0.15, atol=1e-12)
+    np.testing.assert_allclose(J_tot[2, 0, 0], 0.20, atol=1e-12)
+
+    # Exact sum rule across ALL axes and ALL bands (including degenerate subspace!)
+    np.testing.assert_allclose(J_sp["A"] + J_sp["B"], J_tot, atol=1e-12)
+
+    # Total matches phonon_angular_momentum exactly
+    J_ref = phonon_angular_momentum(freqs, polar_vec, temp=0.0)
+    np.testing.assert_allclose(J_tot, J_ref, atol=1e-12)
+
+    # In degenerate subspace (bands 1, 2): M_z eigenstates have l_z = -1, +1 -> A gets 60%, B gets 40%
+    np.testing.assert_allclose(J_sp["A"][2, 0, 1:], [-0.3, 0.3], atol=1e-12)
+    np.testing.assert_allclose(J_sp["B"][2, 0, 1:], [-0.2, 0.2], atol=1e-12)
+
+    # Selected species validation
+    _, J_only_a, sp_a = calculate_pam_by_species(
+        freq=freqs, polar_vec=polar_vec, symbols=["A", "B"], selected_species=["A"]
+    )
+    assert sp_a == ["A"]
+    assert list(J_only_a.keys()) == ["A"]
+
+    with pytest.raises(ValueError, match="not found in structure"):
+        calculate_pam_by_species(
+            freq=freqs, polar_vec=polar_vec, symbols=["A", "B"], selected_species=["Z"]
+        )
+
+
+@pytest.mark.skipif(not NACL_YAML.exists(), reason="NaCl test data not found")
+def test_cui_pam_bands_by_species_end_to_end():
+    """End-to-end CUI test for --pam-bands --pam-species and --pam-select-species."""
+    pu = get_physical_units()
+    vasp_cm = get_calculator_physical_units("vasp").factor * pu.THzToCm
+
+    def _load_cols(path: pathlib.Path) -> np.ndarray:
+        rows = []
+        for line in path.read_text().splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            rows.append([float(x) for x in s.split()])
+        return np.array(rows)
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        original_cwd = pathlib.Path.cwd()
+        os.chdir(temp_dir)
+        try:
+            # Generate band.yaml
+            args_band = PhonopyMockArgs(
+                filename=[NACL_YAML],
+                band_paths="0 0 0 0.5 0 0.5",
+                band_points=11,
+                is_eigenvectors=True,
+                log_level=0,
+            )
+            with pytest.raises(SystemExit) as excinfo:
+                main(args=args_band, load_phonopy_yaml=True)
+            assert excinfo.value.code == 0
+
+            # 1. All species via --pam-bands --pam-species
+            args_all = PhonopyMockArgs(
+                filename=[NACL_YAML],
+                pam_bands=True,
+                pam_species=True,
+                is_graph_plot=True,
+                is_graph_save=True,
+                frequency_conversion_factor=vasp_cm,
+                log_level=0,
+            )
+            with pytest.raises(SystemExit) as excinfo:
+                main(args=args_all, load_phonopy_yaml=True)
+            assert excinfo.value.code == 0
+
+            for fname in (
+                "pam_data.txt",
+                "pam_data_Na.txt",
+                "pam_data_Cl.txt",
+                "pam.png",
+                "pam_Na.png",
+                "pam_Cl.png",
+            ):
+                assert pathlib.Path(fname).exists(), f"Missing {fname}"
+
+            na_head = "\n".join(pathlib.Path("pam_data_Na.txt").read_text().splitlines()[:5])
+            assert "# Species: Na" in na_head
+            assert "cm⁻¹" in na_head
+
+            # Verify sum rule from written text files: J(Na) + J(Cl) == J(total)
+            tot_arr = _load_cols(pathlib.Path("pam_data.txt"))
+            na_arr = _load_cols(pathlib.Path("pam_data_Na.txt"))
+            cl_arr = _load_cols(pathlib.Path("pam_data_Cl.txt"))
+            np.testing.assert_allclose(na_arr[:, 2:] + cl_arr[:, 2:], tot_arr[:, 2:], atol=1e-6)
+
+            # 2. Filtered species via --pam-select-species Na
+            for fname in ("pam_data_Na.txt", "pam_data_Cl.txt", "pam_Na.png", "pam_Cl.png"):
+                pathlib.Path(fname).unlink()
+
+            args_sel = PhonopyMockArgs(
+                filename=[NACL_YAML],
+                pam_bands=True,
+                pam_select_species="Na",
+                is_graph_plot=True,
+                is_graph_save=True,
+                frequency_conversion_factor=vasp_cm,
+                log_level=0,
+            )
+            with pytest.raises(SystemExit) as excinfo:
+                main(args=args_sel, load_phonopy_yaml=True)
+            assert excinfo.value.code == 0
+
+            assert pathlib.Path("pam_data_Na.txt").exists()
+            assert pathlib.Path("pam_Na.png").exists()
+            assert not pathlib.Path("pam_data_Cl.txt").exists()
+            assert not pathlib.Path("pam_Cl.png").exists()
+            plt.close("all")
+        finally:
+            os.chdir(original_cwd)

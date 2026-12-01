@@ -23,7 +23,7 @@ coloring.
 ## PAM & PAMDOS Features
 
 - **Phonon Angular Momentum (PAM) along Band Paths (`--pam-bands`):**
-  Computes $J_x, J_y, J_z$ along high-symmetry band paths from `band.yaml`, automatically adapting to the frequency unit stored in `band.yaml` or requested via `--factor`.
+  Computes $J_x, J_y, J_z$ along high-symmetry band paths from `band.yaml`, automatically adapting to the frequency unit stored in `band.yaml` or requested via `--factor`. Supports per-species PAM decomposition via `--pam-species` (and `--pam-select-species`) satisfying $\sum_s J_\alpha^{(s)} = J_\alpha^{\mathrm{total}}$.
 - **PAM-Resolved DOS (`--pamdos`):**
   Computes positive ($J_\alpha > 0$) and negative ($J_\alpha < 0$) PAM-resolved DOS channels ($J_x^\pm, J_y^\pm, J_z^\pm$) using either the linear tetrahedron method (including the v4 Rust `phonors` backend) or smearing.
 - **PAMDOS Integration (`--int-pamdos`):**
@@ -90,6 +90,8 @@ In Phonopy v4, `phonopy` directly runs calculations from `phonopy_params.yaml` /
 
 - `--pamdos`: Calculate PAM-resolved DOS (`pam_dos.dat`).
 - `--pam-bands`: Calculate PAM along band structure paths from `band.yaml` (`pam_data.txt`).
+- `--pam-species`: Decompose `--pam-bands` into per-species PAM data and separate plots (`pam_data_<species>.txt`, `pam_<species>.png`).
+- `--pam-select-species SPEC`: Select specific species (e.g. `V` or `V,Si`) for per-species PAM output/plots with `--pam-bands`.
 - `--species-bands`: Calculate and plot atomic-species-projected bands from `band.yaml` (`species_bands_data.txt`, `species_bands.png`).
 - `--species-method {mixed,scatter}`: Coloring method for `--species-bands` (default: `mixed`).
 - `--species-colors FILE`: Custom VESTA colors file for `--species-bands` (uses built-in VESTA table by default).

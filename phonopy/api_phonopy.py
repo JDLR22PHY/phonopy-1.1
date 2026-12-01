@@ -64,6 +64,7 @@ from phonopy.phonon.modulation import Modulation
 from phonopy.phonon.moment import PhononMoment
 from phonopy.phonon.pam import (
     calculate_pam,
+    calculate_pam_by_species,
     plot_pam_bands_from_data,
     plot_pam_data,
     resolve_frequency_unit,
@@ -2719,6 +2720,9 @@ class Phonopy:
         band_index: int | None = None,
         pam_cmap: str = "seismic",
         ylabel: str | None = None,
+        species: str | None = None,
+        fmin: float | None = None,
+        fmax: float | None = None,
     ):
         """Plot PAM along phonon bands."""
         return plot_pam_data(
@@ -2737,6 +2741,9 @@ class Phonopy:
             ylabel=ylabel,
             unit_conversion_factor=self._unit_conversion_factor,
             calculator=self._calculator,
+            species=species,
+            fmin=fmin,
+            fmax=fmax,
         )
 
     def plot_pam_from_yaml(
@@ -2785,6 +2792,7 @@ class Phonopy:
         Jxyz: np.ndarray,
         segment_nqpoint,
         frequency_unit: str | None = None,
+        species: str | None = None,
     ) -> None:
         """Write PAM band data to a text file."""
         if frequency_unit is None:
@@ -2799,6 +2807,7 @@ class Phonopy:
             Jxyz=Jxyz,
             segment_nqpoint=segment_nqpoint,
             frequency_unit=frequency_unit,
+            species=species,
         )
 
     def write_pam_from_yaml(
@@ -2818,6 +2827,154 @@ class Phonopy:
             output_file, distances, frequencies, Jxyz, segment_nqpoint
         )
         return Jxyz, distances, frequencies, segment_nqpoint, labels
+
+    def run_pam_by_species_from_yaml(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        temperature: float = 0.0,
+        selected_species: Sequence[str] | None = None,
+        frequency_scale_factor: float | None = None,
+    ):
+        """Calculate total and species-resolved PAM along bands from band.yaml."""
+        return calculate_pam_by_species(
+            yaml_file=yaml_file,
+            temp=temperature,
+            unit_conversion_factor=self._unit_conversion_factor,
+            calculator=self._calculator,
+            frequency_scale_factor=frequency_scale_factor,
+            selected_species=selected_species,
+        )
+
+    def write_pam_by_species_from_yaml(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        output_file: str | os.PathLike = "pam_data.txt",
+        temperature: float = 0.0,
+        selected_species: Sequence[str] | None = None,
+        frequency_scale_factor: float | None = None,
+    ):
+        """Calculate and write total and per-species PAM text files from band.yaml.
+
+        Writes ``output_file`` (total PAM, e.g. ``pam_data.txt``) and one file
+        per species with suffix ``_<species>`` (e.g. ``pam_data_V.txt``).
+        """
+        (
+            Jxyz_total,
+            Jxyz_by_species,
+            species_list,
+            distances,
+            frequencies,
+            segment_nqpoint,
+            labels,
+        ) = self.run_pam_by_species_from_yaml(
+            yaml_file=yaml_file,
+            temperature=temperature,
+            selected_species=selected_species,
+            frequency_scale_factor=frequency_scale_factor,
+        )
+        self.write_pam_bands(
+            output_file, distances, frequencies, Jxyz_total, segment_nqpoint
+        )
+        base, ext = os.path.splitext(str(output_file))
+        if not ext:
+            ext = ".txt"
+        species_files: dict[str, str] = {}
+        for sym in species_list:
+            sp_file = f"{base}_{sym}{ext}"
+            self.write_pam_bands(
+                sp_file,
+                distances,
+                frequencies,
+                Jxyz_by_species[sym],
+                segment_nqpoint,
+                species=sym,
+            )
+            species_files[sym] = sp_file
+        return (
+            Jxyz_total,
+            Jxyz_by_species,
+            species_list,
+            species_files,
+            distances,
+            frequencies,
+            segment_nqpoint,
+            labels,
+        )
+
+    def plot_pam_by_species_from_yaml(
+        self,
+        yaml_file: str | os.PathLike = "band.yaml",
+        temperature: float = 0.0,
+        selected_species: Sequence[str] | None = None,
+        direction: str = "a",
+        plt_type: str = "scatter",
+        normalization: str = "per_direction",
+        layout: str = "v",
+        figsize: tuple | None = None,
+        band_index: int | None = None,
+        pam_cmap: str = "seismic",
+        ylabel: str | None = None,
+        frequency_scale_factor: float | None = None,
+        fmin: float | None = None,
+        fmax: float | None = None,
+    ):
+        """Plot total and per-species PAM band structures from band.yaml.
+
+        Returns ``(fig_total, {species: fig_species})``.
+        """
+        (
+            Jxyz_total,
+            Jxyz_by_species,
+            species_list,
+            distances,
+            frequencies,
+            segment_nqpoint,
+            labels,
+        ) = self.run_pam_by_species_from_yaml(
+            yaml_file=yaml_file,
+            temperature=temperature,
+            selected_species=selected_species,
+            frequency_scale_factor=frequency_scale_factor,
+        )
+        fig_total = self.plot_pam_bands(
+            distances=distances,
+            frequencies=frequencies,
+            Jxyz=Jxyz_total,
+            segment_nqpoint=segment_nqpoint,
+            labels=labels,
+            direction=direction,
+            plt_type=plt_type,
+            normalization=normalization,
+            layout=layout,
+            figsize=figsize,
+            band_index=band_index,
+            pam_cmap=pam_cmap,
+            ylabel=ylabel,
+            fmin=fmin,
+            fmax=fmax,
+        )
+        species_figs = {
+            sym: self.plot_pam_bands(
+                distances=distances,
+                frequencies=frequencies,
+                Jxyz=Jxyz_by_species[sym],
+                segment_nqpoint=segment_nqpoint,
+                labels=labels,
+                direction=direction,
+                plt_type=plt_type,
+                normalization=normalization,
+                layout=layout,
+                figsize=figsize,
+                band_index=band_index,
+                pam_cmap=pam_cmap,
+                ylabel=ylabel,
+                species=sym,
+                fmin=fmin,
+                fmax=fmax,
+            )
+            for sym in species_list
+        }
+        return fig_total, species_figs
 
     # Species-projected band structure
     def run_species_bands_from_yaml(

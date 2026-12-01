@@ -1739,14 +1739,41 @@ def _run_pam_bands(
 
     temperature = settings.pam_temperature
     output_file = "pam_data.txt"
-    Jxyz, distances, frequencies, segment_nqpoint, labels = phonon.write_pam_from_yaml(
-        yaml_file="band.yaml",
-        output_file=output_file,
-        temperature=temperature,
-    )
 
-    if log_level:
-        print(f"PAM data has been written to '{output_file}'")
+    if settings.pam_species or settings.pam_select_species is not None:
+        (
+            Jxyz,
+            Jxyz_by_species,
+            species_list,
+            species_files,
+            distances,
+            frequencies,
+            segment_nqpoint,
+            labels,
+        ) = phonon.write_pam_by_species_from_yaml(
+            yaml_file="band.yaml",
+            output_file=output_file,
+            temperature=temperature,
+            selected_species=settings.pam_select_species,
+        )
+        if log_level:
+            print(f"Total PAM data has been written to '{output_file}'")
+            for sym in species_list:
+                print(
+                    f"Species PAM data ({sym}) has been written to '{species_files[sym]}'"
+                )
+    else:
+        Jxyz_by_species = None
+        species_list = []
+        Jxyz, distances, frequencies, segment_nqpoint, labels = (
+            phonon.write_pam_from_yaml(
+                yaml_file="band.yaml",
+                output_file=output_file,
+                temperature=temperature,
+            )
+        )
+        if log_level:
+            print(f"PAM data has been written to '{output_file}'")
 
     if plot_conf["plot_graph"]:
         import matplotlib.pyplot as plt
@@ -1758,14 +1785,50 @@ def _run_pam_bands(
             segment_nqpoint=segment_nqpoint,
             labels=labels,
             pam_cmap=settings.pam_cmap,
+            fmin=settings.min_frequency,
+            fmax=settings.max_frequency,
         )
         if plot_conf["save_graph"]:
             figname = "pam.png"
             fig.savefig(figname)
+            plt.close(fig)
             if log_level:
                 print(f"PAM plot has been saved to '{figname}'")
+
+            if Jxyz_by_species is not None:
+                for sym in species_list:
+                    sp_fig = phonon.plot_pam_bands(
+                        distances=distances,
+                        frequencies=frequencies,
+                        Jxyz=Jxyz_by_species[sym],
+                        segment_nqpoint=segment_nqpoint,
+                        labels=labels,
+                        pam_cmap=settings.pam_cmap,
+                        species=sym,
+                        fmin=settings.min_frequency,
+                        fmax=settings.max_frequency,
+                    )
+                    sp_figname = f"pam_{sym}.png"
+                    sp_fig.savefig(sp_figname)
+                    plt.close(sp_fig)
+                    if log_level:
+                        print(
+                            f"Species PAM plot ({sym}) has been saved to '{sp_figname}'"
+                        )
         else:
-            fig.tight_layout()
+            if Jxyz_by_species is not None:
+                for sym in species_list:
+                    phonon.plot_pam_bands(
+                        distances=distances,
+                        frequencies=frequencies,
+                        Jxyz=Jxyz_by_species[sym],
+                        segment_nqpoint=segment_nqpoint,
+                        labels=labels,
+                        pam_cmap=settings.pam_cmap,
+                        species=sym,
+                        fmin=settings.min_frequency,
+                        fmax=settings.max_frequency,
+                    )
             plt.show()
 
 

@@ -1041,6 +1041,20 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
         help="Minimum |J| threshold for PAM-resolved DOS (default: 1e-5)",
     )
     parser.add_argument(
+        "--pam-species",
+        dest="pam_species",
+        action="store_true",
+        default=None,
+        help="Decompose --pam-bands into per-species PAM files and plots (e.g. pam_V.png, pam_Si.png)",
+    )
+    parser.add_argument(
+        "--pam-select-species",
+        dest="pam_select_species",
+        type=str,
+        default=None,
+        help="Comma- or space-separated species to export/plot with --pam-bands (e.g. 'V,Si' or 'V')",
+    )
+    parser.add_argument(
         "--species-bands",
         dest="species_bands",
         action="store_true",
@@ -1393,6 +1407,8 @@ class PhonopyMockArgs:
     mesh_numbers: str | None = None
     pam_bands: bool | None = None
     pam_cmap: str | None = None
+    pam_select_species: str | None = None
+    pam_species: bool | None = None
     pam_temperature: float | None = None
     pam_threshold: float | None = None
     pamdos: bool | None = None
