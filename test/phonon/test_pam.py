@@ -728,3 +728,172 @@ def test_plot_pam_degenerate_core_halo_rendering():
     }
     assert off_zorders == {3}
     plt.close(fig_off)
+
+
+@pytest.mark.parametrize("use_tetrahedron_method", [True, False])
+def test_pam_dos_by_species_tetrahedron_and_smearing(
+    ph_nacl_nofcsym: Phonopy,
+    use_tetrahedron_method: bool,
+    tmp_path: pathlib.Path,
+):
+    """Species-resolved PAMDOS (Option B) matches total, respects PDOS bounds, and plots."""
+    sigma = None if use_tetrahedron_method else 0.25
+    ph_nacl_nofcsym.run_mesh([5, 5, 5], is_mesh_symmetry=False, with_eigenvectors=True)
+
+    # 1. Verify return_species_weights sum rule and |l_s| <= w_s
+    assert ph_nacl_nofcsym.mesh is not None
+    eig_qbn = ph_nacl_nofcsym.mesh.eigenvectors.transpose(0, 2, 1)
+    _, sp_names, j_sp, w_sp = phonon_angular_momentum_by_species(
+        ph_nacl_nofcsym.mesh.frequencies,
+        eig_qbn,
+        symbols=ph_nacl_nofcsym.mesh.primitive.symbols,
+        temp=0.0,
+        return_species_weights=True,
+    )
+    assert sp_names == ["Na", "Cl"]
+    np.testing.assert_allclose(w_sp["Na"] + w_sp["Cl"], 1.0, atol=1e-12)
+    for sym in sp_names:
+        assert np.all(np.abs(2.0 * j_sp[sym]) <= w_sp[sym] + 1e-10)
+
+    # 2. Total PAMDOS with by_species=True must match by_species=False identically
+    pam_tot = ph_nacl_nofcsym.run_pam_dos(
+        sigma=sigma,
+        use_tetrahedron_method=use_tetrahedron_method,
+        temperature=0.0,
+        threshold=0.01,
+        by_species=False,
+    )
+    pam_sp = ph_nacl_nofcsym.run_pam_dos(
+        sigma=sigma,
+        use_tetrahedron_method=use_tetrahedron_method,
+        temperature=0.0,
+        threshold=0.01,
+        by_species=True,
+    )
+    assert pam_tot.dos_positive is not None and pam_sp.dos_positive is not None
+    assert pam_tot.dos_negative is not None and pam_sp.dos_negative is not None
+    np.testing.assert_allclose(pam_sp.dos_positive, pam_tot.dos_positive, atol=1e-12)
+    np.testing.assert_allclose(pam_sp.dos_negative, pam_tot.dos_negative, atol=1e-12)
+
+    assert pam_sp.species_list == ["Na", "Cl"]
+    assert pam_sp.dos_positive_by_species is not None
+    assert pam_sp.dos_negative_by_species is not None
+    assert pam_sp.mean_pam_positive_by_species is not None
+    assert pam_sp.mean_pam_negative_by_species is not None
+
+    # Each species' integrated positive + negative chiral PDOS <= 3 * n_atoms_of_species (= 3.0 for NaCl)
+    trapezoid = getattr(np, "trapezoid", None) or np.trapz
+    for sym in ("Na", "Cl"):
+        dp = pam_sp.dos_positive_by_species[sym]
+        dn = pam_sp.dos_negative_by_species[sym]
+        assert dp.shape == pam_sp.dos_positive.shape
+        assert np.all(dp >= -1e-12) and np.all(dn >= -1e-12)
+        tot_int = trapezoid(dp + dn, pam_sp.frequency_points, axis=-1)
+        assert np.all(tot_int <= 3.0 + 0.05)
+
+    # 3. Export per-species data & integration results
+    int_file = tmp_path / "int_pamdos_results.dat"
+    pam_sp.save_integration_results(filename=str(int_file))
+    int_txt = int_file.read_text()
+    assert "Species: Na" in int_txt
+    assert "Species: Cl" in int_txt
+
+    written = ph_nacl_nofcsym.write_pam_dos_by_species(prefix=str(tmp_path / "pam_dos"))
+    assert len(written) == 2
+    for sym in ("Na", "Cl"):
+        p = tmp_path / f"pam_dos_{sym}.dat"
+        assert p.exists()
+        assert f"# Species: {sym}" in p.read_text()
+
+    # 4. Individual species plot and comparative VESTA overlay plot
+    plt_na = ph_nacl_nofcsym.plot_pam_dos(pam_cmap="coolwarm", species="Na")
+    assert len(plt_na.gcf().axes) == 6
+    plt.close("all")
+
+    plt_cmp = ph_nacl_nofcsym.plot_pam_dos_species()
+    assert len(plt_cmp.gcf().axes) == 3
+    assert plt_cmp.gcf().axes[0].get_legend() is not None
+    plt.close("all")
+
+    # 5. Unknown species raises ValueError
+    with pytest.raises(ValueError, match="not found in structure"):
+        ph_nacl_nofcsym.run_pam_dos(
+            sigma=sigma,
+            use_tetrahedron_method=use_tetrahedron_method,
+            selected_species=["Au"],
+        )
+
+
+@pytest.mark.skipif(not NACL_YAML.exists(), reason="NaCl test data not found")
+def test_cui_pamdos_by_species_end_to_end():
+    """End-to-end CUI test for --pamdos --pam-species and --pam-select-species."""
+    pu = get_physical_units()
+    vasp_cm = get_calculator_physical_units("vasp").factor * pu.THzToCm
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        original_cwd = pathlib.Path.cwd()
+        os.chdir(temp_dir)
+        try:
+            args_all = PhonopyMockArgs(
+                filename=[NACL_YAML],
+                mesh_numbers="5 5 5",
+                pamdos=True,
+                pam_species=True,
+                int_pamdos=True,
+                pam_threshold=0.01,
+                is_graph_plot=True,
+                is_graph_save=True,
+                frequency_conversion_factor=vasp_cm,
+                log_level=0,
+            )
+            with pytest.raises(SystemExit) as excinfo:
+                main(args=args_all, load_phonopy_yaml=True)
+            assert excinfo.value.code == 0
+
+            for fname in (
+                "pam_dos.dat",
+                "pam_dos_Na.dat",
+                "pam_dos_Cl.dat",
+                "pam_dos.pdf",
+                "pam_dos_species.pdf",
+                "pam_dos_Na.pdf",
+                "pam_dos_Cl.pdf",
+                "int_pamdos_results.dat",
+            ):
+                assert pathlib.Path(fname).exists(), f"Missing {fname}"
+            assert "Species: Na" in pathlib.Path("int_pamdos_results.dat").read_text()
+            assert "Species: Cl" in pathlib.Path("int_pamdos_results.dat").read_text()
+
+            # Test --pam-select-species Na
+            for fname in (
+                "pam_dos_Na.dat",
+                "pam_dos_Cl.dat",
+                "pam_dos_Na.pdf",
+                "pam_dos_Cl.pdf",
+                "pam_dos_species.pdf",
+            ):
+                pathlib.Path(fname).unlink()
+
+            args_sel = PhonopyMockArgs(
+                filename=[NACL_YAML],
+                mesh_numbers="5 5 5",
+                pamdos=True,
+                pam_select_species="Na",
+                pam_threshold=0.01,
+                is_graph_plot=True,
+                is_graph_save=True,
+                frequency_conversion_factor=vasp_cm,
+                log_level=0,
+            )
+            with pytest.raises(SystemExit) as excinfo:
+                main(args=args_sel, load_phonopy_yaml=True)
+            assert excinfo.value.code == 0
+
+            assert pathlib.Path("pam_dos_Na.dat").exists()
+            assert pathlib.Path("pam_dos_Na.pdf").exists()
+            assert pathlib.Path("pam_dos_species.pdf").exists()
+            assert not pathlib.Path("pam_dos_Cl.dat").exists()
+            assert not pathlib.Path("pam_dos_Cl.pdf").exists()
+            plt.close("all")
+        finally:
+            os.chdir(original_cwd)

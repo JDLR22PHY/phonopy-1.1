@@ -28,9 +28,10 @@ This fork extends **Phonopy v4.12.0** with native CLI and Python API support for
   - When plotting PAM bands (`scatter` and `colormap`), overlapping opposite-sign degenerate modes (e.g. a $\pm J$ chiral doublet at $\Gamma, A, K, H$ or along degenerate branches) are rendered with a **positive inner core** and a **negative outer halo** on the same colormap scale—preserving degeneracy, both signs, and both magnitudes instead of overwriting or cancelling them to zero.
 - **Species-Resolved PAM Sum Rule:**
   Decomposing PAM by chemical species computes $J_\alpha^{(s)} = \langle \psi | P_s M_\alpha P_s | \psi \rangle (n_{\mathrm{Bose}} + 1/2)\hbar$ in the diagonalized eigenbasis, satisfying $\sum_s J_\alpha^{(s)} = J_\alpha^{\mathrm{total}}$ identically even in degenerate subspaces.
-- **PAMDOS State Counting & Magnitude Visualization:**
+- **PAM-Resolved DOS (`--pamdos`) & Species-Resolved PAMDOS (`--pam-species`):**
   - `PAMDos` counts phonon states strictly by intrinsic chirality $|l_\alpha(\mathbf{q}, \nu)| > \text{threshold}$ (temperature-independent state counts in `states/unit_freq`, integrated in `states/cell`) using either the linear tetrahedron method (`phonors` / Python) or Gaussian/Lorentzian smearing.
-  - Simultaneously, the mean angular momentum per state $\langle |J_\alpha| \rangle(\omega)$ is accumulated and encoded directly in the plots through **line width**, **diverging colormap/colorbar**, and **coupled translucent fill opacity/color**—keeping true state-count peak heights while making strongly chiral frequency regions stand out immediately.
+  - With `--pam-species` (or `--pam-select-species`), computes the intrinsic chiral partial DOS for each atomic species $s$ weighted by its normalized eigenvector weight $w_s$ and classified by its own chirality $|l_\alpha^{(s)}| > \text{threshold}$ (bounded by the species PDOS and resolving opposing sublattice rotations).
+  - Simultaneously, the mean angular momentum per state $\langle |J_\alpha| \rangle(\omega)$ (and $\langle |J_\alpha^{(s)}| \rangle(\omega)$ per species) is accumulated and encoded directly in the plots through **line width**, **diverging colormap/colorbar** (or VESTA colors in comparative species plots), and **coupled translucent fill opacity/color**—keeping true state-count peak heights while making strongly chiral frequency regions stand out immediately.
 - **Mesh Symmetry:**
   Mesh symmetry is disabled **only** when `--pamdos` is active; standard Phonopy calculations retain full symmetry.
 
@@ -133,12 +134,19 @@ phonopy --mesh 31 31 31 --pamdos --int-pamdos --pam-threshold 0.01 --fmin 0 --fm
 
 # Finite-temperature PAMDOS (state counts stay T-independent; colormap/linewidth/fill reflect J(T))
 phonopy --mesh 21 21 21 --pamdos --int-pamdos --pam-threshold 0.01 --pam-temperature 300 --pam-cmap coolwarm -p -s
+
+# Species-resolved chiral partial DOS (comparative VESTA plot + individual species plots/data)
+phonopy --mesh 21 21 21 --pamdos --pam-species --int-pamdos --pam-threshold 0.01 --pam-cmap coolwarm --factor 521.471 --fmin 0 -p -s
+
+# Restrict species-resolved PAMDOS to selected species
+phonopy --mesh 21 21 21 --pamdos --pam-select-species "Ta,Si" --pam-threshold 0.01 -p -s
 ```
 
 Outputs:
 - `pam_dos.dat` (`Frequency (<unit>)`, `Jx+`, `Jx-`, `Jy+`, `Jy-`, `Jz+`, `Jz-`)
 - `pam_dos.pdf` (when `-p -s` are passed)
-- `int_pamdos_results.dat` (when `--int-pamdos` is set)
+- `pam_dos_<Species>.dat`, `pam_dos_species.pdf` (comparative VESTA overlay), and `pam_dos_<Species>.pdf` (when `--pam-species` / `--pam-select-species` is set)
+- `int_pamdos_results.dat` (when `--int-pamdos` is set; includes per-species integration when `--pam-species` is active)
 
 ### 6. Combined Band Structure + PAMDOS (`--with-pam-bands`)
 
@@ -159,8 +167,8 @@ Outputs:
 | CLI Option | Config Tag | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--pam-bands` | `PAM_BANDS = .TRUE.` | `.FALSE.` | Compute PAM ($J_x, J_y, J_z$) along bands from `band.yaml` (`pam_data.txt`, `pam.png`). |
-| `--pam-species` | `PAM_SPECIES = .TRUE.` | `.FALSE.` | Decompose `--pam-bands` by atomic species (`pam_data_<S>.txt`, `pam_<S>.png`). |
-| `--pam-select-species SPEC` | `PAM_SELECT_SPECIES = Ta Si` | all | Restrict per-species PAM export/plots to selected species (implies `--pam-species`). |
+| `--pam-species` | `PAM_SPECIES = .TRUE.` | `.FALSE.` | Decompose `--pam-bands` or `--pamdos` by atomic species (`pam_<S>.png`, `pam_dos_<S>.dat/pdf`, `pam_dos_species.pdf`). |
+| `--pam-select-species SPEC` | `PAM_SELECT_SPECIES = Ta Si` | all | Restrict per-species PAM / PAMDOS export and plots to selected species (implies `--pam-species`). |
 | `--species-bands` | `SPECIES_BANDS = .TRUE.` | `.FALSE.` | Compute and plot atomic-species-projected bands from `band.yaml` (`species_bands_data.txt`, `species_bands.png`). |
 | `--species-method {mixed,scatter}` | `SPECIES_METHOD = mixed` | `mixed` | Coloring method for `--species-bands`. |
 | `--species-colors FILE` | `SPECIES_COLORS = path` | built-in VESTA | Custom color file (VESTA `elements.ini` format or `Symbol R G B`). |
@@ -186,10 +194,15 @@ ph = phonopy.load("phonopy_params.yaml")
 
 # 1. PAMDOS on full mesh (is_mesh_symmetry=False is required for PAM)
 ph.run_mesh([21, 21, 21], with_eigenvectors=True, is_mesh_symmetry=False)
-ph.run_pam_dos(freq_min=0.0, use_tetrahedron_method=True, temperature=0.0, threshold=0.01, int_pamdos=True)
+ph.run_pam_dos(
+    freq_min=0.0, use_tetrahedron_method=True, temperature=0.0,
+    threshold=0.01, int_pamdos=True, by_species=True,
+)
 ph.write_pam_dos("pam_dos.dat")
-plt_dos = ph.plot_pam_dos(pam_cmap="coolwarm")
-plt_dos.savefig("pam_dos.png", dpi=200, bbox_inches="tight")
+ph.write_pam_dos_by_species("pam_dos")  # writes pam_dos_<Species>.dat
+ph.plot_pam_dos(pam_cmap="coolwarm").savefig("pam_dos.png", dpi=200, bbox_inches="tight")
+ph.plot_pam_dos_species().savefig("pam_dos_species.png", dpi=200, bbox_inches="tight")
+ph.plot_pam_dos(pam_cmap="coolwarm", species="Ta").savefig("pam_dos_Ta.png", dpi=200, bbox_inches="tight")
 
 # 2. PAM along bands (total and by species) from band.yaml
 J_tot, J_sp, species, dists, freqs, segs, labels = ph.write_pam_by_species_from_yaml(

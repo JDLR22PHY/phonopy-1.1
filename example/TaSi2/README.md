@@ -22,6 +22,14 @@ To also integrate the positive and negative channels over `[--fmin, --fmax]` and
 phonopy --mesh 21 21 21 --pamdos --int-pamdos --pam-threshold 0.01 --factor 521.471 --fmin 0 --fmax 460
 ```
 
+To also compute the atomic-species-resolved chiral partial DOS (`Ta` and `Si`):
+
+```bash
+phonopy --mesh 21 21 21 --pamdos --pam-species --int-pamdos --pam-threshold 0.01 --pam-cmap coolwarm --factor 521.471 --fmin 0 -p -s
+```
+
+This additionally writes `pam_dos_Ta.dat`, `pam_dos_Si.dat`, `pam_dos_species.pdf` (comparative VESTA-colored overlay), `pam_dos_Ta.pdf`, `pam_dos_Si.pdf`, and appends per-species integrated states to `int_pamdos_results.dat`.
+
 To evaluate finite-temperature PAM magnitudes (e.g. $T = 300\text{ K}$):
 
 ```bash

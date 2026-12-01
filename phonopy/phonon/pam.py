@@ -258,7 +258,8 @@ def phonon_angular_momentum_by_species(
     freq_to_THz: float = 1.0,
     degeneracy_tolerance: float | None = DEFAULT_CUTOFF,
     cutoff_frequency: float = 1e-3,
-) -> tuple[np.ndarray, list[str], dict[str, np.ndarray]]:
+    return_species_weights: bool = False,
+):
     """Calculate total and atomic-species-resolved phonon angular momentum (PAM).
 
     Decomposes the phonon angular momentum into atomic-species contributions:
@@ -301,14 +302,21 @@ def phonon_angular_momentum_by_species(
     degeneracy_tolerance : float or None, optional
         Frequency threshold in THz for degenerate-subspace diagonalization
         (default: ``1e-4`` THz).
+    cutoff_frequency : float, optional
+        Frequency cutoff in THz below which thermal Bose-Einstein occupation
+        is suppressed (default: ``1e-3`` THz).
+    return_species_weights : bool, optional
+        When True, also return normalized per-species eigenvector weights
+        ``weights_by_species`` (shape ``(3, nqpts, nbnds)`` per species,
+        evaluated in the rotated :math:`M_\\alpha` eigenbasis inside
+        degenerate subspaces so ``|l_s| <= w_s`` and ``sum_s w_s == 1``).
 
     Returns
     -------
-    tuple[np.ndarray, list[str], dict[str, np.ndarray]]
-        ``(Jxyz_total, species_list, Jxyz_by_species)`` where ``Jxyz_total``
-        and each ``Jxyz_by_species[sym]`` have shape ``(3, nqpts, nbnds)``,
-        and ``species_list`` preserves the order of first appearance in
-        ``symbols``.
+    tuple
+        ``(Jxyz_total, species_list, Jxyz_by_species)`` by default, or
+        ``(Jxyz_total, species_list, Jxyz_by_species, weights_by_species)``
+        when ``return_species_weights=True``.
 
     """
     physical_units = get_physical_units()
@@ -357,6 +365,17 @@ def phonon_angular_momentum_by_species(
     Jxyz_by_species: dict[str, np.ndarray] = {
         sym: np.zeros((3, nqpts, nbnds), dtype=np.float64) for sym in species_list
     }
+    weights_by_species: dict[str, np.ndarray] | None = None
+    if return_species_weights:
+        atom_sq = np.sum(E.real**2 + E.imag**2, axis=3)  # (nqpts, nbnds, natoms)
+        tot_sq = np.sum(atom_sq, axis=2, keepdims=True)
+        atom_sq = np.where(tot_sq > 0.0, atom_sq / np.where(tot_sq > 0.0, tot_sq, 1.0), 0.0)
+        weights_by_species = {}
+        for sym in species_list:
+            w_2d = np.sum(atom_sq[:, :, species_indices[sym]], axis=2)  # (nqpts, nbnds)
+            weights_by_species[sym] = np.broadcast_to(
+                w_2d[None, :, :], (3, nqpts, nbnds)
+            ).copy()
 
     for ii in range(3):
         e1 = E[:, :, :, ixyz[ii][0]]
@@ -400,6 +419,18 @@ def phonon_angular_momentum_by_species(
                         Jxyz_by_species[sym][ii, q_idx, band_indices] = np.sum(
                             l_atom_rot[:, species_indices[sym]], axis=1
                         )
+                    if weights_by_species is not None:
+                        sq_rot = np.sum(E_rot.real**2 + E_rot.imag**2, axis=2)  # (d, natoms)
+                        tot_rot = np.sum(sq_rot, axis=1, keepdims=True)
+                        sq_rot = np.where(
+                            tot_rot > 0.0,
+                            sq_rot / np.where(tot_rot > 0.0, tot_rot, 1.0),
+                            0.0,
+                        )
+                        for sym in species_list:
+                            weights_by_species[sym][ii, q_idx, band_indices] = np.sum(
+                                sq_rot[:, species_indices[sym]], axis=1
+                            )
                 if isinstance(nbose, np.ndarray):
                     nbose[q_idx, band_indices] = np.mean(nbose[q_idx, band_indices])
 
@@ -407,6 +438,9 @@ def phonon_angular_momentum_by_species(
     for sym in species_list:
         Jxyz_by_species[sym] = Jxyz_by_species[sym] * nbose
 
+    if return_species_weights:
+        assert weights_by_species is not None
+        return Jxyz_total, species_list, Jxyz_by_species, weights_by_species
     return Jxyz_total, species_list, Jxyz_by_species
 
 

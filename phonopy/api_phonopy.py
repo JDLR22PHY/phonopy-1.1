@@ -2593,6 +2593,8 @@ class Phonopy:
         int_pamdos: bool = False,
         threshold: float = 1e-5,
         smearing_function: Literal["Normal", "Cauchy"] = "Normal",
+        by_species: bool = False,
+        selected_species: Sequence[str] | None = None,
     ) -> PAMDos:
         """Calculate the phonon angular momentum-resolved DOS.
 
@@ -2609,9 +2611,16 @@ class Phonopy:
         int_pamdos : bool, optional
             Integrate positive and negative PAM DOS and save results.
         threshold : float, optional
-            Minimum |J| threshold for positive/negative PAM classification.
+            Minimum intrinsic chirality |l_alpha| threshold for positive/negative
+            PAM classification.
         smearing_function : {"Normal", "Cauchy"}, optional
             Smearing distribution when smearing method is used.
+        by_species : bool, optional
+            Also compute species-resolved chiral partial DOS (weighted by
+            normalized eigenvector weights and classified by each species'
+            intrinsic chirality ``|l_alpha^(s)| > threshold``). Default is False.
+        selected_species : Sequence[str], optional
+            Subset of atomic species to include (implies ``by_species=True``).
 
         Returns
         -------
@@ -2643,6 +2652,8 @@ class Phonopy:
             calculator=self._calculator,
             smearing_function=smearing_function,
             lang=self._lang,
+            by_species=by_species,
+            selected_species=selected_species,
         )
         pam_dos.set_draw_area(freq_min, freq_max, freq_pitch)
         pam_dos.run(int_pamdos=int_pamdos)
@@ -2656,8 +2667,9 @@ class Phonopy:
         with_tight_frequency_range: bool = False,
         pam_cmap: str = "seismic",
         lw_range: tuple[float, float] = (0.6, 3.8),
+        species: str | None = None,
     ) -> Any:
-        """Plot PAM-resolved DOS."""
+        """Plot total or single-species PAM-resolved DOS."""
         if self._pam_dos is None:
             msg = "run_pam_dos has to be done before plotting PAM DOS."
             raise RuntimeError(msg)
@@ -2672,6 +2684,54 @@ class Phonopy:
             draw_grid=True,
             cmap=pam_cmap,
             lw_range=lw_range,
+            species=species,
+        )
+        if with_tight_frequency_range:
+            if species is not None:
+                assert self._pam_dos.dos_positive_by_species is not None
+                assert self._pam_dos.dos_negative_by_species is not None
+                pos_arr = self._pam_dos.dos_positive_by_species[species]
+                neg_arr = self._pam_dos.dos_negative_by_species[species]
+            else:
+                assert self._pam_dos.dos_positive is not None
+                assert self._pam_dos.dos_negative is not None
+                pos_arr = self._pam_dos.dos_positive
+                neg_arr = self._pam_dos.dos_negative
+            envelope = np.maximum(pos_arr, neg_arr).max(axis=0)
+            fmin, fmax = get_dos_frequency_range(
+                self._pam_dos.frequency_points, envelope
+            )
+            axes[-1].set_xlim(fmin, fmax)
+        plt.tight_layout()
+        return plt
+
+    def plot_pam_dos_species(
+        self,
+        xlabel: str | None = None,
+        ylabel: str | None = None,
+        with_tight_frequency_range: bool = False,
+        element_colors: dict[str, tuple[float, float, float]] | None = None,
+        colors_file: str | os.PathLike | None = None,
+        lw_range: tuple[float, float] = (0.7, 3.4),
+        show_total: bool = True,
+    ) -> Any:
+        """Plot comparative species-resolved PAM-DOS with VESTA element colors."""
+        if self._pam_dos is None:
+            msg = "run_pam_dos has to be done before plotting PAM DOS."
+            raise RuntimeError(msg)
+
+        import matplotlib.pyplot as plt
+
+        _, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
+        self._pam_dos.plot_pam_dos_species(
+            axes,
+            xlabel=xlabel,
+            ylabel=ylabel,
+            draw_grid=True,
+            element_colors=element_colors,
+            colors_file=colors_file,
+            lw_range=lw_range,
+            show_total=show_total,
         )
         if with_tight_frequency_range:
             assert self._pam_dos.dos_positive is not None
@@ -2686,12 +2746,23 @@ class Phonopy:
         plt.tight_layout()
         return plt
 
-    def write_pam_dos(self, filename: str | os.PathLike = "pam_dos.dat") -> None:
-        """Write PAM-resolved DOS to text file."""
+    def write_pam_dos(
+        self,
+        filename: str | os.PathLike = "pam_dos.dat",
+        species: str | None = None,
+    ) -> None:
+        """Write total or single-species PAM-resolved DOS to text file."""
         if self._pam_dos is None:
             msg = "run_pam_dos has to be done before writing PAM DOS."
             raise RuntimeError(msg)
-        self._pam_dos.write_pam_dos(filename=filename)
+        self._pam_dos.write_pam_dos(filename=filename, species=species)
+
+    def write_pam_dos_by_species(self, prefix: str = "pam_dos") -> list[str]:
+        """Write per-species PAM-resolved partial DOS text files."""
+        if self._pam_dos is None:
+            msg = "run_pam_dos has to be done before writing PAM DOS."
+            raise RuntimeError(msg)
+        return self._pam_dos.write_pam_dos_by_species(prefix=prefix)
 
     def run_pam_from_yaml(
         self,

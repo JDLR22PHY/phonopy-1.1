@@ -1534,10 +1534,10 @@ def _run_moment(phonon: Phonopy, settings: PhonopySettings, log_level: int) -> N
 def _run_pam_dos(
     phonon: Phonopy, settings: PhonopySettings, plot_conf: dict, log_level: int
 ) -> None:
-    """Run PAM-resolved DOS calculation."""
+    """Run PAM-resolved DOS calculation (total and optional species-resolved)."""
     if log_level:
         print("Calculating PAM DOS...")
-    phonon.run_pam_dos(
+    pam_dos = phonon.run_pam_dos(
         sigma=settings.sigma,
         freq_min=settings.min_frequency,
         freq_max=settings.max_frequency,
@@ -1546,8 +1546,16 @@ def _run_pam_dos(
         temperature=settings.pam_temperature,
         int_pamdos=settings.int_pamdos,
         threshold=settings.pam_threshold,
+        by_species=settings.pam_species,
+        selected_species=settings.pam_select_species,
     )
     phonon.write_pam_dos()
+    if settings.pam_species:
+        written = phonon.write_pam_dos_by_species()
+        if log_level:
+            for fname in written:
+                print(f'Species PAM DOS data has been written to "{fname}".')
+
     if settings.with_pam_bands:
         plot = phonon.plot_band_structure_and_pam_dos(
             temperature=settings.pam_temperature,
@@ -1555,6 +1563,7 @@ def _run_pam_dos(
         )
         if plot_conf["save_graph"]:
             plot.savefig("pam_dos_with_bands.pdf")
+            plot.close()
             if log_level:
                 print('Plot has been saved to "pam_dos_with_bands.pdf".')
         else:
@@ -1563,9 +1572,32 @@ def _run_pam_dos(
         plot = phonon.plot_pam_dos(pam_cmap=settings.pam_cmap)
         if plot_conf["save_graph"]:
             plot.savefig("pam_dos.pdf")
+            plot.close()
             if log_level:
                 print('Plot has been saved to "pam_dos.pdf".')
+            if settings.pam_species and pam_dos.species_list:
+                sp_cmp_plot = phonon.plot_pam_dos_species(
+                    colors_file=settings.species_colors,
+                )
+                sp_cmp_plot.savefig("pam_dos_species.pdf")
+                sp_cmp_plot.close()
+                if log_level:
+                    print('Plot has been saved to "pam_dos_species.pdf".')
+                for sym in pam_dos.species_list:
+                    sp_plot = phonon.plot_pam_dos(
+                        pam_cmap=settings.pam_cmap,
+                        species=sym,
+                    )
+                    sp_fname = f"pam_dos_{sym}.pdf"
+                    sp_plot.savefig(sp_fname)
+                    sp_plot.close()
+                    if log_level:
+                        print(f'Plot has been saved to "{sp_fname}".')
         else:
+            if settings.pam_species and pam_dos.species_list:
+                phonon.plot_pam_dos_species(colors_file=settings.species_colors)
+                for sym in pam_dos.species_list:
+                    phonon.plot_pam_dos(pam_cmap=settings.pam_cmap, species=sym)
             plot.show()
 
 

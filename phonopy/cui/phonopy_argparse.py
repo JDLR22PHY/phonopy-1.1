@@ -1045,14 +1045,14 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
         dest="pam_species",
         action="store_true",
         default=None,
-        help="Decompose --pam-bands into per-species PAM files and plots (e.g. pam_V.png, pam_Si.png)",
+        help="Decompose --pam-bands or --pamdos by atomic species (e.g. pam_<S>.png, pam_dos_<S>.dat/pdf, pam_dos_species.pdf)",
     )
     parser.add_argument(
         "--pam-select-species",
         dest="pam_select_species",
         type=str,
         default=None,
-        help="Comma- or space-separated species to export/plot with --pam-bands (e.g. 'V,Si' or 'V')",
+        help="Comma- or space-separated species to export/plot with --pam-bands or --pamdos (e.g. 'Ta,Si' or 'Ta')",
     )
     parser.add_argument(
         "--species-bands",
