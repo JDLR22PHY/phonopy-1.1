@@ -2654,6 +2654,8 @@ class Phonopy:
         xlabel: str | None = None,
         ylabel: str | None = None,
         with_tight_frequency_range: bool = False,
+        pam_cmap: str = "seismic",
+        lw_range: tuple[float, float] = (0.6, 3.8),
     ) -> Any:
         """Plot PAM-resolved DOS."""
         if self._pam_dos is None:
@@ -2663,7 +2665,14 @@ class Phonopy:
         import matplotlib.pyplot as plt
 
         _, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
-        self._pam_dos.plot_pam_dos(axes, xlabel=xlabel, ylabel=ylabel, draw_grid=True)
+        self._pam_dos.plot_pam_dos(
+            axes,
+            xlabel=xlabel,
+            ylabel=ylabel,
+            draw_grid=True,
+            cmap=pam_cmap,
+            lw_range=lw_range,
+        )
         if with_tight_frequency_range:
             assert self._pam_dos.dos_positive is not None
             assert self._pam_dos.dos_negative is not None
@@ -3197,22 +3206,119 @@ class Phonopy:
             pos_dos = self._pam_dos.dos_positive[axis_idx]
             neg_dos = self._pam_dos.dos_negative[axis_idx]
 
-            ax_dos.plot(pos_dos, freqs, color="red", linestyle="-", label=f"J{axis} > 0")
-            ax_dos.plot(
-                -neg_dos, freqs, color="blue", linestyle="--", label=f"J{axis} < 0"
-            )
+            import matplotlib as mpl
+            from matplotlib.collections import LineCollection, PolyCollection
+
+            cmap_obj = plt.get_cmap(pam_cmap)
+            pos_fill = cmap_obj(0.82)
+            neg_fill = cmap_obj(0.18)
+
+            mean_pos_all = self._pam_dos.mean_pam_positive
+            mean_neg_all = self._pam_dos.mean_pam_negative
+            if mean_pos_all is not None and mean_neg_all is not None:
+                mag_ref = max(
+                    float(np.max(mean_pos_all)),
+                    float(np.max(mean_neg_all)),
+                    1e-12,
+                )
+                norm_dos = mpl.colors.Normalize(vmin=-mag_ref, vmax=mag_ref)
+                lw_min, lw_max = 0.6, 3.8
+
+                mp = 0.5 * (mean_pos_all[axis_idx][:-1] + mean_pos_all[axis_idx][1:])
+                mn = 0.5 * (mean_neg_all[axis_idx][:-1] + mean_neg_all[axis_idx][1:])
+                frac_p = np.clip(mp / mag_ref, 0.0, 1.0)
+                frac_n = np.clip(mn / mag_ref, 0.0, 1.0)
+
+                n_seg = len(freqs) - 1
+                verts_p = np.zeros((n_seg, 4, 2), dtype="double")
+                verts_p[:, 0, 1] = freqs[:-1]
+                verts_p[:, 1, 0] = pos_dos[:-1]
+                verts_p[:, 1, 1] = freqs[:-1]
+                verts_p[:, 2, 0] = pos_dos[1:]
+                verts_p[:, 2, 1] = freqs[1:]
+                verts_p[:, 3, 1] = freqs[1:]
+                rgba_p = cmap_obj(norm_dos(mp)).copy()
+                rgba_p[:, 3] = 0.06 + 0.54 * frac_p
+                ax_dos.add_collection(
+                    PolyCollection(
+                        verts_p,
+                        facecolors=rgba_p,
+                        edgecolors="none",
+                        antialiased=False,
+                        zorder=1,
+                    )
+                )
+
+                verts_n = np.zeros((n_seg, 4, 2), dtype="double")
+                verts_n[:, 0, 1] = freqs[:-1]
+                verts_n[:, 1, 0] = -neg_dos[:-1]
+                verts_n[:, 1, 1] = freqs[:-1]
+                verts_n[:, 2, 0] = -neg_dos[1:]
+                verts_n[:, 2, 1] = freqs[1:]
+                verts_n[:, 3, 1] = freqs[1:]
+                rgba_n = cmap_obj(norm_dos(-mn)).copy()
+                rgba_n[:, 3] = 0.06 + 0.54 * frac_n
+                ax_dos.add_collection(
+                    PolyCollection(
+                        verts_n,
+                        facecolors=rgba_n,
+                        edgecolors="none",
+                        antialiased=False,
+                        zorder=1,
+                    )
+                )
+
+                ax_dos.plot(pos_dos, freqs, color=pos_fill, lw=0.4, alpha=0.35, zorder=2)
+                ax_dos.plot(-neg_dos, freqs, color=neg_fill, lw=0.4, alpha=0.35, zorder=2)
+
+                pts_p = np.column_stack([pos_dos, freqs]).reshape(-1, 1, 2)
+                segs_p = np.concatenate([pts_p[:-1], pts_p[1:]], axis=1)
+                lws_p = lw_min + (lw_max - lw_min) * frac_p
+                ax_dos.add_collection(
+                    LineCollection(
+                        segs_p,
+                        colors=cmap_obj(norm_dos(mp)),
+                        linewidths=lws_p,
+                        capstyle="round",
+                        joinstyle="round",
+                        zorder=3,
+                    )
+                )
+
+                pts_n = np.column_stack([-neg_dos, freqs]).reshape(-1, 1, 2)
+                segs_n = np.concatenate([pts_n[:-1], pts_n[1:]], axis=1)
+                lws_n = lw_min + (lw_max - lw_min) * frac_n
+                ax_dos.add_collection(
+                    LineCollection(
+                        segs_n,
+                        colors=cmap_obj(norm_dos(-mn)),
+                        linewidths=lws_n,
+                        capstyle="round",
+                        joinstyle="round",
+                        zorder=3,
+                    )
+                )
+            else:
+                ax_dos.fill_betweenx(
+                    freqs, 0.0, pos_dos, color=pos_fill, alpha=0.25, linewidth=0
+                )
+                ax_dos.fill_betweenx(
+                    freqs, 0.0, -neg_dos, color=neg_fill, alpha=0.25, linewidth=0
+                )
+                ax_dos.plot(pos_dos, freqs, color=pos_fill, lw=1.6)
+                ax_dos.plot(-neg_dos, freqs, color=neg_fill, lw=1.6)
+
             ax_dos.grid(True, ls="--", lw=0.5, color="gray", alpha=0.5)
-            ax_dos.axvline(x=0, ls="-", lw=0.5, color="k", alpha=0.6)
+            ax_dos.axvline(x=0, ls="-", lw=0.8, color="k")
             ax_dos.set_xlabel("DOS")
-            ax_dos.set_title(f"J{axis} DOS")
+            ax_dos.set_title(rf"$J_{axis}$ DOS")
             ax_dos.tick_params(
                 axis="y", which="both", left=False, right=False, labelleft=False
             )
 
             current_max_dos = max(float(np.max(pos_dos)), float(np.max(neg_dos)))
-            lim = current_max_dos * 1.1 if current_max_dos > 1e-9 else 1.0
+            lim = current_max_dos * 1.12 if current_max_dos > 1e-9 else 1.0
             ax_dos.set_xlim(-lim, lim)
-            ax_dos.legend(loc="upper right", fontsize="small")
 
         plt.tight_layout()
         return plt

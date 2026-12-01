@@ -25,7 +25,7 @@ coloring.
 - **Phonon Angular Momentum (PAM) along Band Paths (`--pam-bands`):**
   Computes $J_x, J_y, J_z$ along high-symmetry band paths from `band.yaml`, automatically adapting to the frequency unit stored in `band.yaml` or requested via `--factor`. Supports per-species PAM decomposition via `--pam-species` (and `--pam-select-species`) satisfying $\sum_s J_\alpha^{(s)} = J_\alpha^{\mathrm{total}}$.
 - **PAM-Resolved DOS (`--pamdos`):**
-  Computes positive ($J_\alpha > 0$) and negative ($J_\alpha < 0$) PAM-resolved DOS channels ($J_x^\pm, J_y^\pm, J_z^\pm$) using either the linear tetrahedron method (including the v4 Rust `phonors` backend) or smearing.
+  Counts phonon states separated by positive ($l_\alpha > \text{threshold}$) and negative ($l_\alpha < -\text{threshold}$) intrinsic phonon angular momentum ($J_x^\pm, J_y^\pm, J_z^\pm$) using either the linear tetrahedron method (including the v4 Rust `phonors` backend) or smearing, and renders plots with translucent mirrored fills where both line thickness and a diverging colormap/colorbar encode the mean angular momentum $\langle J_\alpha \rangle(\omega)$ per state.
 - **PAMDOS Integration (`--int-pamdos`):**
   Integrates the positive and negative PAMDOS channels over `[--fmin, --fmax]` and writes the net difference (`int_pamdos_results.dat`).
 - **Combined Band + PAMDOS Plot (`--with-pam-bands`):**

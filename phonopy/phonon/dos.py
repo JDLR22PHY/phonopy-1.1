@@ -645,7 +645,15 @@ def get_dos_frequency_range(
 
 
 class PAMDos(Dos):
-    """Calculate phonon DOS separated by positive and negative PAM per axis."""
+    """Calculate phonon DOS separated by positive and negative PAM per axis.
+
+    Counts phonon states whose intrinsic chirality :math:`l_\\alpha(\\mathbf{q},
+    \\nu) \\in [-1, 1]` satisfies :math:`l_\\alpha > \\text{threshold}` or
+    :math:`l_\\alpha < -\\text{threshold}` (in units of ``states / frequency``
+    per primitive cell), while also tracking the mean angular momentum
+    magnitude per state :math:`\\langle |J_\\alpha| \\rangle(\\omega)` at each
+    frequency for linewidth/colormap visualization.
+    """
 
     def __init__(
         self,
@@ -682,8 +690,11 @@ class PAMDos(Dos):
             calculator=calculator,
         )
         self.Jxyz: NDArray[np.double] | None = None
+        self.lxyz: NDArray[np.double] | None = None
         self.dos_positive: NDArray[np.double] | None = None
         self.dos_negative: NDArray[np.double] | None = None
+        self.mean_pam_positive: NDArray[np.double] | None = None
+        self.mean_pam_negative: NDArray[np.double] | None = None
         self.axis_labels = ["x", "y", "z"]
         self.freq_min = freq_min
         self.freq_max = freq_max
@@ -773,8 +784,9 @@ class PAMDos(Dos):
             if np.isclose(temperature, 0.0):
                 bose_einstein = np.zeros_like(freq_subset)
             else:
-                freq_ev = freq_subset * self._freq_to_THz * physical_units.THzToEv
-                positive = freq_ev > 1e-12
+                freq_thz = freq_subset * self._freq_to_THz
+                positive = freq_thz > 1e-3
+                freq_ev = freq_thz * physical_units.THzToEv
                 x = np.clip(
                     np.where(positive, freq_ev / (physical_units.KB * temperature), 1.0),
                     1e-12,
@@ -799,12 +811,24 @@ class PAMDos(Dos):
         # Mesh.eigenvectors has shape (nqpts, 3*natoms, nbnds) from eigh;
         # transpose to (nqpts, nbnds, 3*natoms) expected by phonon_angular_momentum.
         eigvecs_qbn = eigvecs.transpose(0, 2, 1)
-        self.Jxyz = phonon_angular_momentum(
+        # Intrinsic chirality l_alpha in [-1, 1] (temperature-independent):
+        # at T=0, nbose = 0.5 so J(T=0) = 0.5 * l_alpha.
+        j_t0 = phonon_angular_momentum(
             self._frequencies,
             eigvecs_qbn,
-            temp=self.temperature,
+            temp=0.0,
             freq_to_THz=self._freq_to_THz,
         )
+        self.lxyz = 2.0 * j_t0
+        if np.isclose(self.temperature, 0.0):
+            self.Jxyz = j_t0
+        else:
+            self.Jxyz = phonon_angular_momentum(
+                self._frequencies,
+                eigvecs_qbn,
+                temp=self.temperature,
+                freq_to_THz=self._freq_to_THz,
+            )
 
         if self._use_tetrahedron_method:
             self._run_tetrahedron_method_dos()
@@ -813,6 +837,55 @@ class PAMDos(Dos):
 
         if int_pamdos:
             self.save_integration_results()
+
+    def _get_channel_coefficients(
+        self,
+    ) -> tuple[
+        NDArray[np.double],
+        NDArray[np.double],
+        NDArray[np.double],
+        NDArray[np.double],
+    ]:
+        """Return (j_sum_pos, j_sum_neg, count_pos, count_neg) of shape (3, n_q, n_b)."""
+        assert self.Jxyz is not None
+        assert self.lxyz is not None
+        pos_mask = self.lxyz > self.threshold
+        neg_mask = self.lxyz < -self.threshold
+        j_sum_pos = np.where(pos_mask, np.maximum(self.Jxyz, 0.0), 0.0)
+        j_sum_neg = np.where(neg_mask, np.maximum(-self.Jxyz, 0.0), 0.0)
+        count_pos = np.where(pos_mask, 1.0, 0.0)
+        count_neg = np.where(neg_mask, 1.0, 0.0)
+        return (
+            np.asarray(j_sum_pos, dtype="double"),
+            np.asarray(j_sum_neg, dtype="double"),
+            np.asarray(count_pos, dtype="double"),
+            np.asarray(count_neg, dtype="double"),
+        )
+
+    def _finalize_dos_channels(
+        self,
+        j_sum_pos: NDArray[np.double],
+        j_sum_neg: NDArray[np.double],
+        c_pos: NDArray[np.double],
+        c_neg: NDArray[np.double],
+    ) -> None:
+        """Store state-count DOS and mean |J| per state at each frequency."""
+        assert self.Jxyz is not None
+        self.dos_positive = np.ascontiguousarray(c_pos, dtype="double")
+        self.dos_negative = np.ascontiguousarray(c_neg, dtype="double")
+
+        # Mean PAM magnitude per counted state at frequency omega
+        max_j = float(np.max(np.abs(self.Jxyz))) if self.Jxyz.size else 0.0
+        eps_pos = max(float(np.max(c_pos)) * 1e-6, 1e-12)
+        eps_neg = max(float(np.max(c_neg)) * 1e-6, 1e-12)
+        mean_pos = np.where(
+            c_pos > eps_pos, j_sum_pos / np.where(c_pos > eps_pos, c_pos, 1.0), 0.0
+        )
+        mean_neg = np.where(
+            c_neg > eps_neg, j_sum_neg / np.where(c_neg > eps_neg, c_neg, 1.0), 0.0
+        )
+        self.mean_pam_positive = np.clip(mean_pos, 0.0, max_j)
+        self.mean_pam_negative = np.clip(mean_neg, 0.0, max_j)
 
     def save_integration_results(
         self, filename: str | os.PathLike = "int_pamdos_results.dat"
@@ -844,22 +917,24 @@ class PAMDos(Dos):
         diff = self.integrated_positive_dos - self.integrated_negative_dos
 
         print(
-            f"Integrated Positive PAM DOS from {freq_min} to {freq_max}"
-            f"{unit_suffix} at {self.temperature} K:"
+            f"Integrated Positive PAM DOS (states/cell) from "
+            f"{freq_min} to {freq_max}{unit_suffix} (|l| > {self.threshold}):"
         )
         print(self.integrated_positive_dos)
         print(
-            f"Integrated Negative PAM DOS from {freq_min} to {freq_max}"
-            f"{unit_suffix} at {self.temperature} K:"
+            f"Integrated Negative PAM DOS (states/cell) from "
+            f"{freq_min} to {freq_max}{unit_suffix} (|l| > {self.threshold}):"
         )
         print(self.integrated_negative_dos)
         print(
-            f"Difference between Integrated Positive and Negative PAM DOS from "
-            f"{freq_min} to {freq_max}{unit_suffix} at {self.temperature} K:"
+            f"Difference between Integrated Positive and Negative PAM DOS "
+            f"(states/cell) from {freq_min} to {freq_max}{unit_suffix}:"
         )
         print(diff)
 
         with open(filename, "w") as f:
+            f.write(f"Threshold (|l_alpha|): {self.threshold}\n")
+            f.write("Integrated units: states/cell\n")
             f.write(
                 f"Integrated Positive PAM DOS: {self.integrated_positive_dos}\n"
             )
@@ -869,18 +944,44 @@ class PAMDos(Dos):
             f.write(f"Difference: {diff}\n")
             f.write(f"Frequency range: {freq_min} - {freq_max}{unit_suffix}\n")
             f.write(f"Temperature: {self.temperature} K\n")
+            if not np.isclose(self.temperature, 0.0):
+                occ_pos = np.asarray(
+                    self.integrate_states_in_frequency_range(
+                        freq_min,
+                        freq_max,
+                        self.dos_positive,
+                        self.temperature,
+                        apply_bose_einstein=True,
+                    ),
+                    dtype="double",
+                )
+                occ_neg = np.asarray(
+                    self.integrate_states_in_frequency_range(
+                        freq_min,
+                        freq_max,
+                        self.dos_negative,
+                        self.temperature,
+                        apply_bose_einstein=True,
+                    ),
+                    dtype="double",
+                )
+                f.write(
+                    f"Bose-Einstein Occupied Positive Phonons (phonons/cell): {occ_pos}\n"
+                )
+                f.write(
+                    f"Bose-Einstein Occupied Negative Phonons (phonons/cell): {occ_neg}\n"
+                )
         print(f"Data saved successfully in {filename}")
 
     def _run_smearing_method(self) -> None:
         """Calculate PAM-resolved DOS using the smearing method."""
-        assert self.Jxyz is not None
+        w_pos_c, w_neg_c, c_pos_c, c_neg_c = self._get_channel_coefficients()
         num_axes = 3
-        self.dos_positive = np.zeros(
-            (num_axes, len(self._frequency_points)), dtype="double"
-        )
-        self.dos_negative = np.zeros(
-            (num_axes, len(self._frequency_points)), dtype="double"
-        )
+        n_f = len(self._frequency_points)
+        w_pos = np.zeros((num_axes, n_f), dtype="double")
+        w_neg = np.zeros((num_axes, n_f), dtype="double")
+        c_pos = np.zeros((num_axes, n_f), dtype="double")
+        c_neg = np.zeros((num_axes, n_f), dtype="double")
 
         expanded_weights = self._weights[:, np.newaxis]
         broadcast_weights = np.repeat(
@@ -888,34 +989,34 @@ class PAMDos(Dos):
         )
 
         for axis in range(num_axes):
-            positive_mask = self.Jxyz[axis] > self.threshold
-            positive_freqs = self._frequencies[positive_mask]
-            positive_weights = broadcast_weights[positive_mask] * 1.0
-            self.dos_positive[axis] = self._calculate_dos(
-                positive_freqs, positive_weights
-            )
+            pos_mask = c_pos_c[axis] > 0.0
+            pos_freqs = self._frequencies[pos_mask]
+            pos_bw = broadcast_weights[pos_mask]
+            c_pos[axis] = self._calculate_dos(pos_freqs, pos_bw)
+            w_pos[axis] = self._calculate_dos(pos_freqs, pos_bw * w_pos_c[axis][pos_mask])
 
-            negative_mask = self.Jxyz[axis] < -self.threshold
-            negative_freqs = self._frequencies[negative_mask]
-            negative_weights = broadcast_weights[negative_mask] * 1.0
-            self.dos_negative[axis] = self._calculate_dos(
-                negative_freqs, negative_weights
-            )
+            neg_mask = c_neg_c[axis] > 0.0
+            neg_freqs = self._frequencies[neg_mask]
+            neg_bw = broadcast_weights[neg_mask]
+            c_neg[axis] = self._calculate_dos(neg_freqs, neg_bw)
+            w_neg[axis] = self._calculate_dos(neg_freqs, neg_bw * w_neg_c[axis][neg_mask])
+
+        self._finalize_dos_channels(w_pos, w_neg, c_pos, c_neg)
 
     def _run_tetrahedron_method_dos(self) -> None:
         """Calculate PAM-resolved DOS using the Phonopy v4 tetrahedron accumulator."""
-        assert self.Jxyz is not None
         num_grid_points = int(np.prod(self._mesh_object.mesh_numbers))
         if not np.array_equal(
             self._mesh_object.ir_grid_points, np.arange(num_grid_points)
         ):
             raise RuntimeError("Mesh has to be run with is_mesh_symmetry=False.")
 
-        # Build 6 projection channels [Jx+, Jy+, Jz+, Jx-, Jy-, Jz-]
-        # with shape (1, n_grid, n_band, 6) for a single accumulator pass.
-        pos_coefs = np.where(self.Jxyz > self.threshold, 1.0, 0.0)  # (3, n_q, n_b)
-        neg_coefs = np.where(self.Jxyz < -self.threshold, 1.0, 0.0)  # (3, n_q, n_b)
-        all_coefs = np.concatenate([pos_coefs, neg_coefs], axis=0)  # (6, n_q, n_b)
+        # Build 12 projection channels in a single accumulator pass:
+        # [w_pos(3), w_neg(3), c_pos(3), c_neg(3)] -> shape (1, n_grid, n_band, 12)
+        w_pos_c, w_neg_c, c_pos_c, c_neg_c = self._get_channel_coefficients()
+        all_coefs = np.concatenate(
+            [w_pos_c, w_neg_c, c_pos_c, c_neg_c], axis=0
+        )  # (12, n_q, n_b)
         mode_property = np.ascontiguousarray(
             all_coefs.transpose(1, 2, 0)[None], dtype="double"
         )
@@ -927,10 +1028,11 @@ class PAMDos(Dos):
             sampling_points=self._frequency_points,
             lang=self._lang,
         ).result
-        # res.density shape: (1, n_sampling, 6) -> (6, n_sampling)
+        # res.density shape: (1, n_sampling, 12) -> (12, n_sampling)
         densities = res.density[0].T
-        self.dos_positive = np.ascontiguousarray(densities[:3], dtype="double")
-        self.dos_negative = np.ascontiguousarray(densities[3:], dtype="double")
+        self._finalize_dos_channels(
+            densities[0:3], densities[3:6], densities[6:9], densities[9:12]
+        )
 
     def _calculate_dos(
         self,
@@ -962,50 +1064,185 @@ class PAMDos(Dos):
         xlabel: str | None = None,
         ylabel: str | None = None,
         draw_grid: bool = True,
+        cmap: str = "seismic",
+        lw_range: tuple[float, float] = (0.6, 3.8),
     ) -> None:
-        """Plot PAM-resolved DOS with three subplots (Jx, Jy, Jz)."""
+        """Plot PAM-resolved DOS with three subplots (Jx, Jy, Jz).
+
+        Height represents state density ``g(omega)`` (positive PAM above 0,
+        negative PAM mirrored below 0) with soft translucent fill. Both line
+        color (via a diverging colormap + colorbar) and line width encode the
+        mean angular momentum magnitude per state ``<J_alpha>(omega)``.
+        """
+        import matplotlib as mpl
         import matplotlib.pyplot as plt
+        from matplotlib.collections import LineCollection, PolyCollection
+        from mpl_toolkits.axes_grid1 import make_axes_locatable
 
         if self.dos_positive is None or self.dos_negative is None:
             raise RuntimeError("Run PAM DOS calculation first.")
 
         _xlabel = self._frequency_label if xlabel is None else xlabel
-        _ylabel = "Density of States (DOS)" if ylabel is None else ylabel
+        if ylabel is None:
+            _ylabel = (
+                f"DOS (states / {self._frequency_unit})"
+                if self._frequency_unit
+                else "DOS (states / freq)"
+            )
+        else:
+            _ylabel = ylabel
 
-        pam_labels = ["Jx", "Jy", "Jz"]
-        colors = ["r", "g", "b"]
+        pam_labels = ["x", "y", "z"]
+        cmap_obj = plt.get_cmap(cmap)
+        pos_fill_color = cmap_obj(0.82)
+        neg_fill_color = cmap_obj(0.18)
 
         max_dos = max(
             float(np.max(self.dos_positive)),
             float(np.max(self.dos_negative)),
         )
-        lim = max_dos * 1.1 if max_dos > 1e-12 else 1.0
+        lim = max_dos * 1.12 if max_dos > 1e-12 else 1.0
         if axes is None:
             _, axes = plt.subplots(3, 1, figsize=figsize, sharex=True)
 
+        has_mean = (
+            self.mean_pam_positive is not None and self.mean_pam_negative is not None
+        )
+        mag_ref = 1.0
+        if has_mean:
+            assert self.mean_pam_positive is not None
+            assert self.mean_pam_negative is not None
+            max_mag = max(
+                float(np.max(self.mean_pam_positive)),
+                float(np.max(self.mean_pam_negative)),
+            )
+            mag_ref = max_mag if max_mag > 1e-12 else 1.0
+
+        norm = mpl.colors.Normalize(vmin=-mag_ref, vmax=mag_ref)
+        lw_min, lw_max = lw_range
+        freqs = self._frequency_points
+
         for i, ax in enumerate(axes):
-            ax.plot(
-                self._frequency_points,
-                self.dos_positive[i],
-                color=colors[i],
-                linestyle="-",
-                label=f"{pam_labels[i]} PAM > 0",
-            )
-            ax.plot(
-                self._frequency_points,
-                -self.dos_negative[i],
-                color=colors[i],
-                linestyle="--",
-                label=f"{pam_labels[i]} PAM < 0",
-            )
-            ax.set_title(f"Phonon DOS with {pam_labels[i]} Angular Momentum")
-            ax.set_ylabel(_ylabel)
+            pos_dos = self.dos_positive[i]
+            neg_dos = self.dos_negative[i]
+
+            if has_mean:
+                assert self.mean_pam_positive is not None
+                assert self.mean_pam_negative is not None
+
+                mag_pos = 0.5 * (
+                    self.mean_pam_positive[i][:-1] + self.mean_pam_positive[i][1:]
+                )
+                mag_neg = 0.5 * (
+                    self.mean_pam_negative[i][:-1] + self.mean_pam_negative[i][1:]
+                )
+                frac_pos = np.clip(mag_pos / mag_ref, 0.0, 1.0)
+                frac_neg = np.clip(mag_neg / mag_ref, 0.0, 1.0)
+
+                # Spatially varying translucent fill: color & alpha coupled to <|J_alpha|>
+                n_seg = len(freqs) - 1
+                verts_pos = np.zeros((n_seg, 4, 2), dtype="double")
+                verts_pos[:, 0, 0] = freqs[:-1]
+                verts_pos[:, 1, 0] = freqs[:-1]
+                verts_pos[:, 1, 1] = pos_dos[:-1]
+                verts_pos[:, 2, 0] = freqs[1:]
+                verts_pos[:, 2, 1] = pos_dos[1:]
+                verts_pos[:, 3, 0] = freqs[1:]
+
+                rgba_pos = cmap_obj(norm(mag_pos)).copy()
+                rgba_pos[:, 3] = 0.06 + 0.54 * frac_pos
+                ax.add_collection(
+                    PolyCollection(
+                        verts_pos,
+                        facecolors=rgba_pos,
+                        edgecolors="none",
+                        antialiased=False,
+                        zorder=1,
+                    )
+                )
+
+                verts_neg = np.zeros((n_seg, 4, 2), dtype="double")
+                verts_neg[:, 0, 0] = freqs[:-1]
+                verts_neg[:, 1, 0] = freqs[:-1]
+                verts_neg[:, 1, 1] = -neg_dos[:-1]
+                verts_neg[:, 2, 0] = freqs[1:]
+                verts_neg[:, 2, 1] = -neg_dos[1:]
+                verts_neg[:, 3, 0] = freqs[1:]
+
+                rgba_neg = cmap_obj(norm(-mag_neg)).copy()
+                rgba_neg[:, 3] = 0.06 + 0.54 * frac_neg
+                ax.add_collection(
+                    PolyCollection(
+                        verts_neg,
+                        facecolors=rgba_neg,
+                        edgecolors="none",
+                        antialiased=False,
+                        zorder=1,
+                    )
+                )
+
+                # Subtle outline so low-PAM regions remain legible on white background
+                ax.plot(freqs, pos_dos, color=pos_fill_color, lw=0.4, alpha=0.35, zorder=2)
+                ax.plot(freqs, -neg_dos, color=neg_fill_color, lw=0.4, alpha=0.35, zorder=2)
+
+                # Positive half outline: color & thickness driven by +<|J_alpha|>
+                pts_pos = np.column_stack([freqs, pos_dos]).reshape(-1, 1, 2)
+                segs_pos = np.concatenate([pts_pos[:-1], pts_pos[1:]], axis=1)
+                lws_pos = lw_min + (lw_max - lw_min) * frac_pos
+                lc_pos = LineCollection(
+                    segs_pos,
+                    colors=cmap_obj(norm(mag_pos)),
+                    linewidths=lws_pos,
+                    capstyle="round",
+                    joinstyle="round",
+                    zorder=3,
+                )
+                ax.add_collection(lc_pos)
+
+                # Negative half outline: color & thickness driven by -<|J_alpha|>
+                pts_neg = np.column_stack([freqs, -neg_dos]).reshape(-1, 1, 2)
+                segs_neg = np.concatenate([pts_neg[:-1], pts_neg[1:]], axis=1)
+                lws_neg = lw_min + (lw_max - lw_min) * frac_neg
+                lc_neg = LineCollection(
+                    segs_neg,
+                    colors=cmap_obj(norm(-mag_neg)),
+                    linewidths=lws_neg,
+                    capstyle="round",
+                    joinstyle="round",
+                    zorder=3,
+                )
+                ax.add_collection(lc_neg)
+            else:
+                ax.fill_between(
+                    freqs, 0.0, pos_dos, color=pos_fill_color, alpha=0.25, linewidth=0
+                )
+                ax.fill_between(
+                    freqs, 0.0, -neg_dos, color=neg_fill_color, alpha=0.25, linewidth=0
+                )
+                ax.plot(freqs, pos_dos, color=pos_fill_color, lw=1.6)
+                ax.plot(freqs, -neg_dos, color=neg_fill_color, lw=1.6)
+
+            ax.axhline(0.0, color="k", linewidth=0.8)
+            ax.set_xlim(float(freqs.min()), float(freqs.max()))
             ax.set_ylim(-lim, lim)
-            ax.legend(loc="upper right")
+            ax.set_ylabel(_ylabel)
+            ax.set_title(
+                rf"PAM-Resolved Phonon DOS — $J_{pam_labels[i]}$ ($|l| > {self.threshold:g}$)"
+            )
             if draw_grid:
-                ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.7)
+                ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.5)
+
+            # Diverging colorbar showing mean <J_alpha>/hbar (replaces thickness legend)
+            s_m = mpl.cm.ScalarMappable(cmap=cmap_obj, norm=norm)
+            s_m.set_array([])
+            divider = make_axes_locatable(ax)
+            cax = divider.append_axes("right", size="2%", pad=0.06)
+            cbar = plt.colorbar(s_m, cax=cax)
+            cbar.set_label(rf"$\langle J_{pam_labels[i]} \rangle\,/\,\hbar$")
+            cbar.ax.tick_params(labelsize="small")
 
         axes[-1].set_xlabel(_xlabel)
+        plt.sca(axes[-1])
 
     def write_pam_dos(self, filename: str | os.PathLike = "pam_dos.dat") -> None:
         """Write PAM-resolved DOS to a text file."""
@@ -1019,6 +1256,9 @@ class PAMDos(Dos):
         )
         with open(filename, "w") as fp:
             fp.write(f"# {freq_header}\tJx+\tJx-\tJy+\tJy-\tJz+\tJz-\n")
+            fp.write(
+                f"# Threshold: |l_alpha| > {self.threshold}, Temperature: {self.temperature} K\n"
+            )
             for i, freq in enumerate(self._frequency_points):
                 line = f"{freq:.10f}"
                 for axis in range(3):

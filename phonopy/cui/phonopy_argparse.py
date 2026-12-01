@@ -1038,7 +1038,7 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
         dest="pam_threshold",
         type=float,
         default=None,
-        help="Minimum |J| threshold for PAM-resolved DOS (default: 1e-5)",
+        help="Minimum |l_alpha| chirality threshold for PAM-resolved DOS (default: 1e-5)",
     )
     parser.add_argument(
         "--pam-species",

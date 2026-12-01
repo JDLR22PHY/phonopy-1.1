@@ -9,12 +9,14 @@
 - Ported `PAMDos` tetrahedron integration to Phonopy v4's `TetrahedronDOSAccumulator` (single-pass Rust/Python support)
 
 ### Added
+- Enhanced `PAMDos` plotting with mirrored translucent fills and per-frequency line width + diverging colormap/colorbar encoding mean angular momentum $\langle J_\alpha \rangle / \hbar$ per state, while classifying states cleanly by intrinsic chirality $|l_\alpha| > \text{threshold}$
 - Added atomic-species-resolved PAM decomposition along bands (`--pam-bands --pam-species` and `--pam-select-species`), generating per-species data (`pam_data_<species>.txt`) and separate plots (`pam_<species>.png`) with exact sum rule $\sum_s J_\alpha^{(s)} = J_\alpha^{\mathrm{total}}$ including in degenerate subspaces
 - Integrated atomic-species-projected band structure directly into Phonopy (`phonopy/phonon/species_bands.py`, `Phonopy` API, and CLI flags `--species-bands`, `--species-method {mixed,scatter}`, `--species-colors`) with built-in VESTA colors, `species_bands_data.txt` export, and automatic frequency unit/label handling
 - Recorded `frequency_unit_conversion_factor` in `band.yaml` metadata so downstream PAM and plotting scripts automatically detect and convert frequency units
 - Added `--factor`, `--frequency-unit`, `--ylabel`, `--fmin`, and `--fmax` CLI options to `Postprocessing_scripts/plot_phonon_dispersion_color.py`
 
 ### Fixed
+- Excluded near-zero translational/imaginary modes (`freqs_thz <= cutoff_frequency`, default `1e-3` THz) from the Bose–Einstein thermal divergence at $T > 0$ in `phonon_angular_momentum`, `phonon_angular_momentum_by_species`, and `PAMDos.integrate_states_in_frequency_range`
 - Removed duplicate factor of 2 in `phonon_angular_momentum` so $l_\alpha = \epsilon^\dagger M_\alpha \epsilon \in [-1, 1]$ and $J_\alpha = l_\alpha (n_{\mathrm{Bose}} + 1/2)$ in units of $\hbar$ (Zhang & Niu, PRL 112, 085503, 2014)
 - Added gauge-invariant diagonalization of $M_\alpha$ within degenerate frequency subspaces in `phonon_angular_momentum` (`degeneracy_tolerance=1e-4` THz by default)
 - Fixed `Mesh.eigenvectors` transposition before passing to `phonon_angular_momentum` in `PAMDos`

@@ -638,3 +638,68 @@ def test_cui_pam_bands_by_species_end_to_end():
             plt.close("all")
         finally:
             os.chdir(original_cwd)
+
+
+@pytest.mark.parametrize("use_tetrahedron_method", [True, False])
+def test_pam_dos_threshold_mean_pam_and_plot(
+    ph_nacl_nofcsym: Phonopy,
+    use_tetrahedron_method: bool,
+    tmp_path: pathlib.Path,
+):
+    """Verify state counting on |l_alpha| > threshold, mean_pam, and colormap/linewidth plot."""
+    sigma = None if use_tetrahedron_method else 0.25
+    ph_nacl_nofcsym.run_mesh([5, 5, 5], is_mesh_symmetry=False, with_eigenvectors=True)
+
+    # State-count DOS uses intrinsic l_alpha > threshold, so T=0 and T=300 give IDENTICAL DOS,
+    # while mean_pam reflects the thermal J_alpha(T) magnitude per state.
+    c_t0 = ph_nacl_nofcsym.run_pam_dos(
+        sigma=sigma,
+        use_tetrahedron_method=use_tetrahedron_method,
+        temperature=0.0,
+        threshold=0.05,
+    )
+    c_t300 = ph_nacl_nofcsym.run_pam_dos(
+        sigma=sigma,
+        use_tetrahedron_method=use_tetrahedron_method,
+        temperature=300.0,
+        threshold=0.05,
+    )
+    assert c_t0.dos_positive is not None and c_t300.dos_positive is not None
+    assert c_t0.dos_negative is not None and c_t300.dos_negative is not None
+    assert c_t0.mean_pam_positive is not None and c_t300.mean_pam_positive is not None
+    np.testing.assert_allclose(c_t0.dos_positive, c_t300.dos_positive, atol=1e-12)
+    np.testing.assert_allclose(c_t0.dos_negative, c_t300.dos_negative, atol=1e-12)
+    assert np.all(np.isfinite(c_t0.mean_pam_positive))
+    assert np.all(np.isfinite(c_t300.mean_pam_positive))
+
+    # Higher threshold reduces or maintains counted states
+    trapezoid = getattr(np, "trapezoid", None) or np.trapz
+    c_high = ph_nacl_nofcsym.run_pam_dos(
+        sigma=sigma,
+        use_tetrahedron_method=use_tetrahedron_method,
+        temperature=0.0,
+        threshold=0.3,
+    )
+    assert c_high.dos_positive is not None
+    assert np.all(
+        trapezoid(c_high.dos_positive, c_high.frequency_points, axis=-1)
+        <= trapezoid(c_t0.dos_positive, c_t0.frequency_points, axis=-1) + 1e-6
+    )
+
+    # Plot creates 3 main axes + 3 colorbar axes (no thickness legend)
+    plt_mod = ph_nacl_nofcsym.plot_pam_dos(pam_cmap="coolwarm")
+    fig = plt_mod.gcf()
+    assert len(fig.axes) == 6  # 3 DOS panels + 3 colorbars
+    assert fig.axes[0].get_legend() is None
+    plt.close("all")
+
+    # Check metadata written to pam_dos.dat and int_pamdos_results.dat
+    dat_file = tmp_path / "pam_dos.dat"
+    c_t300.write_pam_dos(str(dat_file))
+    assert "Threshold:" in "\n".join(dat_file.read_text().splitlines()[:3])
+
+    int_file = tmp_path / "int_pamdos_results.dat"
+    c_t300.save_integration_results(str(int_file))
+    int_txt = int_file.read_text()
+    assert "states/cell" in int_txt
+    assert "Bose-Einstein Occupied" in int_txt

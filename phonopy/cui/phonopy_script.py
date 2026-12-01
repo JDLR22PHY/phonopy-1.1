@@ -1560,7 +1560,7 @@ def _run_pam_dos(
         else:
             plot.show()
     elif plot_conf["plot_graph"]:
-        plot = phonon.plot_pam_dos()
+        plot = phonon.plot_pam_dos(pam_cmap=settings.pam_cmap)
         if plot_conf["save_graph"]:
             plot.savefig("pam_dos.pdf")
             if log_level:

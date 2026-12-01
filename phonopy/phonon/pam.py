@@ -136,6 +136,7 @@ def phonon_angular_momentum(
     temp: float = 0.0,
     freq_to_THz: float = 1.0,
     degeneracy_tolerance: float | None = DEFAULT_CUTOFF,
+    cutoff_frequency: float = 1e-3,
 ) -> np.ndarray:
     """Calculate phonon angular momentum (PAM) in units of ℏ.
 
@@ -185,11 +186,13 @@ def phonon_angular_momentum(
     freqs_thz = freq_arr * freq_to_THz
 
     # Handle temperature effects with numerically stable Bose-Einstein factor.
+    # Exclude zero/translational (|freq| <= cutoff_frequency in THz) and
+    # imaginary modes from the thermal 1/(exp(x)-1) divergence at T > 0.
     if np.isclose(temp, 0.0):
         nbose: float | np.ndarray = 0.5
     else:
+        positive = freqs_thz > cutoff_frequency
         freq_ev = freqs_thz * thz_to_ev
-        positive = freq_ev > 1e-12
         x = np.clip(np.where(positive, freq_ev / (kb * temp), 1.0), 1e-12, 700.0)
         nbose = np.where(positive, 0.5 + np.exp(-x) / (-np.expm1(-x)), 0.5)
 
@@ -254,6 +257,7 @@ def phonon_angular_momentum_by_species(
     temp: float = 0.0,
     freq_to_THz: float = 1.0,
     degeneracy_tolerance: float | None = DEFAULT_CUTOFF,
+    cutoff_frequency: float = 1e-3,
 ) -> tuple[np.ndarray, list[str], dict[str, np.ndarray]]:
     """Calculate total and atomic-species-resolved phonon angular momentum (PAM).
 
@@ -317,8 +321,8 @@ def phonon_angular_momentum_by_species(
     if np.isclose(temp, 0.0):
         nbose: float | np.ndarray = 0.5
     else:
+        positive = freqs_thz > cutoff_frequency
         freq_ev = freqs_thz * thz_to_ev
-        positive = freq_ev > 1e-12
         x = np.clip(np.where(positive, freq_ev / (kb * temp), 1.0), 1e-12, 700.0)
         nbose = np.where(positive, 0.5 + np.exp(-x) / (-np.expm1(-x)), 0.5)
 
