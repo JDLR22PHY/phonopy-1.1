@@ -787,6 +787,224 @@ def write_pam_data(
             f.write("\n")
 
 
+def _plot_pam_component(
+    ax: Any,
+    distances: np.ndarray,
+    frequencies: np.ndarray,
+    pam_comp: np.ndarray,
+    segment_nqpoint,
+    bands_to_plot,
+    plt_type: str,
+    cmap: str,
+    norm: Any,
+    s_m: Any,
+    freq_tol: float | None = None,
+    pam_eps: float = 1e-3,
+) -> None:
+    """Render one PAM Cartesian component on a band-structure Axes.
+
+    At degenerate q-points where modes carry opposite-sign PAM (e.g. a chiral
+    doublet ``-J`` and ``+J``), renders the negative contribution as an outer
+    halo (blue in standard diverging colormaps) and the positive contribution
+    as an inner core (red), preserving both signs, both magnitudes, and the
+    degeneracy on the same colormap scale without cancelling them to zero.
+    """
+    from matplotlib.collections import LineCollection
+
+    bands_arr = np.asarray(list(bands_to_plot), dtype=int)
+    nqpts, nbnds = frequencies.shape
+
+    # 1. Gray dispersion backbone
+    line_width = 2.0 if plt_type == "colormap" else 0.5
+    for band in bands_arr:
+        start = 0
+        for nseg in segment_nqpoint:
+            x = distances[start : start + nseg]
+            y = frequencies[start : start + nseg, band]
+            ax.plot(x, y, lw=line_width, color="gray", zorder=1)
+            start += nseg
+
+    # 2. Detect degenerate groups with opposite-sign PAM
+    deg_mask = np.zeros((nqpts, nbnds), dtype=bool)
+    deg_points: list[tuple[int, int, float, float, float]] = []
+    deg_by_qb: dict[tuple[int, int], tuple[int, float, float, float]] = {}
+
+    if len(bands_arr) > 1 and freq_tol is not None and freq_tol > 0.0:
+        sub_freqs = frequencies[:, bands_arr]
+        sorted_sub = np.sort(sub_freqs, axis=1)
+        cand_qs = np.flatnonzero(
+            np.any(np.diff(sorted_sub, axis=1) < freq_tol, axis=1)
+        )
+        grp_id = 0
+        for q_idx in cand_qs:
+            for local_grp in degenerate_sets(sub_freqs[q_idx], cutoff=freq_tol):
+                if len(local_grp) <= 1:
+                    continue
+                grp_bands = bands_arr[local_grp]
+                vals = pam_comp[q_idx, grp_bands]
+                j_pos = float(np.max(vals))
+                j_neg = float(np.min(vals))
+                if j_pos > pam_eps and j_neg < -pam_eps:
+                    f_mean = float(np.mean(frequencies[q_idx, grp_bands]))
+                    deg_mask[q_idx, grp_bands] = True
+                    deg_points.append((grp_id, int(q_idx), f_mean, j_pos, j_neg))
+                    if plt_type == "colormap":
+                        for b in grp_bands:
+                            deg_by_qb[(int(q_idx), int(b))] = (
+                                grp_id,
+                                f_mean,
+                                j_pos,
+                                j_neg,
+                            )
+                    grp_id += 1
+
+    def _draw_deg_scatter(pts: list[tuple[int, int, float, float, float]]) -> None:
+        if not pts:
+            return
+        x_deg = np.array([distances[p[1]] for p in pts], dtype=float)
+        y_deg = np.array([p[2] for p in pts], dtype=float)
+        jp = np.array([p[3] for p in pts], dtype=float)
+        jn = np.array([p[4] for p in pts], dtype=float)
+        order = np.argsort(np.maximum(jp, -jn))
+        x_deg = x_deg[order]
+        y_deg = y_deg[order]
+        jp = jp[order]
+        jn = jn[order]
+
+        # Additive area rule: visible positive core area = 16*|J+|,
+        # visible negative halo ring area = 32*|J-| (radius ratio sqrt(3) for |J+|=|J-|).
+        s_core = 16.0 * np.abs(jp)
+        s_halo = s_core + 32.0 * np.abs(jn)
+
+        # Draw all halos before all cores so continuous degenerate branches form
+        # an unbroken red core flanked by an unbroken blue halo.
+        ax.scatter(
+            x_deg,
+            y_deg,
+            s=s_halo,
+            c=jn,
+            cmap=cmap,
+            norm=norm,
+            edgecolors="none",
+            zorder=4,
+        )
+        ax.scatter(
+            x_deg,
+            y_deg,
+            s=s_core,
+            c=jp,
+            cmap=cmap,
+            norm=norm,
+            edgecolors="none",
+            zorder=5,
+        )
+
+    if plt_type == "scatter":
+        # Non-degenerate (or same-sign) modes sorted by |J| ascending so strong
+        # chiral modes are never hidden beneath weak/zero modes.
+        sub_mask = ~deg_mask[:, bands_arr]
+        sub_pam = pam_comp[:, bands_arr]
+        nz_mask = sub_mask & (np.abs(sub_pam) > 1e-6)
+        q_idx_arr, b_pos_arr = np.nonzero(nz_mask)
+        if q_idx_arr.size > 0:
+            b_idx_arr = bands_arr[b_pos_arr]
+            x_reg = distances[q_idx_arr]
+            y_reg = frequencies[q_idx_arr, b_idx_arr]
+            j_reg = pam_comp[q_idx_arr, b_idx_arr]
+            order = np.argsort(np.abs(j_reg))
+            ax.scatter(
+                x_reg[order],
+                y_reg[order],
+                s=np.abs(j_reg[order]) * 20.0,
+                c=j_reg[order],
+                cmap=cmap,
+                norm=norm,
+                edgecolors="none",
+                zorder=3,
+            )
+        _draw_deg_scatter(deg_points)
+
+    elif plt_type == "colormap":
+        deg_halo_segs: list[list[list[float]]] = []
+        deg_halo_vals: list[float] = []
+        deg_core_segs: list[list[list[float]]] = []
+        deg_core_vals: list[float] = []
+        emitted_deg_pairs: set[tuple[int, int]] = set()
+        covered_grp_ids: set[int] = set()
+
+        for band in bands_arr:
+            start = 0
+            for nseg in segment_nqpoint:
+                reg_segs: list[list[list[float]]] = []
+                reg_vals: list[float] = []
+                for k in range(nseg - 1):
+                    q0 = start + k
+                    q1 = start + k + 1
+                    d0 = deg_by_qb.get((q0, int(band)))
+                    d1 = deg_by_qb.get((q1, int(band)))
+                    if d0 is not None and d1 is not None:
+                        pair_key = (d0[0], d1[0])
+                        if pair_key not in emitted_deg_pairs:
+                            emitted_deg_pairs.add(pair_key)
+                            covered_grp_ids.add(d0[0])
+                            covered_grp_ids.add(d1[0])
+                            seg = [[distances[q0], d0[1]], [distances[q1], d1[1]]]
+                            deg_halo_segs.append(seg)
+                            deg_halo_vals.append(0.5 * (d0[3] + d1[3]))
+                            deg_core_segs.append(seg)
+                            deg_core_vals.append(0.5 * (d0[2] + d1[2]))
+                    else:
+                        reg_segs.append(
+                            [
+                                [distances[q0], frequencies[q0, band]],
+                                [distances[q1], frequencies[q1, band]],
+                            ]
+                        )
+                        reg_vals.append(
+                            0.5 * (pam_comp[q0, band] + pam_comp[q1, band])
+                        )
+
+                if reg_segs:
+                    lc = LineCollection(
+                        reg_segs,
+                        colors=[s_m.to_rgba(ww) for ww in reg_vals],
+                        linewidths=2.0,
+                        alpha=0.8,
+                        zorder=2,
+                    )
+                    ax.add_collection(lc)
+                start += nseg
+
+        if deg_halo_segs:
+            jn_arr = np.abs(np.asarray(deg_halo_vals, dtype=float))
+            jp_arr = np.abs(np.asarray(deg_core_vals, dtype=float))
+            lw_halo = 2.0 + 2.6 * np.clip(jn_arr, 0.0, 1.0)
+            lw_core = 1.0 + 1.0 * np.clip(jp_arr, 0.0, 1.0)
+            lc_halo = LineCollection(
+                deg_halo_segs,
+                colors=[s_m.to_rgba(ww) for ww in deg_halo_vals],
+                linewidths=lw_halo,
+                capstyle="round",
+                joinstyle="round",
+                zorder=4,
+            )
+            lc_core = LineCollection(
+                deg_core_segs,
+                colors=[s_m.to_rgba(ww) for ww in deg_core_vals],
+                linewidths=lw_core,
+                capstyle="round",
+                joinstyle="round",
+                zorder=5,
+            )
+            ax.add_collection(lc_halo)
+            ax.add_collection(lc_core)
+
+        # Isolated point degeneracies (e.g. at Gamma, A, K, H) that are not
+        # part of a continuous degenerate segment.
+        isolated_pts = [p for p in deg_points if p[0] not in covered_grp_ids]
+        _draw_deg_scatter(isolated_pts)
+
+
 def plot_pam_bands_from_data(
     Jxyz: np.ndarray,
     distances: np.ndarray,
@@ -803,6 +1021,7 @@ def plot_pam_bands_from_data(
     unit_conversion_factor: float | None = None,
     calculator: str | None = None,
     species: str | None = None,
+    degeneracy_tolerance: float | None = 1e-3,
 ):
     """Plot phonon angular momentum (PAM) projection on band structure.
 
@@ -839,6 +1058,11 @@ def plot_pam_bands_from_data(
         y-axis label.
     calculator : str, optional
         Calculator interface name used when resolving ``unit_conversion_factor``.
+    degeneracy_tolerance : float or None, optional
+        Frequency difference threshold in THz below which overlapping modes
+        carrying opposite-sign PAM are rendered with a positive inner core and
+        negative outer halo (default: ``1e-3`` THz). Set to ``None`` or ``0``
+        to disable.
 
     Returns
     -------
@@ -848,7 +1072,6 @@ def plot_pam_bands_from_data(
     """
     import matplotlib as mpl
     import matplotlib.pyplot as plt
-    from matplotlib.collections import LineCollection
 
     dir_to_idx = {"x": 0, "y": 1, "z": 2}
     if direction not in dir_to_idx:
@@ -863,43 +1086,33 @@ def plot_pam_bands_from_data(
     else:
         fig = ax.figure
 
+    _, inferred_ylabel, to_thz = resolve_frequency_unit(
+        unit_conversion_factor=unit_conversion_factor,
+        calculator=calculator,
+    )
+    freq_tol = (
+        float(degeneracy_tolerance) / to_thz
+        if degeneracy_tolerance is not None and degeneracy_tolerance > 0.0
+        else None
+    )
+
     norm = mpl.colors.Normalize(vmin=-1, vmax=1)
     s_m = mpl.cm.ScalarMappable(cmap=cmap, norm=norm)
     s_m.set_array([])
 
-    for band in range(frequencies.shape[1]):
-        start = 0
-        for nseg in segment_nqpoint:
-            x = distances[start : start + nseg]
-            y = frequencies[start : start + nseg, band]
-            z = Jxyz[comp, start : start + nseg, band]
-
-            line_width = 2.0 if plt_type == "colormap" else 0.5
-            ax.plot(x, y, lw=line_width, color="gray")
-
-            if plt_type == "colormap":
-                points = np.array([x, y]).T.reshape(-1, 1, 2)
-                segments = np.concatenate([points[:-1], points[1:]], axis=1)
-                lc = LineCollection(
-                    segments,
-                    colors=[s_m.to_rgba(ww) for ww in (z[1:] + z[:-1]) / 2.0],
-                )
-                lc.set_linewidth(2.0)
-                lc.set_alpha(0.8)
-                ax.add_collection(lc)
-
-            start += nseg
-
-    if plt_type == "scatter":
-        for band in range(frequencies.shape[1]):
-            ax.scatter(
-                distances,
-                frequencies[:, band],
-                s=np.abs(Jxyz[comp, :, band]) * 20,
-                c=Jxyz[comp, :, band],
-                cmap=cmap,
-                norm=norm,
-            )
+    _plot_pam_component(
+        ax=ax,
+        distances=distances,
+        frequencies=frequencies,
+        pam_comp=Jxyz[comp],
+        segment_nqpoint=segment_nqpoint,
+        bands_to_plot=range(frequencies.shape[1]),
+        plt_type=plt_type,
+        cmap=cmap,
+        norm=norm,
+        s_m=s_m,
+        freq_tol=freq_tol,
+    )
 
     for bnd in np.cumsum(segment_nqpoint)[:-1]:
         ax.axvline(x=distances[int(bnd)], ls="--", color="gray", alpha=0.8, lw=0.5)
@@ -914,10 +1127,7 @@ def plot_pam_bands_from_data(
         ax.set_xticklabels(labels)
 
     if ylabel is None:
-        _, ylabel, _ = resolve_frequency_unit(
-            unit_conversion_factor=unit_conversion_factor,
-            calculator=calculator,
-        )
+        ylabel = inferred_ylabel
     ax.set_ylabel(ylabel)
     if species is not None:
         ax.set_title(f"J{direction} ({species}) Band Structure")
@@ -947,6 +1157,7 @@ def plot_pam_data(
     species: str | None = None,
     fmin: float | None = None,
     fmax: float | None = None,
+    degeneracy_tolerance: float | None = 1e-3,
 ):
     """Plot phonon angular momentum (PAM) along the phonon dispersion.
 
@@ -987,6 +1198,11 @@ def plot_pam_data(
         y-axis label.
     calculator : str, optional
         Calculator interface name used when resolving ``unit_conversion_factor``.
+    degeneracy_tolerance : float or None, optional
+        Frequency difference threshold in THz below which overlapping modes
+        carrying opposite-sign PAM are rendered with a positive inner core and
+        negative outer halo (default: ``1e-3`` THz). Set to ``None`` or ``0``
+        to disable.
 
     Returns
     -------
@@ -996,14 +1212,19 @@ def plot_pam_data(
     """
     import matplotlib as mpl
     import matplotlib.pyplot as plt
-    from matplotlib.collections import LineCollection
     from mpl_toolkits.axes_grid1 import make_axes_locatable
 
+    _, inferred_ylabel, to_thz = resolve_frequency_unit(
+        unit_conversion_factor=unit_conversion_factor,
+        calculator=calculator,
+    )
     if ylabel is None:
-        _, ylabel, _ = resolve_frequency_unit(
-            unit_conversion_factor=unit_conversion_factor,
-            calculator=calculator,
-        )
+        ylabel = inferred_ylabel
+    freq_tol = (
+        float(degeneracy_tolerance) / to_thz
+        if degeneracy_tolerance is not None and degeneracy_tolerance > 0.0
+        else None
+    )
 
     nsub = 3 if direction == "a" else 1
     if figsize is None:
@@ -1033,39 +1254,19 @@ def plot_pam_data(
         s_m = mpl.cm.ScalarMappable(cmap=cmap, norm=norm)
         s_m.set_array([Jxyz[comp]])
 
-        for band in bands_to_plot:
-            start = 0
-            for nseg in segment_nqpoint:
-                x = distances[start : start + nseg]
-                y = frequencies[start : start + nseg, band]
-                z = Jxyz[comp, start : start + nseg, band]
-
-                line_width = 2.0 if plt_type == "colormap" else 0.5
-                ax_cur.plot(x, y, lw=line_width, color="gray")
-
-                if plt_type == "colormap":
-                    points = np.array([x, y]).T.reshape(-1, 1, 2)
-                    segments = np.concatenate([points[:-1], points[1:]], axis=1)
-                    lc = LineCollection(
-                        segments,
-                        colors=[s_m.to_rgba(ww) for ww in (z[1:] + z[:-1]) / 2.0],
-                    )
-                    lc.set_linewidth(2.0)
-                    lc.set_alpha(0.8)
-                    ax_cur.add_collection(lc)
-
-                start += nseg
-
-        if plt_type == "scatter":
-            for band in bands_to_plot:
-                ax_cur.scatter(
-                    distances,
-                    frequencies[:, band],
-                    s=np.abs(Jxyz[comp, :, band]) * 20,
-                    c=Jxyz[comp, :, band],
-                    cmap=cmap,
-                    norm=norm,
-                )
+        _plot_pam_component(
+            ax=ax_cur,
+            distances=distances,
+            frequencies=frequencies,
+            pam_comp=Jxyz[comp],
+            segment_nqpoint=segment_nqpoint,
+            bands_to_plot=bands_to_plot,
+            plt_type=plt_type,
+            cmap=cmap,
+            norm=norm,
+            s_m=s_m,
+            freq_tol=freq_tol,
+        )
 
         for bnd in np.cumsum(segment_nqpoint)[:-1]:
             ax_cur.axvline(

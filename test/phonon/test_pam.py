@@ -703,3 +703,111 @@ def test_pam_dos_threshold_mean_pam_and_plot(
     int_txt = int_file.read_text()
     assert "states/cell" in int_txt
     assert "Bose-Einstein Occupied" in int_txt
+
+
+def test_plot_pam_degenerate_core_halo_rendering():
+    """Opposite-sign degenerate modes render as negative outer halo + positive inner core."""
+    from matplotlib.collections import LineCollection, PathCollection
+
+    from phonopy.phonon.pam import plot_pam_bands_from_data, plot_pam_data
+
+    # 5 q-points, 3 bands:
+    # - q=0: isolated symmetric doublet (bands 0,1 at f=5.0 THz with Jz=[-0.5, +0.5])
+    # - q=1: non-degenerate (bands split)
+    # - q=2,3,4: continuous degenerate branch (bands 0,1 at f=6.0 THz with Jz=[-0.2, +0.6])
+    # - band 2: non-degenerate at f=10.0 THz with Jz=+0.4 everywhere
+    distances = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+    frequencies = np.array(
+        [
+            [5.0, 5.0, 10.0],
+            [4.5, 5.5, 10.0],
+            [6.0, 6.0, 10.0],
+            [6.0, 6.0, 10.0],
+            [6.0, 6.0, 10.0],
+        ],
+        dtype=float,
+    )
+    Jxyz = np.zeros((3, 5, 3), dtype=float)
+    Jxyz[2, 0, :] = [-0.5, 0.5, 0.4]
+    Jxyz[2, 1, :] = [-0.3, 0.3, 0.4]
+    Jxyz[2, 2:, 0] = -0.2
+    Jxyz[2, 2:, 1] = 0.6
+    Jxyz[2, 2:, 2] = 0.4
+
+    # 1. Scatter mode via plot_pam_bands_from_data
+    fig, ax, _ = plot_pam_bands_from_data(
+        Jxyz,
+        distances,
+        frequencies,
+        segment_nqpoint=[5],
+        labels=["G", "A"],
+        direction="z",
+        plt_type="scatter",
+        cmap="coolwarm",
+    )
+    scatters = [c for c in ax.collections if isinstance(c, PathCollection)]
+    by_zorder = {c.get_zorder(): c for c in scatters}
+    assert {3, 4, 5}.issubset(by_zorder.keys())
+
+    # 4 degenerate q-points (q=0, 2, 3, 4) -> 4 halos (zorder=4) and 4 cores (zorder=5)
+    halo_col = by_zorder[4]
+    core_col = by_zorder[5]
+    assert len(halo_col.get_offsets()) == 4
+    assert len(core_col.get_offsets()) == 4
+    assert np.all(halo_col.get_array() < 0.0)
+    assert np.all(core_col.get_array() > 0.0)
+    assert np.all(halo_col.get_sizes() > core_col.get_sizes())
+    np.testing.assert_allclose(
+        halo_col.get_offsets(), core_col.get_offsets(), atol=1e-12
+    )
+    # Regular points: 5 points on band 2 + 2 split points at q=1 = 7
+    assert len(by_zorder[3].get_offsets()) == 7
+    plt.close(fig)
+
+    # 2. Colormap mode via plot_pam_data
+    fig_cm = plot_pam_data(
+        distances,
+        frequencies,
+        Jxyz,
+        segment_nqpoint=[5],
+        labels=["G", "A"],
+        direction="z",
+        plt_type="colormap",
+        cmap="coolwarm",
+    )
+    ax_cm = fig_cm.axes[0]
+    lcs = [c for c in ax_cm.collections if isinstance(c, LineCollection)]
+    lc_by_z = {c.get_zorder(): c for c in lcs}
+    assert 4 in lc_by_z and 5 in lc_by_z
+    # Continuous degenerate branch covers segments (2->3) and (3->4)
+    assert len(lc_by_z[4].get_segments()) == 2
+    assert len(lc_by_z[5].get_segments()) == 2
+    assert np.all(lc_by_z[4].get_linewidths() > lc_by_z[5].get_linewidths())
+    # Isolated degenerate point at q=0 gets halo+core scatter markers
+    cm_scatters = {
+        c.get_zorder(): c
+        for c in ax_cm.collections
+        if isinstance(c, PathCollection)
+    }
+    assert 4 in cm_scatters and 5 in cm_scatters
+    assert len(cm_scatters[4].get_offsets()) == 1
+    assert len(cm_scatters[5].get_offsets()) == 1
+    plt.close(fig_cm)
+
+    # 3. Disabling degeneracy_tolerance removes halo+core collections
+    fig_off, ax_off, _ = plot_pam_bands_from_data(
+        Jxyz,
+        distances,
+        frequencies,
+        segment_nqpoint=[5],
+        direction="z",
+        plt_type="scatter",
+        degeneracy_tolerance=None,
+    )
+    off_zorders = {
+        c.get_zorder()
+        for c in ax_off.collections
+        if isinstance(c, PathCollection)
+    }
+    assert off_zorders == {3}
+    plt.close(fig_off)
