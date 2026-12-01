@@ -1,19 +1,22 @@
 # Changelog
 
-## [4.12.0-pam] - 2026-11-30
+## [4.12.0-pam] - 2026-12-01
 
 ### Changed
 - Upgraded repository base from Phonopy `v2.28.0` to Phonopy `v4.12.0` (pure-Python packaging with Rust `phonors` backend and `symfc>=1.8`)
-- Replaced hardcoded frequency labels (`cm⁻¹` / `THz`) across PAM bands, PAMDOS, integration outputs, and `Postprocessing_scripts/plot_phonon_dispersion_color.py` with automatic frequency unit detection and conversion matching Phonopy's `--factor` / `unit_conversion_factor` (supporting THz, cm⁻¹, meV, eV, and custom factors, plus explicit `xlabel`/`ylabel` overrides)
+- Replaced hardcoded frequency labels (`cm⁻¹` / `THz`) across PAM bands, PAMDOS, species bands, and integration outputs with automatic frequency unit detection and conversion matching Phonopy's `--factor` / `unit_conversion_factor` (supporting THz, cm⁻¹, meV, eV, and custom factors, plus explicit `xlabel`/`ylabel` overrides)
 - Converted frequencies automatically to eV for the Bose–Einstein distribution in `phonon_angular_momentum` regardless of the active frequency unit, with numerically stable handling for $\omega \le 0$
 - Ported `PAMDos` tetrahedron integration to Phonopy v4's `TetrahedronDOSAccumulator` (single-pass Rust/Python support)
 
 ### Added
-- Enhanced `PAMDos` plotting with mirrored translucent fills and per-frequency line width + diverging colormap/colorbar encoding mean angular momentum $\langle J_\alpha \rangle / \hbar$ per state, while classifying states cleanly by intrinsic chirality $|l_\alpha| > \text{threshold}$
+- Rendered overlapping opposite-sign degenerate modes in PAM band plots (`scatter` and `colormap`) as a positive inner core + negative outer halo on the same colormap scale (`degeneracy_tolerance=1e-3` THz by default), preserving degeneracy, both signs, and both magnitudes without overwriting or cancelling to zero
+- Enhanced `PAMDos` plotting (`plot_pam_dos` and the DOS panel of `plot_band_structure_and_pam_dos`) with mirrored translucent fills (`PolyCollection`), per-frequency line width (`LineCollection`), and a diverging colormap/colorbar all coupled to the mean angular momentum $\langle J_\alpha \rangle(\omega) / \hbar$ per state, while counting states cleanly by intrinsic chirality $|l_\alpha| > \text{threshold}$
 - Added atomic-species-resolved PAM decomposition along bands (`--pam-bands --pam-species` and `--pam-select-species`), generating per-species data (`pam_data_<species>.txt`) and separate plots (`pam_<species>.png`) with exact sum rule $\sum_s J_\alpha^{(s)} = J_\alpha^{\mathrm{total}}$ including in degenerate subspaces
 - Integrated atomic-species-projected band structure directly into Phonopy (`phonopy/phonon/species_bands.py`, `Phonopy` API, and CLI flags `--species-bands`, `--species-method {mixed,scatter}`, `--species-colors`) with built-in VESTA colors, `species_bands_data.txt` export, and automatic frequency unit/label handling
-- Recorded `frequency_unit_conversion_factor` in `band.yaml` metadata so downstream PAM and plotting scripts automatically detect and convert frequency units
-- Added `--factor`, `--frequency-unit`, `--ylabel`, `--fmin`, and `--fmax` CLI options to `Postprocessing_scripts/plot_phonon_dispersion_color.py`
+- Recorded `frequency_unit_conversion_factor` in `band.yaml` metadata so downstream PAM and species-band commands automatically detect and convert frequency units
+
+### Removed
+- Removed the obsolete standalone `Postprocessing_scripts/` directory (`plot_phonon_dispersion_color.py`, `README_phonon_coloring.md`, `elements-VESTA.ini.txt`, and sample `band.yaml`), now fully superseded by native `phonopy --species-bands`
 
 ### Fixed
 - Excluded near-zero translational/imaginary modes (`freqs_thz <= cutoff_frequency`, default `1e-3` THz) from the Bose–Einstein thermal divergence at $T > 0$ in `phonon_angular_momentum`, `phonon_angular_momentum_by_species`, and `PAMDos.integrate_states_in_frequency_range`
@@ -51,4 +54,4 @@
 - Frequency range filtering for DOS integration
 
 ## [2.28.0] - Initial Release
-- Initial implementation of PAM and PAM-resolved DOS features 
+- Initial implementation of PAM and PAM-resolved DOS features

@@ -1,52 +1,65 @@
-## Usage
+# TaSi₂ Example — PAM, PAMDOS & Species-Projected Bands
 
-Once installed, you can run the new features using the `phonopy-load` command. For example, the following command initializes a mesh sampling calculation and then computes and plots the PAM-resolved DOS:
+This directory contains force constants and inputs for chiral hexagonal $\text{TaSi}_2$ (space group $P6_222$, No. 180) demonstrating the Phonopy v4 PAM, PAMDOS, and atomic-species band extensions.
+
+## Example Workflows
+
+### 1. PAM-Resolved DOS (`--pamdos`)
+
+Compute and plot the PAM-resolved DOS in $\text{cm}^{-1}$ (`--factor 521.471` for VASP) with an intrinsic chirality cutoff $|l_\alpha| > 0.01$:
 
 ```bash
-phonopy-load --mesh 61 61 61 -p -ldos --fmin 0 -s
+phonopy --mesh 21 21 21 --pamdos --pam-threshold 0.01 --pam-cmap coolwarm --factor 521.471 --fmin 0 -p -s
 ```
 
-Alternatively, running the `phonopy` command without the `-ldos` option will perform a standard calculation (e.g., band structure or mesh mode) without calculating the PAM-resolved DOS.
+This generates:
+- `pam_dos.dat` — frequency-resolved positive and negative state-count DOS (`Jx+`, `Jx-`, `Jy+`, `Jy-`, `Jz+`, `Jz-`).
+- `pam_dos.pdf` — mirrored positive/negative PAMDOS with line width, diverging colormap/colorbar, and translucent fill coupled to the local mean angular momentum $\langle J_\alpha \rangle(\omega) / \hbar$.
 
-### Explanation of the Command Options
+To also integrate the positive and negative channels over `[--fmin, --fmax]` and save `int_pamdos_results.dat`:
 
-- `--mesh 61 61 61`  
-  Specifies the q-mesh grid. In this example, a 61×61×61 mesh is used for sampling the phonon dispersion and DOS.
+```bash
+phonopy --mesh 21 21 21 --pamdos --int-pamdos --pam-threshold 0.01 --factor 521.471 --fmin 0 --fmax 460
+```
 
-- `-p`  
-  Tells Phonopy to plot the results. This flag enables the graphical output. (Note: The plotting mode is only active in modes that support it—here, it is used with mesh mode.)
+To evaluate finite-temperature PAM magnitudes (e.g. $T = 300\text{ K}$):
 
-- `-ldos`  
-  Activates the new feature for calculating the **phonon angular momentum–resolved DOS (PAM-DOS)**. When this flag is set, Phonopy will run the new PAM DOS routines in place of the traditional DOS calculation.
+```bash
+phonopy --mesh 21 21 21 --pamdos --int-pamdos --pam-threshold 0.01 --pam-temperature 300 --pam-cmap coolwarm --factor 521.471 --fmin 0 -p -s
+```
 
-- `--fmin 0`  
-  Sets the minimum frequency for the DOS calculation. Only phonon frequencies above this threshold will be considered when integrating the DOS.
+### 2. PAM & Species-Resolved PAM along Bands (`--pam-bands`, `--pam-species`)
 
-- `-s`  
-  Instructs Phonopy to save the plotted graph (as a file, for example in PDF format) instead of just displaying it interactively.
+First generate `band.yaml` with eigenvectors along the high-symmetry path:
 
-## Example Workflow
+```bash
+phonopy --band auto --eigenvectors --factor 521.471
+```
 
-1. **Standard PAM DOS Calculation:**  
-   Run the command below to calculate the PAM-resolved DOS on a 61×61×61 mesh:
-   ```bash
-   phonopy-load --mesh 61 61 61 -p -ldos --fmin 0 -s
-   ```
-   In this case, Phonopy will:
-   - Initialize a 61×61×61 q-mesh.
-   - Run the new phonon angular momentum calculations.
-   - Compute and integrate the PAM-resolved DOS (for both total and positive/negative PAM contributions).
-   - Plot and save the PAM DOS (as indicated by `-p` and `-s`).
+Then compute total PAM and Ta/Si species-resolved PAM along the bands (degenerate opposite-sign doublets automatically render as positive inner core + negative outer halo):
 
-2. **Standard Calculation without PAM DOS:**  
-   If you omit the `-ldos` flag, Phonopy will execute its standard mesh or band mode calculations:
-   ```bash
-   phonopy-load --mesh 61 61 61 -p --fmin 0 -s
-   ```
-   This command runs a mesh sampling calculation and plots the total DOS without resolving the angular momentum contributions.
+```bash
+phonopy --pam-bands --pam-species --pam-cmap coolwarm --factor 521.471 -p -s
+```
 
-## Notes
+This generates `pam_data.txt`, `pam.png`, `pam_data_Ta.txt`, `pam_Ta.png`, `pam_data_Si.txt`, and `pam_Si.png`.
 
-- The integration of the DOS is currently performed with 600 frequency points (fixed resolution).
-- The temperature used in the DOS integration is fixed (no temperature dependence), and the Bose–Einstein distribution is not applied at this time.
-- These new features are experimental and subject to further improvement in future releases.
+### 3. Atomic-Species-Projected Bands (`--species-bands`)
+
+Plot the Ta vs. Si eigenvector contribution along the phonon dispersion using built-in VESTA colors:
+
+```bash
+phonopy --species-bands --species-method mixed --factor 521.471 -p -s
+```
+
+This generates `species_bands_data.txt` and `species_bands.png`.
+
+### 4. Combined Band Structure + PAMDOS (`--with-pam-bands`)
+
+With `band.yaml` present in the working directory:
+
+```bash
+phonopy --mesh 21 21 21 --pamdos --pam-threshold 0.01 --pam-cmap coolwarm --with-pam-bands --factor 521.471 --fmin 0 -p -s
+```
+
+This saves `pam_dos.dat` and `pam_dos_with_bands.pdf`.

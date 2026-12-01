@@ -1031,7 +1031,7 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
         dest="pam_cmap",
         type=str,
         default=None,
-        help="Set colormap for PAM band plots (default: seismic)",
+        help="Set colormap for PAM band and PAMDOS plots (default: seismic)",
     )
     parser.add_argument(
         "--pam-threshold",

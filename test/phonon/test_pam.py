@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import pathlib
 import tempfile
@@ -413,88 +412,6 @@ def test_cui_pamdos_and_pam_bands_cli_units():
             plt.close("all")
         finally:
             os.chdir(original_cwd)
-
-
-def test_postprocessing_plot_phonon_dispersion_color_dynamic_units(
-    ph_nacl_nofcsym: Phonopy,
-    tmp_path: pathlib.Path,
-):
-    """Postprocessing script resolves THz/cm^-1/eV/meV dynamically and converts frequencies."""
-    script_path = REPO_ROOT / "Postprocessing_scripts" / "plot_phonon_dispersion_color.py"
-    spec = importlib.util.spec_from_file_location("plot_phonon_dispersion_color", script_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    pu = get_physical_units()
-    vasp_thz = get_calculator_physical_units("vasp").factor
-    vasp_cm = vasp_thz * pu.THzToCm
-
-    # Generate a real band.yaml in THz
-    ph_nacl_nofcsym.unit_conversion_factor = vasp_thz
-    ph_nacl_nofcsym.run_band_structure(
-        [[[0.0, 0.0, 0.0], [0.5, 0.0, 0.5]]],
-        with_eigenvectors=True,
-        labels=["G", "X"],
-    )
-    band_yaml = tmp_path / "band.yaml"
-    ph_nacl_nofcsym.write_yaml_band_structure(
-        filename=band_yaml,
-        comment={"frequency_unit_conversion_factor": float(vasp_thz)},
-    )
-    band_data = mod.read_band_yaml(str(band_yaml))
-
-    # Default (THz)
-    scale, unit, ylabel = mod.resolve_frequency_conversion(band_data)
-    assert np.isclose(scale, 1.0)
-    assert unit == "THz"
-    assert ylabel == "Frequency (THz)"
-
-    # Request cm^-1 via --frequency-unit
-    scale_cm, unit_cm, ylabel_cm = mod.resolve_frequency_conversion(
-        band_data, frequency_unit="cm-1"
-    )
-    assert np.isclose(scale_cm, pu.THzToCm)
-    assert unit_cm == "cm⁻¹"
-    assert ylabel_cm == r"Frequency (cm$^{-1}$)"
-
-    # Request cm^-1 via --factor
-    scale_fac, unit_fac, ylabel_fac = mod.resolve_frequency_conversion(
-        band_data, factor=pu.THzToCm
-    )
-    assert np.isclose(scale_fac, pu.THzToCm)
-    assert unit_fac == "cm⁻¹"
-    assert ylabel_fac == r"Frequency (cm$^{-1}$)"
-
-    # Band data already in cm^-1 -> converting back to THz
-    band_data_cm = dict(band_data)
-    band_data_cm["frequency_unit_conversion_factor"] = float(vasp_cm)
-    scale_back, unit_back, ylabel_back = mod.resolve_frequency_conversion(
-        band_data_cm, frequency_unit="THz"
-    )
-    assert np.isclose(scale_back, 1.0 / pu.THzToCm)
-    assert unit_back == "THz"
-    assert ylabel_back == "Frequency (THz)"
-
-    # Plot in cm^-1 and check y-axis label and dynamic y-limit (not clamped to 18)
-    colors_path = REPO_ROOT / "Postprocessing_scripts" / "elements-VESTA.ini.txt"
-    element_colors = mod.read_vesta_colors(str(colors_path))
-    q_dist, freqs_cm, weights = mod.get_band_structure(
-        band_data, frequency_scale_factor=scale_cm
-    )
-    fig = mod.plot_phonon_bands(
-        q_dist,
-        freqs_cm,
-        weights,
-        element_colors,
-        method="mixed",
-        band_data=band_data,
-        ylabel=ylabel_cm,
-    )
-    ax = fig.axes[0]
-    assert ax.get_ylabel() == r"Frequency (cm$^{-1}$)"
-    assert ax.get_ylim()[1] > np.max(freqs_cm)
-    plt.close("all")
 
 
 def test_pam_by_species_opposing_rotations_and_degeneracy():
